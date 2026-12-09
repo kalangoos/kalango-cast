@@ -12,6 +12,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use cast_core::clock::Spoken;
 use cast_core::{tr, trf};
 use gtk::prelude::*;
 use gtk::{cairo, gdk};
@@ -40,6 +41,11 @@ pub fn write_kci(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io::
     if rgba.len() != width as usize * height as usize * 4 {
         return Err(std::io::Error::other("wrong length"));
     }
+    write_picture(path, &cast_core::picture::encode(width, height, &[]), rgba)
+}
+
+/// A picture's file: its header and its pixels, private and put in place whole.
+fn write_picture(path: &Path, header: &[u8], rgba: &[u8]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
         let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
@@ -47,9 +53,7 @@ pub fn write_kci(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io::
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
-    f.write_all(b"KCI1")?;
-    f.write_all(&width.to_le_bytes())?;
-    f.write_all(&height.to_le_bytes())?;
+    f.write_all(header)?;
     f.write_all(rgba)?;
     f.sync_all()?;
     std::fs::rename(tmp, path)
@@ -420,10 +424,18 @@ pub fn draw_captions(lines: &[String], width: u32, height: u32, size: f64, style
 
 /// The captions `text` (None: nothing) drawn for a `width` × `height` picture at `size` px in `style` and written where
 /// the engine reads it, `path` (privately, put in place whole).
-pub fn write_captions(path: &Path, text: Option<&str>, width: u32, height: u32, size: f64, style: crate::scenes::CaptionStyle) -> Result<(), String> {
+/// With the words goes when they were said, in the same file (what may go out is told by it).
+pub fn write_captions(
+    path: &Path,
+    words: Option<(&str, Spoken)>,
+    width: u32,
+    height: u32,
+    size: f64,
+    style: crate::scenes::CaptionStyle,
+) -> Result<(), String> {
     let (font, max_lines) = caption_metrics(f64::from(height), size);
-    let lines = match text {
-        Some(t) => {
+    let lines = match words {
+        Some((t, _)) => {
             let measure =
                 cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).and_then(|s| cairo::Context::new(&s)).map_err(|e| e.to_string())?;
             measure.select_font_face("Inter Medium", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
@@ -434,7 +446,8 @@ pub fn write_captions(path: &Path, text: Option<&str>, width: u32, height: u32, 
         None => Vec::new(),
     };
     let rgba = draw_captions(&lines, width, height, font, style).map_err(|e| e.to_string())?;
-    write_kci(path, width, height, &rgba).map_err(|e| e.to_string())
+    let spoken = words.filter(|_| !lines.is_empty()).map(|(_, spoken)| spoken);
+    write_picture(path, &cast_core::picture::captions_header(width, height, spoken), &rgba).map_err(|e| e.to_string())
 }
 
 /// Cairo's pixels (premultiplied, native-endian ARGB) as RGBA with straight alpha.

@@ -392,7 +392,9 @@ struct Buf {
 /// compositor draws from (`reading`). A texture the compositor stopped reading carries a fence its capture waits on
 /// before writing it again (the compositor's draw may still be running on the GPU).
 #[derive(Default)]
-struct LayerShared {
+pub(crate) struct LayerShared {
+    /// It shows the captions' picture (it never shows another one).
+    captions: bool,
     bufs: [Option<Buf>; 3],
     front: Option<usize>,
     /// The fence of the newest frame, for the compositor to wait on before drawing it.
@@ -528,52 +530,106 @@ impl LostSources {
     }
 }
 
+/// Where the words of the captions' pictures may show.
+#[derive(Clone, Default)]
+pub enum Speech {
+    /// Nowhere (until it is said): the captions' places stay clear.
+    #[default]
+    Nowhere,
+    /// In a preview, which only the person sees.
+    Here,
+    /// In a recording: what its gate lets out.
+    Gated(Arc<crate::speech::SpeechGate>),
+}
+
+/// Puts a picture read from its file in a place: the captions' only as `speech` lets it (else the place is clear, and
+/// why), and nothing else ever where the captions were.
+pub(crate) fn put_picture(speech: &Speech, place: &PicturePlace, picture: cast_core::picture::Picture) -> Result<(), String> {
+    let captions = picture.words != cast_core::picture::Words::None;
+    {
+        let mut l = lock(&place.0);
+        if l.captions && !captions {
+            l.picture = Some(picture.cleared());
+            return Err(tr("The captions' picture is another picture now: nothing shows there").into());
+        }
+        l.captions |= captions;
+    }
+    match speech {
+        Speech::Gated(gate) if captions => return gate.fill(place, picture),
+        Speech::Nowhere if captions => place.set(picture.cleared()),
+        _ => place.set(picture),
+    }
+    Ok(())
+}
+
 /// A picture read again for the layers on the air that show it ([`SceneCapture::read_picture`]).
-pub struct NewPicture {
-    slots: Vec<PictureSlot>,
+struct NewPicture {
+    places: Vec<PicturePlace>,
     picture: cast_core::picture::Picture,
+    speech: Speech,
 }
 
 impl NewPicture {
-    /// The places that show it.
-    pub fn slots(&self) -> &[PictureSlot] {
-        &self.slots
-    }
-
-    /// Shows it, from the compositor's next canvas: how many places show it.
-    pub fn show(self) -> usize {
-        let (mut picture, mut n) = (Some(self.picture), 0);
-        let last = self.slots.len().saturating_sub(1);
-        for (k, s) in self.slots.iter().enumerate() {
-            let mut l = lock(&s.0);
-            if !l.retired {
-                // (one place shows it, nearly always: its pixels are moved there, not copied)
-                l.picture = if k == last { picture.take() } else { picture.clone() };
-                n += 1;
-            }
+    /// Shows it, from the compositor's next canvas ([`put_picture`]): how many places show it.
+    fn show(self) -> Result<usize, String> {
+        let on: Vec<&PicturePlace> = self.places.iter().filter(|p| !lock(&p.0).retired).collect();
+        let (n, mut picture) = (on.len(), Some(self.picture));
+        for (k, place) in on.into_iter().enumerate() {
+            // (one place shows it, nearly always: its pixels are moved there, not copied)
+            let pixels = if k + 1 == n { picture.take() } else { picture.clone() };
+            pixels.map_or(Ok(()), |p| put_picture(&self.speech, place, p))?;
         }
-        n
+        Ok(n)
     }
 }
 
-/// A picture's place on the air, which can be cleared without the capture's lock (a pause that takes the captions off
-/// never waits for a scene switch).
-#[derive(Clone)]
-pub struct PictureSlot(Arc<Mutex<LayerShared>>);
+/// A picture's place on the air: it can be cleared without the capture's lock (a pause that takes the captions off never
+/// waits for a scene switch).
+pub(crate) struct PicturePlace(Arc<Mutex<LayerShared>>);
 
-impl PictureSlot {
-    /// Shows nothing there (clear pixels of the same size) from the compositor's next canvas, until it is shown again.
-    pub fn clear(&self) {
+/// A [`PicturePlace`] that may be gone.
+pub(crate) type WeakPlace = std::sync::Weak<Mutex<LayerShared>>;
+
+impl PicturePlace {
+    pub(crate) fn of(place: Arc<Mutex<LayerShared>>) -> PicturePlace {
+        PicturePlace(place)
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakPlace {
+        Arc::downgrade(&self.0)
+    }
+
+    /// Whether `other` is this place.
+    pub(crate) fn is(&self, other: &WeakPlace) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.0), other.as_ptr())
+    }
+
+    /// Shows `picture` there from the compositor's next canvas.
+    pub(crate) fn set(&self, picture: cast_core::picture::Picture) {
         let mut l = lock(&self.0);
-        let size = l.picture.as_ref().map(|p| (p.width, p.height)).or(l.bufs[0].map(|b| (b.width, b.height)));
-        if let (false, Some((width, height))) = (l.retired, size) {
-            l.picture = Some(cast_core::picture::Picture { width, height, rgba: vec![0; width as usize * height as usize * 4] });
+        if !l.retired {
+            l.picture = Some(picture);
         }
     }
 
-    /// Whether `other` is the same place.
-    pub fn is(&self, other: &PictureSlot) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+    /// Shows nothing there (clear pixels of the same size) from the compositor's next canvas, until it is shown again.
+    pub(crate) fn clear(&self) {
+        let mut l = lock(&self.0);
+        let size = l.picture.as_ref().map(|p| (p.width, p.height)).or(l.bufs[0].map(|b| (b.width, b.height)));
+        if let (false, Some((width, height))) = (l.retired, size) {
+            l.picture = Some(cast_core::picture::Picture::clear(width, height));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new() -> PicturePlace {
+        PicturePlace(Arc::default())
+    }
+
+    /// Whether what it shows next has anything but clear pixels.
+    #[cfg(test)]
+    pub(crate) fn shows_anything(&self) -> bool {
+        lock(&self.0).picture.as_ref().is_some_and(|p| p.rgba.iter().any(|x| *x != 0))
     }
 }
 
@@ -848,6 +904,8 @@ pub struct SceneCapture {
     pub frames: Arc<AtomicU64>,
     /// The sources lost during it.
     lost: LostSources,
+    /// Where the captions' words may show.
+    speech: Speech,
     /// The sources (as captured: their slots' keys) of the scenes this capture may switch to: captured for as long
     /// as it runs, on the air or not.
     kept: Vec<String>,
@@ -985,6 +1043,7 @@ impl SceneCapture {
             dmabuf: Arc::new(AtomicBool::new(false)),
             frames,
             lost,
+            speech: Speech::default(),
             kept: Vec::new(),
             blurring: Vec::new(),
             parked: Vec::new(),
@@ -1133,12 +1192,25 @@ impl SceneCapture {
     /// pixels from its next canvas. Only a picture already shown can change: nothing new is captured, no layer is
     /// added. How many pictures changed (0: none shows it).
     pub fn refresh_picture(&self, path: &std::path::Path) -> Result<usize, String> {
-        Ok(self.read_picture(path)?.map_or(0, NewPicture::show))
+        self.read_picture(path)?.map_or(Ok(0), NewPicture::show)
     }
 
-    /// [`SceneCapture::refresh_picture`] in two steps: the file read (it may wait for its disk), then shown
-    /// ([`NewPicture::show`]: in memory, at once). None when no layer on the air shows it.
-    pub fn read_picture(&self, path: &std::path::Path) -> Result<Option<NewPicture>, String> {
+    /// Where the words of the captions' pictures may show from now on (nowhere until this is said): the ones on the air
+    /// are read again and shown as it lets them.
+    pub fn set_speech(&mut self, speech: Speech) {
+        self.speech = speech;
+        let shared = lock(&self.shared).clone();
+        let captions = self.slots.iter().zip(&shared).filter(|(_, sh)| lock(sh).captions);
+        let paths: Vec<_> = captions.filter_map(|(s, _)| if let Source::Image { path } = &s.source { Some(path.clone()) } else { None }).collect();
+        for path in paths {
+            // (one that may not show stays clear: that is what it is asked for)
+            let _ = self.refresh_picture(&path);
+        }
+    }
+
+    /// The picture at `path` read again (it may wait for its disk), to be shown at once ([`NewPicture::show`]). None when no
+    /// layer on the air shows it.
+    fn read_picture(&self, path: &std::path::Path) -> Result<Option<NewPicture>, String> {
         let shown: Vec<usize> = self
             .slots
             .iter()
@@ -1151,7 +1223,8 @@ impl SceneCapture {
         }
         let picture = cast_core::picture::load(path)?;
         let shared = lock(&self.shared).clone();
-        Ok(Some(NewPicture { slots: shown.into_iter().filter_map(|i| shared.get(i).cloned().map(PictureSlot)).collect(), picture }))
+        let places = shown.into_iter().filter_map(|i| shared.get(i).cloned().map(PicturePlace)).collect();
+        Ok(Some(NewPicture { places, picture, speech: self.speech.clone() }))
     }
 
     /// The capture of `source`: the running one (never restarted), or, for a source not captured yet, a new one (its
@@ -1280,9 +1353,9 @@ impl SceneCapture {
     fn start_feed(&self, captured: &Source, sh: &Arc<Mutex<LayerShared>>) -> Result<Feed, String> {
         if let Source::Image { path } = captured {
             let picture = cast_core::picture::load(path)?;
-            let mut l = lock(sh);
-            l.picture = Some(picture);
-            l.frames = 1;
+            // (the captions' place starts clear unless its words may show)
+            let _ = put_picture(&self.speech, &PicturePlace(sh.clone()), picture);
+            lock(sh).frames = 1;
             return Ok(Feed::Picture);
         }
         let (root, node, dmabuf, sink_shared) = (self.root, self.node.clone(), self.dmabuf.clone(), sh.clone());
@@ -2571,8 +2644,8 @@ mod tests {
         assert_eq!(px(&c[0], 32, 16), (0, 255, 0), "16:9: the new pixels");
         assert_eq!(px(&c[1], 540, 960), (255, 0, 0), "9:16: unchanged");
         assert_eq!(tex(), first, "written into the same texture");
-        // its place cleared (the words on it, at a pause): nothing there from the next canvas, until it is shown again
-        capture.read_picture(&wide_pic).unwrap().unwrap().slots()[0].clear();
+        // its place cleared: nothing there from the next canvas, until it is shown again
+        capture.read_picture(&wide_pic).unwrap().unwrap().places[0].clear();
         let c = after(ticks.load(Ordering::Relaxed));
         assert_eq!(px(&c[0], 32, 16), (0, 0, 0), "16:9: clear");
         assert_eq!(capture.refresh_picture(&wide_pic), Ok(1));

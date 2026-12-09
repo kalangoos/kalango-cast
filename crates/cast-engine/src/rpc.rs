@@ -833,8 +833,8 @@ pub trait Live: Send + Sync {
         Err(tr("This recording has no scenes").into())
     }
     /// The picture at `path` a layer on the air shows changed (see [`crate::scene::SceneCapture::refresh_picture`]):
-    /// how many pictures show it anew. `spoken`: it shows words, said then.
-    fn refresh_picture(&self, _path: &std::path::Path, _spoken: Option<Spoken>) -> Result<usize, String> {
+    /// how many pictures show it anew.
+    fn refresh_picture(&self, _path: &std::path::Path) -> Result<usize, String> {
         Ok(0)
     }
 }
@@ -896,8 +896,8 @@ impl Live for crate::recorder::View {
     fn relink(&self) -> Result<Vec<crate::scene::Relinked>, String> {
         crate::recorder::View::relink(self)
     }
-    fn refresh_picture(&self, path: &std::path::Path, spoken: Option<Spoken>) -> Result<usize, String> {
-        crate::recorder::View::refresh_picture(self, path, spoken)
+    fn refresh_picture(&self, path: &std::path::Path) -> Result<usize, String> {
+        crate::recorder::View::refresh_picture(self, path)
     }
 }
 
@@ -3303,14 +3303,12 @@ impl Daemon {
         if paths.iter().any(|p| !p.is_absolute()) {
             return Err((-32602, tr("A picture's path must be absolute").into()));
         }
-        // when the words they show were said (none: they show no words); the recording shows them only if they may go out
-        let spoken: Option<Spoken> = param("spoken", params.get("spoken").unwrap_or(&Value::Null))?;
         let mut updated = 0;
         // which recording, with the lock; its pictures read again without it
         let live = self.running_now().ok();
         for p in &paths {
             if let Some(live) = &live {
-                updated += live.refresh_picture(p, spoken).map_err(app)?;
+                updated += live.refresh_picture(p).map_err(app)?;
             }
             if let Some(run) = lock(&self.core.previewing).as_ref() {
                 updated += run.run.refresh_picture(p).map_err(app)?;
@@ -4979,8 +4977,6 @@ mod tests {
         pictures: Arc<Mutex<Vec<PathBuf>>>,
         /// The live captions sent (text, at the top, when they were said).
         captions: Arc<Mutex<Vec<(String, bool, Spoken)>>>,
-        /// When the words of the pictures shown anew were said.
-        pictures_spoken: Arc<Mutex<Vec<Option<Spoken>>>>,
     }
 
     impl Fake {
@@ -5044,9 +5040,8 @@ mod tests {
             self.switches.lock().unwrap().push((index, transition));
             Ok(())
         }
-        fn refresh_picture(&self, path: &Path, spoken: Option<Spoken>) -> Result<usize, String> {
+        fn refresh_picture(&self, path: &Path) -> Result<usize, String> {
             self.pictures.lock().unwrap().push(path.to_path_buf());
-            self.pictures_spoken.lock().unwrap().push(spoken);
             Ok(1)
         }
         fn status(&self) -> Status {
@@ -5222,7 +5217,7 @@ mod tests {
         let then = json!({"from_ns": 5, "to_ns": 9});
         assert_eq!(caption(json!({"text": "Olá", "spoken": then, "secret": SECRET}))["error"]["message"], tr("No recording is running"));
         let fake = Fake::default();
-        let (captions, live_on, pictures) = (fake.captions.clone(), fake.live_on.clone(), fake.pictures_spoken.clone());
+        let (captions, live_on) = (fake.captions.clone(), fake.live_on.clone());
         let rec = Box::new(fake) as Box<dyn Running>;
         *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
         assert_eq!(caption(json!({"text": "Olá"}))["error"]["code"], NOT_HANDLER, "without the secret");
@@ -5235,12 +5230,6 @@ mod tests {
         assert_eq!(caption(json!({"text": "x".repeat(601), "spoken": then, "secret": SECRET}))["error"]["code"], -32602);
         assert_eq!(caption(json!({"spoken": then, "secret": SECRET}))["error"]["code"], -32602);
         let at = Spoken { from_ns: 5, to_ns: 9 };
-        // the captions on the picture say when their words were said, too (none: they show no words)
-        for spoken in [then.clone(), Value::Null] {
-            assert_eq!(call(&d, "scene.picture", json!({"paths": ["/p/legenda.kci"], "spoken": spoken, "secret": SECRET}))["result"]["updated"], 1);
-        }
-        assert_eq!(call(&d, "scene.picture", json!({"paths": ["/p/legenda.kci"], "spoken": 5, "secret": SECRET}))["error"]["code"], -32602);
-        assert_eq!(*pictures.lock().unwrap(), vec![Some(at), None]);
         assert_eq!(*captions.lock().unwrap(), vec![("Que porra é essa?".to_string(), false, at), ("No topo".to_string(), true, at)]);
     }
 

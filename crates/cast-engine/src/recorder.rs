@@ -791,7 +791,7 @@ pub struct View {
     /// The writer's queue, to hand it the live's tap (never waited on: [`hand_to_writer`]).
     live_mux: SyncSender<MuxMsg>,
     /// What may go out of what is said (the captions on the picture and on the live).
-    speech: crate::speech::SpeechGate,
+    speech: Arc<crate::speech::SpeechGate>,
 }
 
 /// Says how long a step of a recording's start took (to the daemon's log), when `KALANGO_CASTD_TIMING` is set: the start
@@ -1122,7 +1122,7 @@ impl Preview {
     ) -> Result<Preview, String> {
         let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         let formats = formats | Format::Landscape.bit();
-        let capture = crate::scene::SceneCapture::start_formats(
+        let mut capture = crate::scene::SceneCapture::start_formats(
             scene.clone(),
             formats,
             dbus_address.map(str::to_string),
@@ -1133,6 +1133,8 @@ impl Preview {
             crate::scene::LostSources::default(),
             move |gl| Ok(Box::new(ScenePreview { gl, tap: PreviewTap::paced(shared), formats }) as Box<dyn crate::scene::SceneSink>),
         )?;
+        // only the person sees a preview: the captions' sample and what they hear, there
+        capture.set_speech(crate::scene::Speech::Here);
         Ok(Preview { video: Mutex::new(Some(VideoInput::Scene(Box::new(capture)))), stream: Mutex::new(None) })
     }
 
@@ -2675,6 +2677,7 @@ impl Recorder {
 
         let clock = MediaClock::starting_now();
         let pauses = watched_pauses();
+        let speech = Arc::new(crate::speech::SpeechGate::new(pauses.clone(), clock.origin_ns()));
         let counters = Arc::new(Counters::default());
         counters.started_ns.store(clock.origin_ns(), Ordering::Relaxed);
         let error = Arc::new(Mutex::new(None));
@@ -2810,6 +2813,7 @@ impl Recorder {
                     lost.clone(),
                     move |gl| Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>),
                 )?;
+                capture.set_speech(crate::scene::Speech::Gated(speech.clone()));
                 // the sources of every scene it may switch to are captured from now on, on the air or not: a switch
                 // never restarts one (like a studio's sources)
                 timing("start: scene's captures opened", t0);
@@ -2882,6 +2886,7 @@ impl Recorder {
         };
         let audio_tracks = if audio.is_some() { targets.len() as u32 } else { 0 };
         let captures = captures_of(&targets, audio.is_some());
+        speech.set_mic(captures.1);
         let capture = Arc::new(Capture {
             video: Mutex::new(Some(video)),
             audio: Mutex::new(audio),
@@ -2892,7 +2897,7 @@ impl Recorder {
             watch_lost(Arc::downgrade(&capture), lost.clone());
         }
         let view = Arc::new(View {
-            speech: crate::speech::SpeechGate::new(pauses.clone(), captures.1),
+            speech,
             audio_tracks,
             placeable,
             replay,
@@ -2973,6 +2978,7 @@ impl Recorder {
 
     /// Stops capturing (and the live), writes the last fragment and the index; returns what the file holds.
     pub fn stop(mut self) -> Result<(Summary, Status), String> {
+        self.view.speech.close();
         self.view.capture.halt();
         // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
         let v = &self.view;
@@ -3068,27 +3074,30 @@ impl View {
     /// A caption for the live's captions track (CEA-608 in the video), said then, at the bottom of the picture or at its
     /// top: only what may go out ([`crate::speech`]).
     pub fn live_caption(&self, text: &str, top: bool, spoken: Spoken) -> Result<(), String> {
-        let ticket = self.speech.ticket(spoken, self.origin_ns(), monotonic_ns())?;
         // (the gate, then the live: the same order as a hush)
-        self.speech.air(ticket, self.origin_ns(), monotonic_ns(), |_| match lock(&self.live).as_ref() {
+        self.speech.air(spoken, || match lock(&self.live).as_ref() {
             Some(live) if live.caption(text, top) => Ok(()),
             Some(_) => Err(tr("The live is behind: this caption was left out").to_string()),
             None => Err(tr("The live is not on").to_string()),
         })?
     }
 
-    /// Takes what was said off the air: the captions on the picture and on the live's track (at a pause; a mute's too).
+    /// The recording's microphone is muted (a panic button too), or not any more: what is said meanwhile never goes out,
+    /// and what shows of what was said goes at once.
+    pub fn mute_speech(&self, muted: bool) {
+        self.speech.set_muted(muted, monotonic_ns());
+        if muted {
+            self.hush();
+        }
+    }
+
+    /// Takes what was said off the air: the captions on the picture and on the live's track (the gate closed).
     fn hush(&self) {
         self.speech.hush(|| {
             if let Some(live) = lock(&self.live).as_ref() {
                 live.hush();
             }
         });
-    }
-
-    /// When the recording started (CLOCK_MONOTONIC ns).
-    fn origin_ns(&self) -> u64 {
-        self.counters.started_ns.load(Ordering::Relaxed)
     }
 
     /// Captures again the sources the recording lost that are back now ([`crate::scene::SceneCapture::relink`]): what
@@ -3108,26 +3117,12 @@ impl View {
     }
 
     /// The picture at `path` a layer on the air shows changed: shown anew (see
-    /// [`crate::scene::SceneCapture::refresh_picture`]). 0 when this recording shows no such picture. One that shows
-    /// words (`spoken`: when they were said) only when they may go out ([`crate::speech`]).
-    pub fn refresh_picture(&self, path: &Path, spoken: Option<Spoken>) -> Result<usize, String> {
-        let ticket = spoken.map(|s| self.speech.ticket(s, self.origin_ns(), monotonic_ns())).transpose()?;
-        let new = match lock(&self.capture.video).as_ref() {
-            Some(VideoInput::Scene(s)) => s.read_picture(path)?,
-            _ => None,
-        };
-        let Some(new) = new else { return Ok(0) };
-        let show = |aired: &mut Vec<crate::scene::PictureSlot>| {
-            for s in new.slots() {
-                if !aired.iter().any(|a| a.is(s)) {
-                    aired.push(s.clone());
-                }
-            }
-            new.show()
-        };
-        match ticket {
-            Some(t) => self.speech.air(t, self.origin_ns(), monotonic_ns(), show),
-            None => Ok(self.speech.put(show)),
+    /// [`crate::scene::SceneCapture::refresh_picture`]). 0 when this recording shows no such picture. The captions' only as
+    /// far as its words may go out ([`crate::speech`]).
+    pub fn refresh_picture(&self, path: &Path) -> Result<usize, String> {
+        match lock(&self.capture.video).as_ref() {
+            Some(VideoInput::Scene(s)) => s.refresh_picture(path),
+            _ => Ok(0),
         }
     }
 
@@ -3247,7 +3242,7 @@ impl View {
             origin_ns: started,
             markers: self.markers.list(),
             paused: self.pauses.is_paused(),
-            speech_since_ns: self.speech.since(started).unwrap_or(0),
+            speech_since_ns: self.speech.since().unwrap_or(0),
             running_since_ns: self.pauses.running_since(started).unwrap_or(0),
             stretch_since_ns: self.pauses.stretch(started).0,
             paused_since_ns: self.pauses.stretch(started).1,

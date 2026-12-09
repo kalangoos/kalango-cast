@@ -1,114 +1,153 @@
-//! The one gate between what the microphone heard and what others read of it: the live's captions track
-//! (`live.caption`) and the captions burned into the picture (`scene.picture` with the words' times). A caption comes
-//! seconds after its words (a piece of speech, then the model): when it comes says nothing of when it was said, so each
-//! one says when ([`Spoken`]) and goes out only if **every** sound of it was heard
+//! What may go out of what is said: the one gate between the microphone's words and everyone else.
 //!
-//! - by a recording that captures the microphone,
-//! - inside the stretch it is recording now (not before it started, not in a pause, not before a pause: what was on the
-//!   air then is over),
-//! - and since the live began, while one is on (what was said getting ready is in the file, never on the live).
+//! A caption comes seconds after its words (a piece of speech, then the model), so *when it comes* says nothing. Words
+//! carry when they were said ([`Spoken`]) with them, and every place that shows or stores them asks about that:
 //!
-//! What already shows goes too: at a pause and when a live begins ([`SpeechGate::hush`]) the captions on the picture turn
-//! clear and the live's captions track forgets what it had not sent yet.
+//! | Where words end up | Who asks | Silent for what was said… |
+//! |---|---|---|
+//! | the captions on the picture (every file and the live), also when a scene starts or is switched to | here, [`SpeechGate::fill`] | before the recording, in a pause, before a pause that is over, before the live, muted, with no microphone in it, after it |
+//! | the live's captions track (CEA-608) | here, [`SpeechGate::air`] | the same |
+//! | the `.vtt`, a translation's `.vtt`, the Director (chapter titles, the summary) | the app, `captions::to_hear`: the sound is cut to the recording before the model hears it | before the recording, in a pause, muted, with no microphone in it, after it (what was said before a live is in the file) |
 //!
-//! **A mute of the recording's microphone, or a panic button, belongs here**: refuse in [`SpeechGate::since`] while it is
-//! on (and take the moment it ended as a start, like a resume), and hush when it goes on. Nothing else needs to know.
-//! (The app's own ear is closed at one place too: `captions::set_muted`.)
+//! Closed unless told otherwise: until the recording says it captures the microphone nothing goes out; a captions picture
+//! says in its own file when its words were said ([`cast_core::picture::Words`]: read with its pixels, at once, so the
+//! answer is always about the words it shows), its place starts clear and is filled only here, and one that says nothing
+//! must show nothing. What already shows goes when the gate closes ([`SpeechGate::hush`]): every place the captions have
+//! turns clear, whoever put them there, and the live's track forgets what it had not sent.
+//!
+//! **A mute of the recording's microphone, or a panic button**, is [`SpeechGate::set_muted`] (through
+//! `recorder::View::mute_speech`), and the app's ear, closed at one place too: `captions::set_muted`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
-use cast_core::clock::{Pauses, Spoken};
+use cast_core::clock::{monotonic_ns, Pauses, Spoken};
+use cast_core::picture::{Picture, Words};
 use cast_core::tr;
 
-use crate::scene::PictureSlot;
+use crate::scene::{PicturePlace, WeakPlace};
 use crate::stats::lock;
 
 pub struct SpeechGate {
     pauses: Arc<Pauses>,
-    /// The recording captures the microphone.
-    mic: bool,
+    /// When the recording started (CLOCK_MONOTONIC ns).
+    origin: u64,
+    /// The recording captures the microphone (not known to, until it says so).
+    mic: AtomicBool,
+    /// The recording is over.
+    closed: AtomicBool,
     /// When the live on now began (CLOCK_MONOTONIC ns; 0: none is on).
     live_since: AtomicU64,
-    aired: Mutex<Aired>,
-}
-
-#[derive(Default)]
-struct Aired {
-    /// How many times it was hushed: what was let through before is not any more.
-    hushes: u64,
-    /// The pictures on the air that show words.
-    pictures: Vec<PictureSlot>,
-}
-
-/// Words let through at a moment, to be put on the air with [`SpeechGate::air`] (which asks again).
-#[derive(Clone, Copy, Debug)]
-pub struct Ticket {
-    spoken: Spoken,
-    hushes: u64,
+    muted: AtomicBool,
+    /// When the last mute ended.
+    unmuted_at: AtomicU64,
+    /// Every place on the air that shows the captions. Held while words are let out and while they are taken off: neither
+    /// happens in the middle of the other.
+    places: Mutex<Vec<WeakPlace>>,
 }
 
 impl SpeechGate {
-    pub fn new(pauses: Arc<Pauses>, mic: bool) -> SpeechGate {
-        SpeechGate { pauses, mic, live_since: AtomicU64::new(0), aired: Mutex::default() }
+    /// The gate of a recording that started at `origin`: closed until [`SpeechGate::set_mic`].
+    pub fn new(pauses: Arc<Pauses>, origin: u64) -> SpeechGate {
+        SpeechGate {
+            pauses,
+            origin,
+            mic: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            live_since: AtomicU64::new(0),
+            muted: AtomicBool::new(false),
+            unmuted_at: AtomicU64::new(0),
+            places: Mutex::default(),
+        }
     }
 
-    /// Since when what is said may go out, for a recording that started at `origin` (CLOCK_MONOTONIC ns); why nothing
-    /// may, now.
-    pub fn since(&self, origin: u64) -> Result<u64, String> {
-        if !self.mic {
+    /// Whether the recording captures the microphone.
+    pub fn set_mic(&self, captured: bool) {
+        self.mic.store(captured, Ordering::Release);
+    }
+
+    /// A live begins now (CLOCK_MONOTONIC ns), or the one on ended (None). Beginning, [`SpeechGate::hush`] after it.
+    pub fn set_live_since(&self, now: Option<u64>) {
+        self.live_since.store(now.unwrap_or(0), Ordering::Release);
+    }
+
+    /// The microphone is muted, or not any more, at `now`. Muted, [`SpeechGate::hush`] after it.
+    pub fn set_muted(&self, muted: bool, now: u64) {
+        if !muted {
+            self.unmuted_at.store(now, Ordering::Release);
+        }
+        self.muted.store(muted, Ordering::Release);
+    }
+
+    /// The recording is over: nothing goes out any more.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// Since when (CLOCK_MONOTONIC ns) what is said may go out; why nothing may, now.
+    pub fn since(&self) -> Result<u64, String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(outside());
+        }
+        if !self.mic.load(Ordering::Acquire) {
             return Err(tr("This recording does not capture the microphone: what is said does not go out").into());
         }
-        let running = self.pauses.running_since(origin).ok_or_else(|| tr("The recording is paused: what is said does not go out").to_string())?;
-        Ok(running.max(self.live_since.load(Ordering::Acquire)))
+        if self.muted.load(Ordering::Acquire) {
+            return Err(tr("The microphone is muted: what is said does not go out").into());
+        }
+        let running =
+            self.pauses.running_since(self.origin).ok_or_else(|| tr("The recording is paused: what is said does not go out").to_string())?;
+        Ok(running.max(self.live_since.load(Ordering::Acquire)).max(self.unmuted_at.load(Ordering::Acquire)))
     }
 
     /// Whether words said then may go out `now`.
-    fn check(&self, spoken: Spoken, origin: u64, now: u64) -> Result<(), String> {
-        let since = self.since(origin)?;
+    fn check(&self, spoken: Spoken, now: u64) -> Result<(), String> {
+        let since = self.since()?;
         if spoken.from_ns < since || spoken.to_ns < spoken.from_ns || spoken.to_ns > now {
             return Err(outside());
         }
         Ok(())
     }
 
-    /// Lets words said then through, or says why not.
-    pub fn ticket(&self, spoken: Spoken, origin: u64, now: u64) -> Result<Ticket, String> {
-        // (the count first: a hush from here on takes the ticket away)
-        let hushes = lock(&self.aired).hushes;
-        self.check(spoken, origin, now)?;
-        Ok(Ticket { spoken, hushes })
+    /// Runs `f` (it puts the words said then on the air: in memory, no wait) if they may go out; why not.
+    pub fn air<T>(&self, spoken: Spoken, f: impl FnOnce() -> T) -> Result<T, String> {
+        self.air_at(spoken, monotonic_ns(), f)
     }
 
-    /// Puts words let through on the air with `f` (which hands over the pictures that show them), unless something
-    /// hushed them meanwhile. Nothing hushes while `f` runs: `f` only moves what is ready (no file, no wait).
-    pub fn air<T>(&self, t: Ticket, origin: u64, now: u64, f: impl FnOnce(&mut Vec<PictureSlot>) -> T) -> Result<T, String> {
-        let mut aired = lock(&self.aired);
-        if aired.hushes != t.hushes {
-            return Err(outside());
+    fn air_at<T>(&self, spoken: Spoken, now: u64, f: impl FnOnce() -> T) -> Result<T, String> {
+        let _held = lock(&self.places);
+        self.check(spoken, now)?;
+        Ok(f())
+    }
+
+    /// Fills a place of the captions with `picture`, read from their file: its words if they may go out, else nothing
+    /// (clear, and why). The place is known from now on: a hush clears it.
+    pub(crate) fn fill(&self, place: &PicturePlace, picture: Picture) -> Result<(), String> {
+        self.fill_at(place, picture, monotonic_ns())
+    }
+
+    fn fill_at(&self, place: &PicturePlace, picture: Picture, now: u64) -> Result<(), String> {
+        let mut places = lock(&self.places);
+        places.retain(|w| Weak::strong_count(w) > 0);
+        if !places.iter().any(|w| place.is(w)) {
+            places.push(place.downgrade());
         }
-        self.check(t.spoken, origin, now)?;
-        Ok(f(&mut aired.pictures))
+        let may = match picture.words {
+            Words::Captions(None) => Ok(()),
+            Words::Captions(Some(spoken)) => self.check(spoken, now),
+            Words::None => Err(outside()),
+        };
+        place.set(if may.is_ok() { picture } else { picture.cleared() });
+        may
     }
 
-    /// Puts a picture that shows no words on the air with `f`: kept to be cleared at a hush too (its file may have got
-    /// words since it was said to have none).
-    pub fn put<T>(&self, f: impl FnOnce(&mut Vec<PictureSlot>) -> T) -> T {
-        f(&mut lock(&self.aired).pictures)
-    }
-
-    /// A live begins now (CLOCK_MONOTONIC ns), or the one on ended (None).
-    pub fn set_live_since(&self, now: Option<u64>) {
-        self.live_since.store(now.unwrap_or(0), Ordering::Release);
-    }
-
-    /// Takes the words on the air off it, and those on their way: the pictures that show them turn clear, and `f` hushes
-    /// the live's captions track. In memory only (a pause never waits on a disk or a driver).
+    /// Takes what was said off the air, after the gate closed (a pause, a mute) or narrowed (a live beginning): every
+    /// place of the captions turns clear, and `f` hushes the live's captions track. In memory only (a pause never waits on
+    /// a disk or a driver).
     pub fn hush(&self, f: impl FnOnce()) {
-        let mut aired = lock(&self.aired);
-        aired.hushes += 1;
-        for p in aired.pictures.drain(..) {
-            p.clear();
+        let places = lock(&self.places);
+        for p in places.iter().filter_map(Weak::upgrade) {
+            PicturePlace::of(p).clear();
         }
         f();
     }
@@ -121,65 +160,99 @@ fn outside() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::{put_picture, Speech};
 
     const S: u64 = 1_000_000_000;
 
-    /// A recording started at second 1, with the microphone.
-    fn gate() -> (SpeechGate, Arc<Pauses>) {
-        let pauses = Arc::new(Pauses::default());
-        (SpeechGate::new(pauses.clone(), true), pauses)
+    fn said(from: u64, to: u64) -> Spoken {
+        Spoken { from_ns: from * S, to_ns: to * S }
     }
 
-    fn goes_out(g: &SpeechGate, from: f64, to: f64, now: f64) -> bool {
-        let ns = |s: f64| (s * S as f64) as u64;
-        g.ticket(Spoken { from_ns: ns(from), to_ns: ns(to) }, S, ns(now)).and_then(|t| g.air(t, S, ns(now), |_| ())).is_ok()
+    /// A captions picture whose words were said then.
+    fn caption(spoken: Spoken) -> Picture {
+        Picture { width: 1, height: 1, rgba: vec![255; 4], words: Words::Captions(Some(spoken)) }
     }
 
+    /// What closes the gate, on a recording that started at 10 s, the words said from 20 to 24 s: what happens before the
+    /// words are ready "on time" (25 s), and after that, before they are ready "late" (35 s).
+    type Window = (&'static str, fn(&SpeechGate, &Pauses), fn(&SpeechGate, &Pauses));
+
+    const WINDOWS: [Window; 8] = [
+        ("in a pause", |_, p| assert!(p.pause(15 * S)), |_, p| assert!(p.resume(30 * S))),
+        ("into a pause", |_, p| assert!(p.pause(22 * S)), |_, p| assert!(p.resume(30 * S))),
+        ("before a pause", |_, p| assert!(p.pause(24 * S)), |_, p| assert!(p.resume(30 * S))),
+        ("before the live", |g, _| g.set_live_since(Some(24 * S)), |_, _| ()),
+        ("across the live's start", |g, _| g.set_live_since(Some(22 * S)), |_, _| ()),
+        ("muted", |g, _| g.set_muted(true, 15 * S), |g, _| g.set_muted(false, 30 * S)),
+        ("with no microphone in it", |g, _| g.set_mic(false), |_, _| ()),
+        ("after the end", |g, _| g.close(), |_, _| ()),
+    ];
+
+    /// Every place words go out of the engine × everything that must silence them × on time or late: the live's track; a
+    /// captions picture on a place already on the air (the app drew it again); on a new place (a scene starting, or
+    /// switched to). And what is said on the air goes out at all of them.
     #[test]
-    fn what_is_said_in_a_pause_never_goes_out_when_it_resumes() {
-        let (g, p) = gate();
-        assert!(goes_out(&g, 2.0, 6.0, 7.0), "recording");
-        assert!(!goes_out(&g, 0.5, 4.0, 7.0), "from before it started");
-        p.pause(10 * S);
-        assert!(!goes_out(&g, 7.0, 9.5, 11.0), "paused: nothing goes out, whenever it was said");
-        assert!(!goes_out(&g, 11.0, 14.0, 15.0), "said in the pause");
-        p.resume(20 * S);
-        assert!(!goes_out(&g, 12.0, 16.0, 21.0), "said in the pause, written after it");
-        assert!(!goes_out(&g, 18.0, 21.0, 22.0), "said across the resume");
-        assert!(goes_out(&g, 20.0, 24.0, 25.0), "said since it resumed");
+    fn nothing_said_in_a_window_goes_out_anywhere() {
+        let words = said(20, 24);
+        let out = |g: &Arc<SpeechGate>, shown: &PicturePlace, now: u64| -> [bool; 3] {
+            let new = PicturePlace::new();
+            [
+                g.air_at(words, now, || ()).is_ok(),
+                g.fill_at(shown, caption(words), now).is_ok() && shown.shows_anything(),
+                g.fill_at(&new, caption(words), now).is_ok() && new.shows_anything(),
+            ]
+        };
+        for (name, close, reopen) in WINDOWS {
+            let pauses = Arc::new(Pauses::default());
+            let g = Arc::new(SpeechGate::new(pauses.clone(), 10 * S));
+            let shown = PicturePlace::new();
+            assert_eq!(out(&g, &shown, 25 * S), [false; 3], "closed until it says it captures the microphone");
+            g.set_mic(true);
+            assert_eq!(out(&g, &shown, 25 * S), [true; 3], "said on the air");
+            close(&g, &pauses);
+            let mut told = 0;
+            g.hush(|| told += 1);
+            assert!(!shown.shows_anything() && told == 1, "{name}: what showed is gone");
+            assert_eq!(out(&g, &shown, 25 * S), [false; 3], "{name}, on time");
+            reopen(&g, &pauses);
+            assert_eq!(out(&g, &shown, 35 * S), [false; 3], "{name}, late");
+            assert!(!shown.shows_anything());
+        }
+        let g = SpeechGate::new(Arc::default(), 10 * S);
+        g.set_mic(true);
+        for (what, s, now) in [("before it started", said(8, 12), 25), ("not said yet", said(20, 30), 25), ("backwards", said(24, 20), 25)] {
+            assert!(g.air_at(s, now * S, || ()).is_err(), "{what}");
+        }
     }
 
+    /// Every place of the captions goes clear at a hush, whoever put them there and whatever its file says; a picture that
+    /// does not say it is the captions' never fills a place of theirs, and one that is shows nowhere until it is said where.
     #[test]
-    fn a_late_transcription_after_a_pause_does_not_go_out() {
-        let (g, p) = gate();
-        // said while recording (6 to 9.9 s), but written only after a pause (10 to 12 s)
-        p.pause(10 * S);
-        p.resume(12 * S);
-        assert!(!goes_out(&g, 6.0, 9.9, 13.0));
-        // let through, then hushed by a pause before it went out
-        let t = g.ticket(Spoken { from_ns: 12 * S, to_ns: 13 * S }, S, 14 * S).unwrap();
+    fn the_captions_places_are_filled_only_through_the_gate() {
+        let now = monotonic_ns();
+        let spoken = Spoken { from_ns: now - S, to_ns: now - S / 2 };
+        let plain = || Picture { words: Words::None, ..caption(spoken) };
+        // until it is said where they may show: nowhere
+        let p = PicturePlace::new();
+        assert!(put_picture(&Speech::Nowhere, &p, caption(spoken)).is_ok() && !p.shows_anything());
+        // a preview: the person's own window
+        assert!(put_picture(&Speech::Here, &p, caption(spoken)).is_ok() && p.shows_anything());
+        // a recording: through its gate (open here: then closed)
+        let g = Arc::new(SpeechGate::new(Arc::default(), now - 2 * S));
+        let gated = Speech::Gated(g.clone());
+        assert!(put_picture(&gated, &p, caption(spoken)).is_err() && !p.shows_anything(), "closed at first");
+        g.set_mic(true);
+        assert!(put_picture(&gated, &p, caption(spoken)).is_ok() && p.shows_anything());
+        assert!(put_picture(&gated, &p, plain()).is_err() && !p.shows_anything(), "not the captions' any more: nothing shows");
+        // a picture of anything else is not the captions': shown anywhere
+        let other = PicturePlace::new();
+        assert!(put_picture(&gated, &other, plain()).is_ok() && other.shows_anything());
+        // two places (two formats, a scene switched to): all cleared, the other picture stays
+        let q = PicturePlace::new();
+        for place in [&p, &q] {
+            put_picture(&gated, place, caption(spoken)).unwrap();
+        }
         g.hush(|| ());
-        assert!(g.air(t, S, 14 * S, |_| ()).is_err());
-    }
-
-    #[test]
-    fn what_is_said_before_going_live_does_not_go_out() {
-        let (g, _) = gate();
-        assert!(goes_out(&g, 5.0, 9.0, 10.0), "recording, no live: on the recording's picture");
-        g.set_live_since(Some(30 * S));
-        assert!(!goes_out(&g, 25.0, 29.0, 31.0), "said just before");
-        assert!(!goes_out(&g, 28.0, 32.0, 33.0), "said across its start");
-        assert!(goes_out(&g, 30.5, 34.0, 35.0), "said since");
-        g.set_live_since(None);
-        assert!(goes_out(&g, 25.0, 29.0, 36.0), "no live: the recording's stretch again");
-    }
-
-    #[test]
-    fn a_recording_without_the_microphone_lets_no_word_out_and_times_must_be_real() {
-        let g = SpeechGate::new(Arc::new(Pauses::default()), false);
-        assert!(!goes_out(&g, 2.0, 6.0, 7.0));
-        let (g, _) = gate();
-        assert!(!goes_out(&g, 6.0, 2.0, 7.0), "backwards");
-        assert!(!goes_out(&g, 6.0, 9.0, 7.0), "not said yet");
+        assert!(!p.shows_anything() && !q.shows_anything() && other.shows_anything());
     }
 }

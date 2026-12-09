@@ -1,4 +1,4 @@
-//! What is said goes out only when it was said on the air (`cast_engine::speech`), on a real recording: a scene of
+//! What is said goes out only when it was said on the air (`cast_engine::speech`), on real recordings: a scene of
 //! pictures alone (no screen), on the GPU and with the machine's encoder (skipped where there is none), the caption a
 //! blue picture over a red one, and the live to a local ffmpeg.
 //!
@@ -17,21 +17,28 @@ use cast_engine::scene::{Layer, Scene};
 
 const MS: u64 = 1_000_000;
 
-fn picture(dir: &Path, name: &str, rgba: [u8; 4]) -> PathBuf {
-    let p = dir.join(name);
-    std::fs::write(&p, cast_core::picture::encode(16, 16, &rgba.repeat(256))).unwrap();
-    std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+fn write(dir: &Path, name: &str, header: Vec<u8>, rgba: [u8; 4]) -> PathBuf {
+    let (p, tmp) = (dir.join(name), dir.join("new"));
+    std::fs::write(&tmp, [header, rgba.repeat(256)].concat()).unwrap();
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    std::fs::rename(&tmp, &p).unwrap();
     p
 }
 
-const BLUE: [u8; 4] = [0, 0, 255, 255];
+/// The captions' picture as the app draws it: its words (blue) said then, or none.
+fn caption(dir: &Path, spoken: Option<Spoken>) -> PathBuf {
+    let blue = if spoken.is_some() { [0, 0, 255, 255] } else { [0; 4] };
+    write(dir, "legenda.kci", cast_core::picture::captions_header(16, 16, spoken), blue)
+}
 
-/// A recording of a red picture with the captions' picture (nothing yet) over it; None where nothing can record.
-fn start(name: &str, mic: Option<AudioChoice>) -> Option<(PathBuf, PathBuf, Recorder)> {
+/// A recording of a red picture with the captions' picture over it (`stale`: with words of before it); None where nothing
+/// can record.
+fn start(name: &str, mic: Option<AudioChoice>, stale: bool) -> Option<(PathBuf, PathBuf, Recorder)> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("speech-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (red, caption) = (picture(&dir, "red.kci", [255, 0, 0, 255]), picture(&dir, "legenda.kci", [0; 4]));
+    let red = write(&dir, "red.kci", cast_core::picture::encode(16, 16, &[]), [255, 0, 0, 255]);
+    let caption = caption(&dir, stale.then(|| said(800, 100)));
     let whole = Rect { x: 0, y: 0, width: 640, height: 360 };
     let layers = vec![Layer::plain(Source::Image { path: red.clone() }, whole), Layer::plain(Source::Image { path: caption.clone() }, whole)];
     let mut o = RecordOptions::new(Source::Image { path: red }, dir.join("cena.mp4"));
@@ -73,41 +80,28 @@ fn shows(file: &Path, at_s: f64) -> bool {
     out[2] > 180
 }
 
-/// The pictures the app drew on the air are cleared at a pause and when a live begins, and a recording without the
-/// microphone lets no word out.
+/// A recording without the microphone lets no word out: not the ones its captions' picture already had when it started, not
+/// the ones drawn since, not on the live.
 #[test]
-fn a_pause_and_a_live_beginning_clear_the_captions() {
-    let Some((dir, caption, rec)) = start("clear", None) else { return };
+fn a_recording_without_the_microphone_lets_no_word_out() {
+    let Some((dir, path, rec)) = start("no-mic", None, true) else { return };
     let (view, file) = (rec.view(), dir.join("cena.mp4"));
     wait(1500);
-    assert!(view.refresh_picture(&caption, Some(said(800, 100))).is_err(), "no microphone in it: no word out");
-    assert!(view.live_caption("palavras", false, said(800, 100)).is_err());
-    let now = || rec.status().duration_s;
-    let mut marks = Vec::new();
-    // the app's picture (it says it shows no words: it is cleared all the same)
-    picture(&dir, "legenda.kci", BLUE);
-    assert_eq!(view.refresh_picture(&caption, None), Ok(1));
+    let at_start = rec.status().duration_s - 0.3;
+    caption(&dir, Some(said(800, 100)));
+    assert!(view.refresh_picture(&path).is_err());
     wait(800);
-    marks.push((now() - 0.2, true, "shown"));
-    view.pause().unwrap();
-    wait(500);
-    view.resume().unwrap();
-    wait(800);
-    marks.push((now() - 0.3, false, "cleared by the pause"));
-    assert_eq!(view.refresh_picture(&caption, None), Ok(1));
-    wait(800);
-    marks.push((now() - 0.2, true, "shown again"));
+    let since = rec.status().duration_s - 0.3;
     // (a server that is not there: the live tries on)
     view.live_start(vec![Destination { name: "x".into(), url: "rtmp://127.0.0.1:9/live".into(), key: "k".into() }]).unwrap();
-    wait(800);
-    marks.push((now() - 0.3, false, "cleared by the live beginning"));
-    assert!(view.live_caption("palavras", false, said(300, 100)).is_err(), "no microphone in it: no word on the live either");
+    wait(400);
+    assert!(view.live_caption("palavras", false, said(300, 100)).is_err());
     view.live_stop().unwrap();
+    assert_eq!(rec.status().speech_since_ns, 0);
     rec.stop().unwrap();
     if Command::new("ffmpeg").arg("-version").output().is_ok() {
-        for (at, blue, what) in marks {
-            assert_eq!(shows(&file, at), blue, "{what} ({at:.2} s)");
-        }
+        assert!(!shows(&file, at_start), "the words it had when it started");
+        assert!(!shows(&file, since), "the words drawn since");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -130,15 +124,20 @@ fn server(port: u16, out: &Path) -> Child {
 #[ignore = "needs a GPU, ffmpeg and a virtual microphone in the session's PipeWire"]
 fn only_what_is_said_on_the_air_goes_out() {
     let mic = cast_testkit::NullSink::create_source("kalango-cast-test-fala").expect("a virtual microphone");
-    let Some((dir, caption, rec)) = start("air", Some(AudioChoice::Named(mic.name.clone()))) else { panic!("cannot record") };
+    let Some((dir, path, rec)) = start("air", Some(AudioChoice::Named(mic.name.clone())), true) else { panic!("cannot record") };
     let (view, file, flv) = (rec.view(), dir.join("cena.mp4"), dir.join("live.flv"));
     let now = || rec.status().duration_s;
+    // the captions drawn again, with words said then (or none)
+    let show = |spoken| {
+        caption(&dir, spoken);
+        view.refresh_picture(&path)
+    };
     let mut marks = Vec::new();
     wait(2500);
+    marks.push((now() - 0.2, false, "the words of before it, there when it started"));
     assert!(rec.status().captures_mic, "{:?}", rec.status().audio_error);
     // recording: what is said shows
-    picture(&dir, "legenda.kci", BLUE);
-    assert_eq!(view.refresh_picture(&caption, Some(said(800, 100))), Ok(1));
+    assert_eq!(show(Some(said(800, 100))), Ok(1));
     wait(800);
     marks.push((now() - 0.2, true, "said while it records"));
     // said in a pause: not then, not when it resumes; nor what was said before the pause, written after it
@@ -146,22 +145,43 @@ fn only_what_is_said_on_the_air_goes_out() {
     view.pause().unwrap();
     wait(1000);
     let in_pause = said(800, 100);
-    assert!(view.refresh_picture(&caption, Some(in_pause)).is_err() && view.refresh_picture(&caption, Some(before_pause)).is_err());
+    assert!(show(Some(in_pause)).is_err() && show(Some(before_pause)).is_err());
     view.resume().unwrap();
     for s in [in_pause, before_pause, said(300, 0)] {
-        assert!(view.refresh_picture(&caption, Some(s)).is_err(), "{s:?}");
+        assert!(show(Some(s)).is_err(), "{s:?}");
     }
     wait(1000);
     marks.push((now() - 0.4, false, "said in the pause, or before it"));
-    assert_eq!(view.refresh_picture(&caption, Some(said(700, 100))), Ok(1));
+    assert_eq!(show(Some(said(700, 100))), Ok(1));
     wait(800);
     marks.push((now() - 0.2, true, "said since it resumed"));
+    // muted: what shows goes, and nothing said meanwhile comes back with the sound
+    view.mute_speech(true);
+    wait(800);
+    marks.push((now() - 0.2, false, "muted"));
+    let muted = said(600, 100);
+    assert!(show(Some(muted)).is_err());
+    view.mute_speech(false);
+    assert!(show(Some(muted)).is_err());
+    wait(800);
+    marks.push((now() - 0.2, false, "said muted"));
+    assert_eq!(show(Some(said(600, 100))), Ok(1));
+    wait(600);
+    marks.push((now() - 0.2, true, "said since the mute"));
+    // a pause takes it off by itself, and its file, still there, does not bring it back
+    view.pause().unwrap();
+    wait(300);
+    view.resume().unwrap();
+    assert!(view.refresh_picture(&path).is_err());
+    wait(800);
+    marks.push((now() - 0.2, false, "taken off by the pause"));
+    assert_eq!(show(Some(said(600, 100))), Ok(1));
     // going live: what was said just before is not for it
     let port = 23_000 + (std::process::id() % 1000) as u16;
     let mut srv = server(port, &flv);
     let before_live = said(800, 50);
     view.live_start(vec![Destination { name: "local".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "chave".into() }]).unwrap();
-    assert!(view.refresh_picture(&caption, Some(before_live)).is_err());
+    assert!(show(Some(before_live)).is_err());
     assert!(view.live_caption("dito antes da live", false, before_live).is_err());
     wait(1000);
     marks.push((now() - 0.4, false, "said before the live"));

@@ -1011,14 +1011,21 @@ legenda. Acentos: á é í ó ú ç ñ estão no conjunto básico, à è â ê �
 (depois de uma letra simples que um decodificador sem eles mantém); o resto vira a letra simples mais próxima. Nenhuma
 palavra é trocada nem escondida. As traduções não vão na transmissão (só o idioma falado, no CC1).
 
-**O que pode ir ao ar.** Uma legenda sai segundos depois do que foi dito; por isso cada uma diz quando foi dito, e só vai
-ao ar (na faixa da transmissão e queimada na imagem) se tudo nela foi ouvido por uma gravação que capta o microfone, no
-trecho que ela grava agora (não antes do começo, numa pausa, ou antes de uma pausa) e, com uma transmissão no ar, depois
-que ela começou. Um portão só no motor (`crates/cast-engine/src/speech.rs`), perguntado de novo na hora de sair; na pausa
-e no começo da transmissão o que estava na imagem some e o que esperava na faixa é esquecido. O app corta o som de cada
-pedaço (e de cada olhada antecipada) à gravação antes do modelo, como já fazia para o `.vtt`, e as traduções vêm desse
-texto. O microfone desligado no Estúdio (o M da página Áudio é a mesma chave) cala as legendas num ponto só
-(`captions::set_muted`: o som vira silêncio antes de tudo).
+**O que pode ir ao ar.** Uma legenda sai segundos depois do que foi dito; por isso as palavras levam consigo quando foram
+ditas, e cada lugar que as mostra ou guarda pergunta por isso (a tabela está em `crates/cast-engine/src/speech.rs`):
+
+| Onde as palavras vão parar | Quem pergunta | Calado para o que foi dito… |
+|---|---|---|
+| queimadas na imagem (todos os arquivos e a transmissão), também no começo ou na troca de uma cena | o portão do motor | antes de gravar, numa pausa, antes de uma pausa que já passou, antes da transmissão, com o microfone mudo ou fora da gravação, depois dela |
+| a faixa CEA-608 da transmissão | o portão do motor | o mesmo |
+| o `.vtt`, o de cada tradução, o Diretor (capítulos e resumo) | o app: o som é cortado à gravação antes do modelo | antes de gravar, numa pausa, mudo ou fora da gravação, depois dela (o dito antes da transmissão está no arquivo) |
+
+Fechado por padrão: a imagem das legendas diz no próprio arquivo quando as suas palavras foram ditas (lido junto com os
+pixels), o lugar dela começa limpo e só o portão o enche; na pausa, no mudo e no começo da transmissão, todos os lugares
+das legendas ficam limpos e a faixa esquece o que não mandou. O mudo do Estúdio (o M da página Áudio é a mesma chave) cala
+o ouvido do app num ponto só (`captions::set_muted`); o mudo da gravação ou um botão de pânico entra por
+`View::mute_speech`. Não passa pelo portão o que só a pessoa vê: a página das legendas mostra o que ouve também numa pausa
+(quem grava a própria tela com ela aberta grava essa página), e o `kalango-agente`, neste computador, ouve tudo.
 
 Conferido com um decodificador que não é nosso, o `cc_dec` do ffmpeg 6.1 (`ffmpeg -f lavfi -i "movie=arquivo.flv[out0+subcc]"
 -map 0:1 x.srt`): um H.264 do libx264 com duas legendas pelo centro da transmissão (teste à mão

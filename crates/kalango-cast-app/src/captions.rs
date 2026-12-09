@@ -1298,6 +1298,12 @@ struct TranslateJob {
     kept: Option<Kept>,
 }
 
+/// The caption `h` to be translated into `to` (None: no caption, or no language): kept where it is.
+fn to_translate(h: &Heard, to: Vec<String>) -> Option<TranslateJob> {
+    let text = h.text.clone().filter(|_| !h.early && !to.is_empty())?;
+    Some(TranslateJob { text, to, kept: h.kept.clone() })
+}
+
 /// What the translator tells the page about a caption.
 #[derive(Debug, Default)]
 struct TranslationDone {
@@ -2120,6 +2126,23 @@ struct Heard {
     voices: [u32; crate::speakers::MAX_SPEAKERS],
     /// When it was said, if it may go out to others ([`airable`]): on the recording's picture, and on the live.
     air: Option<Spoken>,
+}
+
+/// Sends a caption where it goes besides the page's own lines (on the GTK thread), each only as far as it may be there (what
+/// silences what: `cast_engine::speech`): the captions on the video (and the page's picture of them, which shows it either
+/// way), the Director, and the live's captions track when `live` says the person wants it there.
+fn publish(h: &Heard, live: bool) {
+    let Some(t) = &h.text else { return };
+    crate::caption_layer::heard(t, Duration::from_millis(u64::from(h.speech_ms)), h.air);
+    if h.early {
+        return;
+    }
+    if let Some(k) = &h.kept {
+        tell(&k.id, &k.path, k.at_s, t);
+    }
+    if let Some(spoken) = to_the_live(h, live) {
+        to_live(t, crate::caption_layer::style() == crate::scenes::CaptionStyle::Top, spoken);
+    }
 }
 
 /// When the caption `h` goes to the live's captions track (`ticked`: the person wants it there), when it was said: only a
@@ -3608,11 +3631,9 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                     heard.air = heard.kept.as_ref().filter(|_| heard.text.is_some()).and_then(|k| airable(recording_now().as_ref(), k));
                     rest.heard(&heard);
                     // its translations, when languages are picked (never an early look's: only a piece's caption)
-                    if let Some(text) = heard.text.clone() {
-                        let to = targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-                        if !to.is_empty() {
-                            heard.translation_skipped = job_tx.try_send(TranslateJob { text, to, kept: heard.kept.clone() }).is_err();
-                        }
+                    let to = targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                    if let Some(job) = to_translate(&heard, to) {
+                        heard.translation_skipped = job_tx.try_send(job).is_err();
                     }
                     if heard_tx.send_blocking(heard).is_err() {
                         return;
@@ -3681,27 +3702,13 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                     let frac = (h.took.as_secs_f64() / 1.25).clamp(0.0, 1.0);
                     marker.set_margin_start(((f64::from(scale.width()) - 2.0) * frac).round() as i32);
                     marker.set_visible(true);
+                    publish(&h, live_check.is_active());
                     // an early look only puts what was just said on screen and in the video sooner
-                    let speech = Duration::from_millis(u64::from(h.speech_ms));
                     if h.early {
-                        if let Some(t) = &h.text {
-                            crate::caption_layer::heard(t, speech, h.air);
-                        }
                         continue;
                     }
-                    if let (Some(t), Some(k)) = (&h.text, &h.kept) {
-                        tell(&k.id, &k.path, k.at_s, t);
-                    }
-                    let live = to_the_live(&h, live_check.is_active());
                     if let Some(t) = h.text {
-                        // burned into the video where a scene has a captions layer, when it may go out (the page's
-                        // picture shows it either way)
-                        crate::caption_layer::heard(&t, speech, h.air);
                         track_last.set_label(&t);
-                        // and in the live's captions track, while a live is on
-                        if let Some(spoken) = live {
-                            to_live(&t, crate::caption_layer::style() == crate::scenes::CaptionStyle::Top, spoken);
-                        }
                         // as drawn: "01:12:31 · Pessoa 1" over the line (the voice that spoke most of it)
                         let who = heard_voices(&h.turns, &h.voices);
                         let row = vbox(2);
@@ -6695,6 +6702,132 @@ mod tests {
         assert_eq!(goes(10, &on, &status(json!({"origin_ns": 2 * S})), 15), None);
         assert_eq!(goes(10, &on, &json!({"recording": false}), 15), None);
         let _ = std::fs::remove_file(&rec);
+    }
+
+    /// Every place the app sends words to (the `.vtt`, a translation's, the Director, the live's track, a recording's captions
+    /// picture) × everything that must silence them × when they come: on time; late (the recording went on meanwhile); with
+    /// the worker so far behind that it hears the sound late; and with the scene's picture made anew after (a switch). Through
+    /// the app's own pipeline: the microphone's sink, the cut to the recording, the piece, the translator, [`publish`].
+    #[test]
+    fn nothing_said_in_a_window_reaches_anyone() {
+        use cast_capture::audio::AudioSink as _;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        const KEPT: &[&str] = &["vtt", "translation", "director"];
+        const ALL: &[&str] = &["vtt", "translation", "director", "live", "picture"];
+        static MUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let dir = std::env::temp_dir().join(format!("kalango-cast-janelas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // the recording started at 10 s; the words are said from 20 to 24 s, ready at 25 s (on time) or at 35 s (late)
+        let on = |more: Value| {
+            let mut v = json!({"recording": true, "paused": false, "captures_mic": true, "origin_ns": 10 * S, "running_since_ns": 10 * S, "speech_since_ns": 10 * S, "duration_s": 60.0});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v
+        };
+        let paused =
+            |at: u64| on(json!({"paused": true, "stretch_since_ns": 10 * S, "paused_since_ns": at * S, "running_since_ns": 0, "speech_since_ns": 0}));
+        let resumed = on(json!({"running_since_ns": 30 * S, "speech_since_ns": 30 * S}));
+        let stopped = |at: u64| json!({"recording": false, "last": {"origin_ns": 10 * S, "since_ns": 10 * S, "until_ns": at * S, "media_s": 5.0}});
+        // (what happened, muted, the engine's word at 25 s and at 35 s, who gets the words: on time, late, heard late)
+        type Case<'a> = (&'a str, bool, Value, Value, [&'a [&'a str]; 3]);
+        let cases: Vec<Case> = vec![
+            ("on the air", false, on(json!({})), on(json!({})), [ALL, ALL, ALL]),
+            ("in a pause", false, paused(15), resumed.clone(), [&[], &[], &[]]),
+            ("before a pause", false, paused(24), resumed, [KEPT, KEPT, &[]]),
+            ("before the live", false, on(json!({"speech_since_ns": 24 * S})), on(json!({"speech_since_ns": 24 * S})), [KEPT, KEPT, KEPT]),
+            (
+                "before the recording",
+                false,
+                json!({"recording": false}),
+                on(json!({"origin_ns": 30 * S, "running_since_ns": 30 * S, "speech_since_ns": 30 * S})),
+                [&[], &[], &[]],
+            ),
+            ("after the stop", false, stopped(15), stopped(15), [&[], &[], &[]]),
+            ("right before the stop", false, stopped(24), stopped(24), [KEPT, KEPT, KEPT]),
+            ("muted", true, on(json!({})), on(json!({})), [&[], &[], &[]]),
+            (
+                "with no microphone in it",
+                false,
+                on(json!({"captures_mic": false, "speech_since_ns": 0})),
+                on(json!({"captures_mic": false})),
+                [&[], &[], &[]],
+            ),
+            ("an engine that does not say", false, on(json!({"speech_since_ns": null})), on(json!({"speech_since_ns": null})), [KEPT, KEPT, KEPT]),
+        ];
+        let got: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+        let (told, sent) = (got.clone(), got.clone());
+        on_line(move |_, _, _, _| told.borrow_mut().push("director"));
+        set_live_sender(move |_, _, _| sent.borrow_mut().push("live"));
+        let n = Cell::new(0);
+        for (name, muted, at_25, at_35, expected) in &cases {
+            for (mode, want) in ["on time", "late", "heard late"].into_iter().zip(expected) {
+                n.set(n.get() + 1);
+                let rec = dir.join(format!("g{}.mp4", n.get()));
+                std::fs::write(&rec, b"").unwrap();
+                let look = |v: &Value, at: u64| {
+                    let mut v = v.clone();
+                    v["path"] = json!(rec);
+                    if v.get("last").is_some() {
+                        v["last"]["path"] = json!(rec);
+                    }
+                    recording_of(&v, at * S)
+                };
+                let (hears_at, ready_at) = match mode {
+                    "on time" => (look(at_25, 25), look(at_25, 25)),
+                    "late" => (look(at_25, 25), look(at_35, 35)),
+                    _ => (look(at_35, 35), look(at_35, 35)),
+                };
+                // the microphone
+                MUTE.store(*muted, std::sync::atomic::Ordering::Release);
+                let (tx, rx) = async_channel::bounded(2);
+                let mut mic = sink(tx, std::sync::mpsc::sync_channel(1).1);
+                mic.muted = &MUTE;
+                for k in 0..200 {
+                    mic.samples(0, &[0.2; 960 * 2], 960, (20 * S + k * 20_000_000) as i64);
+                }
+                let Ok(Window::Piece(piece, start)) = rx.try_recv() else { panic!("a piece") };
+                // the worker
+                let (part, kept) = to_hear(&piece, start, hears_at);
+                let hearing = if part.iter().any(|x| *x != 0.0) { SURE } else { Hearing::default() };
+                let model = |_: &[f32]| Ok((Some("a reunião ficou para a quinta-feira".to_string()), Duration::ZERO, None));
+                let heard = process_piece(part, hearing, kept, "pt", model, true);
+                crate::caption_layer::set_on(false);
+                crate::caption_layer::set_on(true);
+                crate::caption_layer::set_recording(true);
+                got.borrow_mut().clear();
+                if let Some(mut h) = heard {
+                    h.air = h.kept.as_ref().and_then(|k| airable(ready_at.as_ref(), k));
+                    if let Some(job) = to_translate(&h, vec!["en".into()]) {
+                        translate_job_with(job, true, |_, _| Ok((vec![("en".into(), "the meeting".into())], Duration::ZERO)));
+                    }
+                    publish(&h, true);
+                }
+                let mut to: Vec<&str> = got.borrow().clone();
+                to.extend(vtt_path(&rec).exists().then_some("vtt"));
+                to.extend(vtt_path_for(&rec, Some("en")).exists().then_some("translation"));
+                // the picture of the scene on the air, and that of one switched to (made anew)
+                for width in [640, 800] {
+                    use crate::scenes::{CaptionStyle, Purpose};
+                    let spec = crate::caption_layer::Spec {
+                        purpose: Purpose::Record,
+                        format: cast_core::Format::Landscape,
+                        width,
+                        height: 120,
+                        size: 36,
+                        style: CaptionStyle::Band,
+                    };
+                    let shows = cast_core::picture::load(&crate::caption_layer::picture(spec).unwrap()).unwrap();
+                    to.extend((shows.words != cast_core::picture::Words::Captions(None)).then_some("picture"));
+                }
+                to.sort_unstable();
+                let mut want: Vec<&str> = want.iter().flat_map(|w| std::iter::repeat_n(*w, if *w == "picture" { 2 } else { 1 })).collect();
+                want.sort_unstable();
+                assert_eq!(to, want, "said {name}, {mode}");
+            }
+        }
+        crate::caption_layer::set_on(false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An early look says when it began (its part of the piece before counted), and leaves that part out when there is a

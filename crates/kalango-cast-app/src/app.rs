@@ -499,7 +499,7 @@ impl App {
     /// why a captions layer shows nothing when the captions are turned on or off.
     fn wire_captions(self: &Rc<Self>) {
         let (socket, cred) = (self.socket.clone(), self.secret.clone());
-        crate::caption_layer::set_notify(move |paths, spoken| {
+        crate::caption_layer::set_notify(move |paths| {
             // only the daemon this app spawned (it holds its secret) shows them
             if cred.trust().secret.is_none() {
                 return;
@@ -508,8 +508,7 @@ impl App {
             let _ = std::thread::Builder::new().name("cast-captions".into()).spawn(move || {
                 // (each call reads the files as they are then: two calls crossing show the newest either way; the secret
                 // goes only to the daemon it belongs to)
-                if let Err(e) = client::call_with(&socket, "scene.picture", json!({"paths": paths, "spoken": spoken}), &cred, Duration::from_secs(3))
-                {
+                if let Err(e) = client::call_with(&socket, "scene.picture", json!({"paths": paths}), &cred, Duration::from_secs(3)) {
                     eprintln!("{}: {}", tr("Live captions"), e.message());
                 }
             });

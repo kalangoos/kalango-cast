@@ -4,6 +4,10 @@
 //! The file (`KCI1`): the magic `b"KCI1"`, the width and the height (`u32`, little-endian), then width × height × 4
 //! bytes of RGBA, straight (not premultiplied) alpha, rows top to bottom, no padding. From 1 × 1 to 7680 × 4320.
 //!
+//! The captions' picture (`KCC1`) is the same with, after the height, when the words it shows were said (from and to,
+//! `u64` CLOCK_MONOTONIC ns, little-endian; both 0: it shows none, and then every pixel must be clear): what may go out is
+//! told by that (the engine's `speech`), so it comes in the same file as the words, read with them.
+//!
 //! Only a file of the person's own is read: an absolute path, a regular file opened without following a symbolic link
 //! (and without waiting on a pipe), owned by the daemon's user, not writable by its group or by others, and exactly as
 //! long as its header says.
@@ -13,14 +17,29 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+use crate::clock::Spoken;
 use crate::{tr, trf};
 
 /// The first four bytes of a picture file.
 pub const MAGIC: &[u8; 4] = b"KCI1";
+/// The first four bytes of a captions picture's file.
+pub const CAPTIONS_MAGIC: &[u8; 4] = b"KCC1";
 /// The magic, the width and the height.
 pub const HEADER_LEN: usize = 12;
+/// …and when its words were said.
+pub const CAPTIONS_HEADER_LEN: usize = HEADER_LEN + 16;
 pub const MAX_WIDTH: u32 = 7680;
 pub const MAX_HEIGHT: u32 = 4320;
+
+/// What a picture says of the words on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Words {
+    /// It is not the captions'.
+    #[default]
+    None,
+    /// The captions': its words were said then (None: it shows none).
+    Captions(Option<Spoken>),
+}
 
 /// A picture as the GPU takes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +48,31 @@ pub struct Picture {
     pub height: u32,
     /// RGBA rows, top to bottom, with the alpha **premultiplied** (what the GPU filters without dark edges).
     pub rgba: Vec<u8>,
+    pub words: Words,
+}
+
+impl Picture {
+    /// A clear picture of the same size (the captions' one, showing no words).
+    pub fn cleared(&self) -> Picture {
+        Picture::clear(self.width, self.height)
+    }
+
+    /// A captions picture that shows nothing.
+    pub fn clear(width: u32, height: u32) -> Picture {
+        Picture { width, height, rgba: vec![0; width as usize * height as usize * 4], words: Words::Captions(None) }
+    }
+}
+
+/// The header of a captions picture's file (`width` × `height`), its words said then (None: it shows none).
+pub fn captions_header(width: u32, height: u32, spoken: Option<Spoken>) -> Vec<u8> {
+    let s = spoken.unwrap_or(Spoken { from_ns: 0, to_ns: 0 });
+    let mut out = Vec::with_capacity(CAPTIONS_HEADER_LEN);
+    out.extend_from_slice(CAPTIONS_MAGIC);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&s.from_ns.to_le_bytes());
+    out.extend_from_slice(&s.to_ns.to_le_bytes());
+    out
 }
 
 /// The bytes of a picture file of `rgba` (`width` × `height`, straight alpha): what the app writes.
@@ -41,8 +85,9 @@ pub fn encode(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Opens a picture file under the rules above and reads its header: the file, positioned at its pixels, and its size.
-fn open(path: &Path) -> Result<(File, u32, u32), String> {
+/// Opens a picture file under the rules above and reads its header: the file, positioned at its pixels, its size and what
+/// it says of its words.
+fn open(path: &Path) -> Result<(File, u32, u32, Words), String> {
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     let named = |msg: &str| trf(msg, &[("name", name.clone())]);
     if !path.is_absolute() {
@@ -69,7 +114,9 @@ fn open(path: &Path) -> Result<(File, u32, u32), String> {
         return Err(named("The picture {name} may be changed by others (writable by its group or by everyone)"));
     }
     let mut header = [0u8; HEADER_LEN];
-    if meta.len() < HEADER_LEN as u64 || f.read_exact(&mut header).is_err() || &header[..4] != MAGIC {
+    let known = meta.len() >= HEADER_LEN as u64 && f.read_exact(&mut header).is_ok();
+    let captions = known && &header[..4] == CAPTIONS_MAGIC;
+    if !captions && (!known || &header[..4] != MAGIC) {
         return Err(named("The picture {name} is not a Kalango Cast picture (KCI1)"));
     }
     let width = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
@@ -77,20 +124,28 @@ fn open(path: &Path) -> Result<(File, u32, u32), String> {
     if !(1..=MAX_WIDTH).contains(&width) || !(1..=MAX_HEIGHT).contains(&height) {
         return Err(named("The picture {name} must be from 1 × 1 to 7680 × 4320 pixels"));
     }
-    if meta.len() != HEADER_LEN as u64 + u64::from(width) * u64::from(height) * 4 {
+    let header_len = if captions { CAPTIONS_HEADER_LEN } else { HEADER_LEN };
+    if meta.len() != header_len as u64 + u64::from(width) * u64::from(height) * 4 {
         return Err(named("The picture {name} is not as long as its size says"));
     }
-    Ok((f, width, height))
+    let mut words = Words::None;
+    if captions {
+        let (mut from, mut to) = ([0u8; 8], [0u8; 8]);
+        f.read_exact(&mut from).and_then(|()| f.read_exact(&mut to)).map_err(|_| named("The picture {name} is not as long as its size says"))?;
+        let s = Spoken { from_ns: u64::from_le_bytes(from), to_ns: u64::from_le_bytes(to) };
+        words = Words::Captions(Some(s).filter(|s| s.to_ns > 0));
+    }
+    Ok((f, width, height, words))
 }
 
 /// Checks a picture file (its rules and its header, not its pixels): its size, or why it cannot be shown.
 pub fn check(path: &Path) -> Result<(u32, u32), String> {
-    open(path).map(|(_, w, h)| (w, h))
+    open(path).map(|(_, w, h, _)| (w, h))
 }
 
 /// Reads a picture file whole (checked as [`check`] does), its alpha premultiplied.
 pub fn load(path: &Path) -> Result<Picture, String> {
-    let (mut f, width, height) = open(path)?;
+    let (mut f, width, height, words) = open(path)?;
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
     let short = || {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
@@ -101,8 +156,13 @@ pub fn load(path: &Path) -> Result<Picture, String> {
     if f.read(&mut [0u8; 1]).map_err(|_| short())? != 0 {
         return Err(short());
     }
+    // captions that do not say when they were said show nothing
+    if words == Words::Captions(None) && rgba.iter().skip(3).step_by(4).any(|a| *a != 0) {
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        return Err(trf("The captions in {name} do not say when they were said", &[("name", name)]));
+    }
     premultiply(&mut rgba);
-    Ok(Picture { width, height, rgba })
+    Ok(Picture { width, height, rgba, words })
 }
 
 /// Straight alpha to premultiplied, in place (each colour times its alpha, rounded).
@@ -124,6 +184,24 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+
+    /// The captions' picture says when its words were said, with its pixels; with no words every pixel must be clear.
+    #[test]
+    fn a_captions_picture_says_when_its_words_were_said() {
+        let p = std::env::temp_dir().join(format!("kalango-cast-kcc-{}.kci", std::process::id()));
+        let write = |spoken, px: &[u8]| {
+            std::fs::write(&p, [&captions_header(1, 1, spoken)[..], px].concat()).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            load(&p)
+        };
+        let s = Spoken { from_ns: 7, to_ns: 9 };
+        assert_eq!(write(Some(s), &[1, 2, 3, 255]).unwrap().words, Words::Captions(Some(s)));
+        assert_eq!(check(&p), Ok((1, 1)));
+        assert_eq!(write(None, &[9, 9, 9, 0]).unwrap().words, Words::Captions(None));
+        assert!(write(None, &[9, 9, 9, 1]).is_err(), "words nobody says when they were said");
+        assert!(write(Some(s), &[1, 2, 3]).is_err(), "cut");
+        let _ = std::fs::remove_file(&p);
+    }
 
     /// A folder of the test's own in the temporary folder (never the person's home).
     fn scratch(name: &str) -> PathBuf {
