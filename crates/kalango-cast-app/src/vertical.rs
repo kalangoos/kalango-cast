@@ -376,7 +376,11 @@ mod tests {
         let v = i.video().unwrap();
         assert_eq!((v.width, v.height), (1080, 1920));
         assert!((4.8..=5.2).contains(&i.duration_s()), "{}", i.duration_s());
-        assert_eq!(i.audio().count(), 1, "one sound: the tracks mixed");
+        assert_eq!(i.audio().count(), 1, "one sound: the recording's mix");
+        // the mix alone (0.3), never it and its sources summed again (0.6)
+        let sound = clip::read_sound(&p, (Duration::from_secs(1), Duration::from_secs(4)), None, &AtomicBool::new(false)).unwrap();
+        let peak = sound.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!((0.25..0.4).contains(&peak), "the mix's level: {peak}");
         assert!(i.is_ours() && !i.is_unfinished() && v.sync_samples >= 3, "{v:?}");
         let again = cut(&clip, &AtomicBool::new(false), &|_| {}).unwrap();
         assert_ne!(again, p);
@@ -386,7 +390,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A recording of 8 s, 640 × 360 at 30, two sound tracks, written by our own writer.
+    /// A recording of 8 s, 640 × 360 at 30, written by our own writer as the recorder does: its mix (a tone at 0.3), then
+    /// its two sources (the same tone at 0.15 each).
     fn recording(path: &Path) -> Result<(), String> {
         let caps = cast_encode::probe();
         let kind = cast_encode::choose(&caps, None, VideoCodec::H264).ok_or("no encoder")?;
@@ -394,11 +399,12 @@ mod tests {
         let s = Settings { codec: VideoCodec::H264, width: 640, height: 360, fps: 30, bitrate_kbps: 2000, keyframe_interval_s: 2 };
         let mut enc = cast_encode::open(kind, &s, gl).map_err(|e| e.0)?;
         let config = avc::codec_config(VideoCodec::H264, enc.parameter_sets()).ok_or("config")?;
-        let mut opus = OpusEncoder::new(2, 96_000).map_err(|e| e.0)?;
+        // (one encoder a track: each is a stream of its own)
+        let mut opus = [(); 3].map(|_| OpusEncoder::new(2, 96_000));
         let sound = |name: &str| AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: name.into() };
         let config = Config {
             video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config }),
-            audio: vec![sound("Desktop"), sound("Microphone")],
+            audio: vec![sound("Mix"), sound("Desktop"), sound("Microphone")],
             fragment_ns: 1_000_000_000,
             sync: false,
         };
@@ -415,9 +421,10 @@ mod tests {
             let key = avc::annexb_to_sample(VideoCodec::H264, &out.data, &mut sample) || out.keyframe;
             w.write_video(&sample, pts, key).map_err(|e| e.to_string())?;
             for p in (pts / 20_000_000)..((k + 1) * 1_000_000_000 / 30 / 20_000_000) {
-                let pcm: Vec<f32> = (0..FRAME_SAMPLES).flat_map(|i| [((i as f32) * 0.06).sin() * 0.3; 2]).collect();
-                opus.encode_frame(&pcm, &mut packet).map_err(|e| e.0)?;
-                for t in 0..2 {
+                for (t, level) in [(0, 0.3), (1, 0.15), (2, 0.15)] {
+                    let pcm: Vec<f32> = (0..FRAME_SAMPLES).flat_map(|i| [((i as f32) * 0.06).sin() * level; 2]).collect();
+                    let opus = opus[t].as_mut().map_err(|e| e.0.clone())?;
+                    opus.encode_frame(&pcm, &mut packet).map_err(|e| e.0)?;
                     w.write_audio(t, &packet, p * 20_000_000, FRAME_SAMPLES as u32).map_err(|e| e.to_string())?;
                 }
             }
