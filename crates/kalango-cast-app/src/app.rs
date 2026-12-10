@@ -3006,7 +3006,8 @@ impl App {
         w.banner_settings.set_visible(first.as_ref().is_some_and(|b| b.close == Some(BannerClose::Notice) && is_panic_text(&b.text)));
         self.render_more_banners(all.get(1..).unwrap_or_default());
         if let Some(t) = &text {
-            w.banner_label.set_label(&cast_core::text::humane(t));
+            // (a reason shown alone, whoever made it, reads as a sentence: T62)
+            w.banner_label.set_label(&cast_core::text::sentence(t));
         }
         for (class, on) in [("error", error), ("done", done)] {
             if on {
@@ -3050,7 +3051,7 @@ impl App {
             let ic = crate::ui::widgets::icon(if b.done { "check" } else { "alert" }, 16, &["banner-icon"]);
             ic.set_valign(gtk::Align::Start);
             row.append(&ic);
-            let l = label(&cast_core::text::humane(&b.text), &["t12", "semibold"]);
+            let l = label(&cast_core::text::sentence(&b.text), &["t12", "semibold"]);
             l.set_hexpand(true);
             // (the whole row's width: the page's labels start at their own)
             l.set_halign(gtk::Align::Fill);

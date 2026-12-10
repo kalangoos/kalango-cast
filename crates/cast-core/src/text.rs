@@ -194,9 +194,36 @@ pub fn humane(text: &str) -> String {
     out
 }
 
+/// `text` as a sentence of its own: [`humane`], its first letter a capital (a reason made to be said mid-sentence, "the
+/// recording service did not answer in time", starts the message when it is shown alone: T62). Only the first
+/// character: a quote or a path first is left as it is.
+pub fn sentence(text: &str) -> String {
+    let text = humane(text);
+    let mut c = text.chars();
+    match c.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(c).collect(),
+        _ => text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reason shown alone starts with a capital, whatever made it (T62: "o serviço de gravação não respondeu a
+    /// tempo"); what already starts right, a quote, a path or nothing are left as they are.
+    #[test]
+    fn a_reason_shown_alone_starts_with_a_capital() {
+        assert_eq!(sentence("o serviço de gravação não respondeu a tempo"), "O serviço de gravação não respondeu a tempo");
+        assert_eq!(sentence("ícone sumiu"), "Ícone sumiu");
+        assert_eq!(sentence("Já começa certo."), "Já começa certo.");
+        assert_eq!(sentence("“falso.png” não abre"), "“falso.png” não abre");
+        assert_eq!(sentence("/v/a.mp4: cheio"), "/v/a.mp4: cheio");
+        assert_eq!(sentence(""), "");
+        // the system's words in it said plainly too
+        let full = std::io::Error::from_raw_os_error(libc::ENOSPC).to_string();
+        assert_eq!(sentence(&format!("not saved: {full}")), format!("Not saved: {}", os_error(libc::ENOSPC)));
+    }
 
     /// No message says "os error N" (round 36): the system's words with it are said plainly, wherever they are in the
     /// text (ours, or English from another process); anything else is left as it is.
