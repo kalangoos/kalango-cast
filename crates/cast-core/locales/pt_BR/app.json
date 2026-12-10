@@ -1349,5 +1349,7 @@
   "the portal: {why}": "o portal: {why}",
   "ended with code {code}": "terminou com o código {code}",
   "stopped by signal {signal}": "parou pelo sinal {signal}",
-  "Nothing here could open its folder (the desktop's portal, gio and xdg-open were tried: {why}). The file is here:": "Nada aqui conseguiu abrir a pasta dele (foram tentados o portal da área de trabalho, o gio e o xdg-open: {why}). O arquivo fica aqui:"
+  "Nothing here could open its folder (the desktop's portal, gio and xdg-open were tried: {why}). The file is here:": "Nada aqui conseguiu abrir a pasta dele (foram tentados o portal da área de trabalho, o gio e o xdg-open: {why}). O arquivo fica aqui:",
+  "Nothing is recorded: the preview only shows the picture, in this window.": "Nada é gravado: a prévia só mostra a imagem, nesta janela.",
+  "Nothing is recorded: the meters only show how loud each sound is, in this window.": "Nada é gravado: os medidores só mostram o volume de cada som, nesta janela."
 }

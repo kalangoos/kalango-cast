@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::client::{self, CallError, EventLink};
 use crate::daemon::{self, Service};
 use crate::model::{
-    format_timer, CaptureState, DaemonState, DialogKeys, Effect, Model, Msg, Phase, Profile, RequestFacts, Scope, SourceList, StartConfig,
+    format_timer, Asked, CaptureState, DaemonState, DialogKeys, Effect, Model, Msg, Phase, Profile, RequestFacts, Scope, SourceList, StartConfig,
 };
 use crate::motion::{self, Spring};
 use crate::panic_key::{Next, Stage};
@@ -3093,8 +3093,9 @@ impl App {
     fn open_dialog(self: &Rc<Self>, request_id: &str, what: &str, facts: Option<&RequestFacts>, own: bool) {
         // a new showing (its arming starts now); marked new when it comes where another was just taken away
         let new = self.model.borrow_mut().dialog_shown(request_id, Instant::now());
+        let kind = self.model.borrow().own_kind(request_id);
         self.dialog_enter.set(false);
-        let DialogParts { window: dialog, deny, allow, countdown, deny_block, scopes, .. } = build_dialog(what, facts, own, new);
+        let DialogParts { window: dialog, deny, allow, countdown, deny_block, scopes, .. } = build_dialog(what, facts, own, new, kind);
         // "for how long": a real click or key only (another program must not turn "only now" into "always" under the
         // person's click on Allow), for the request on the screen
         for (scope, b) in &scopes {
@@ -3428,13 +3429,18 @@ struct DialogParts {
     /// "For how long": only now, and what the service may allow beyond it for who asks (this window: the session and
     /// always; another program: its session at most; one it cannot be sure of: nothing more).
     scopes: Vec<(Scope, gtk::Button)>,
+    /// The note under "for how long": what a recording shows while it runs, or that nothing is recorded (a preview, the
+    /// meters' levels).
+    #[cfg_attr(not(test), allow(dead_code))]
+    note: gtk::Label,
 }
 
 /// The consent dialog for a request: who asks; what is captured (the microphone, the computer's sound, the source and the
 /// file, each on a line of its own that stays in view whatever the rest says, cut with "…" when long); the service's
 /// whole description in a box of its own that scrolls (its scroll bar always shown); for how long; and the buttons.
 /// `new`: it comes where another request was just taken away (withdrawn, replaced, expired): marked so, at the top.
-fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) -> DialogParts {
+/// `kind`: which of the window's own asks it is (None: another program's, always a recording).
+fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool, kind: Option<Asked>) -> DialogParts {
     use crate::ui::widgets::{icon, line_height, spacer};
     // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
     let dialog = gtk::Window::builder()
@@ -3666,7 +3672,17 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
     dot.set_size_request(8, 8);
     dot.set_valign(gtk::Align::Start);
     warn.append(&dot);
-    let wl = label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["t11", "text2"]);
+    // what the person sees once it is allowed: a recording's red dot, or (nothing recorded) only the picture or the meters
+    let wl = label(
+        match kind {
+            Some(Asked::Preview) => tr("Nothing is recorded: the preview only shows the picture, in this window."),
+            Some(Asked::Levels) => tr("Nothing is recorded: the meters only show how loud each sound is, in this window."),
+            Some(Asked::Recording) | None => {
+                tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny.")
+            }
+        },
+        &["t11", "text2"],
+    );
     wl.set_wrap(true);
     wl.set_max_width_chars(1);
     wl.set_hexpand(true);
@@ -3709,7 +3725,7 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
         b
     });
     dialog.set_child(Some(&root));
-    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, media, details: what_scroll, new_mark, deny_block, scopes }
+    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, media, details: what_scroll, new_mark, deny_block, scopes, note: wl }
 }
 
 /// "Allow now": not a button. A button can be pressed through the accessibility bus (AT-SPI's "click" action, which
@@ -3988,8 +4004,26 @@ mod tests {
             // (one test: GTK is started once per process, on one thread)
             the_facts_stay_in_view();
             the_dialog_offers_only_what_applies();
+            the_note_says_whether_anything_is_recorded();
             the_grants_list_shows_and_removes();
         });
+    }
+
+    /// The note under "for how long" speaks of a recording's red dot only for a recording (ours or another program's); the
+    /// window's preview and meters say nothing is recorded (they said "while recording…" on a question that records
+    /// nothing).
+    fn the_note_says_whether_anything_is_recorded() {
+        let note = |own: bool, kind: Option<Asked>| {
+            let parts = build_dialog("x", None, own, false, kind);
+            let said = parts.note.label().to_string();
+            parts.window.destroy();
+            said
+        };
+        let recording = tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny.");
+        assert_eq!(note(true, Some(Asked::Recording)), recording);
+        assert_eq!(note(false, None), recording, "another program's request records");
+        assert_eq!(note(true, Some(Asked::Preview)), tr("Nothing is recorded: the preview only shows the picture, in this window."));
+        assert_eq!(note(true, Some(Asked::Levels)), tr("Nothing is recorded: the meters only show how loud each sound is, in this window."));
     }
 
     /// "For how long" offers only what the service gives who asks, never a button that does nothing: this window all
@@ -3997,7 +4031,7 @@ mod tests {
     fn the_dialog_offers_only_what_applies() {
         let offered = |scopes: Vec<Scope>, note: &str, own: bool| {
             let f = RequestFacts { program: "pid 1 · /usr/bin/x".into(), scopes, grant_note: note.into(), window: own, ..RequestFacts::default() };
-            let parts = build_dialog("x", Some(&f), own, false);
+            let parts = build_dialog("x", Some(&f), own, false, None);
             assert!(parts.scopes.iter().all(|(_, b)| b.is_sensitive() && b.tooltip_text().is_some()), "no decoy");
             assert!(parts.scopes.first().is_some_and(|(s, b)| *s == Scope::Once && b.has_css_class("on")), "only now, chosen");
             let got: Vec<Scope> = parts.scopes.iter().map(|(s, _)| *s).collect();
@@ -4082,7 +4116,7 @@ mod tests {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(&stylesheet(false));
         gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
-        let parts = build_dialog(&what, Some(&facts), false, true);
+        let parts = build_dialog(&what, Some(&facts), false, true, None);
         parts.window.present();
         let ctx = glib::MainContext::default();
         let end = Instant::now() + Duration::from_secs(3);
@@ -4132,7 +4166,7 @@ mod tests {
         in_view(parts.deny.upcast_ref(), "Deny");
         let block = parts.deny_block.as_ref().expect("another program's request");
         in_view(block.upcast_ref(), "Deny and do not ask again");
-        assert!(build_dialog("x", None, true, false).deny_block.is_none(), "our own start: plain Deny only");
+        assert!(build_dialog("x", None, true, false, Some(Asked::Recording)).deny_block.is_none(), "our own start: plain Deny only");
         // the block answers real input only, like "Allow": not a button, nothing to activate from outside
         assert!(!block.is::<gtk::Button>());
         assert_ne!(block.accessible_role(), gtk::AccessibleRole::Button);

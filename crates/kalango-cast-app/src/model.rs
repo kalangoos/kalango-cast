@@ -1103,6 +1103,12 @@ impl Model {
         })
     }
 
+    /// Which of the window's own asks the request `id` is: the one held for the person under that id (None: another
+    /// program's, or one no ask waits for).
+    pub fn own_kind(&self, id: &str) -> Option<Asked> {
+        Asked::ALL.into_iter().find(|k| self.waiting(*k) == Waiting::Held(Some(id)))
+    }
+
     /// The request the dialog shows, and whether it is our own start (true) or another program's (false). Ours only
     /// when its id is the one the daemon gave our `record.start`; everything else is labelled as another program's,
     /// with the daemon's exact lines. Nothing is shown while our own start is in flight (its id is not known yet), or
@@ -3001,6 +3007,23 @@ mod tests {
         assert_eq!(m.preview, PreviewPhase::On);
         assert_eq!(m.levels_allowed(), (false, false), "a preview is no permission for the sounds");
         assert_eq!(m.update(Msg::LevelsWanted { mic: true, sound: true }), vec![Effect::AskLevels { mic: true, sound: true, ask: false }]);
+    }
+
+    /// Each of the window's own requests is known as what it asks (the dialog says nothing is recorded for a preview or
+    /// the meters); another program's is none of them.
+    #[test]
+    fn each_own_request_is_known_by_its_kind() {
+        let t0 = Instant::now();
+        for kind in Asked::ALL {
+            let mut m = ready();
+            let (ask, _) = ask_for(kind);
+            m.update(ask);
+            m.update(held_for(kind, "mine"));
+            assert_eq!(m.own_kind("mine"), Some(kind));
+            m.update(Msg::ConsentRequested(req("other", "t-other", t0)));
+            assert_eq!(m.own_kind("other"), None, "another program's");
+            assert_eq!(m.own_kind("nobody"), None);
+        }
     }
 
     /// Every kind of request the window makes, whatever the recording's phase (critic r1: the preview's own request came
