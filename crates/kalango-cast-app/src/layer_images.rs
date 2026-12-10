@@ -448,9 +448,23 @@ pub fn write_captions(
     size: f64,
     style: crate::scenes::CaptionStyle,
 ) -> Result<(), String> {
+    let (rgba, shows) = caption_picture(words.map(|(t, _)| t), width, height, size, style)?;
+    let spoken = words.filter(|_| shows).map(|(_, spoken)| spoken);
+    write_picture(path, &cast_core::picture::captions_header(width, height, spoken), &rgba).map_err(|e| e.to_string())
+}
+
+/// The captions' picture [`write_captions`] writes for `text` (None: nothing), and whether it shows any words: wrapped to
+/// the picture's width, at most the lines its height holds ([`caption_metrics`]).
+pub fn caption_picture(
+    text: Option<&str>,
+    width: u32,
+    height: u32,
+    size: f64,
+    style: crate::scenes::CaptionStyle,
+) -> Result<(Vec<u8>, bool), String> {
     let (font, max_lines) = caption_metrics(f64::from(height), size);
-    let lines = match words {
-        Some((t, _)) => {
+    let lines = match text {
+        Some(t) => {
             let measure =
                 cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).and_then(|s| cairo::Context::new(&s)).map_err(|e| e.to_string())?;
             measure.select_font_face("Inter Medium", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
@@ -461,8 +475,7 @@ pub fn write_captions(
         None => Vec::new(),
     };
     let rgba = draw_captions(&lines, width, height, font, style).map_err(|e| e.to_string())?;
-    let spoken = words.filter(|_| !lines.is_empty()).map(|(_, spoken)| spoken);
-    write_picture(path, &cast_core::picture::captions_header(width, height, spoken), &rgba).map_err(|e| e.to_string())
+    Ok((rgba, !lines.is_empty()))
 }
 
 /// Cairo's pixels (premultiplied, native-endian ARGB) as RGBA with straight alpha.

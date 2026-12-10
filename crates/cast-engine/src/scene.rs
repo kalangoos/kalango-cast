@@ -402,6 +402,10 @@ pub trait SceneSink: VideoSink {
             self.frame(&VideoFrame::Texture(*c), now_ns);
         }
     }
+
+    /// From this tick's canvas on (`now_ns`), format `format`'s canvas (`canvas` its size) shows the captions' words in
+    /// `boxes` (none: no caption): said once at each change, before that tick's [`SceneSink::canvases`].
+    fn burned(&mut self, _format: Format, _canvas: (u32, u32), _boxes: &[cast_core::burned::Boxed], _now_ns: u64) {}
 }
 
 /// A canvas the compositor draws every tick: a format of the scene, its size.
@@ -437,6 +441,9 @@ pub(crate) struct LayerShared {
     frames: u64,
     /// A picture's pixels, until the compositor uploads them (into `bufs[0]`, then its `front` for good).
     picture: Option<cast_core::picture::Picture>,
+    /// The captions' picture's words with it, until the compositor uploads it: the box of its pixels that are not clear
+    /// (None: it shows none; found where it is set, never on the compositor's thread).
+    words: Option<Option<[u32; 4]>>,
     /// A media file's pictures as it plays: the compositor writes the newest into `bufs[0]` each tick there is one.
     media: Option<Arc<Mutex<cast_capture::media::MediaFrames>>>,
     /// A media file played once, to its end: nothing of it is drawn any more (never its last picture, frozen).
@@ -586,6 +593,7 @@ pub(crate) fn put_picture(speech: &Speech, place: &PicturePlace, picture: cast_c
         let mut l = lock(&place.0);
         if l.captions && !captions {
             l.picture = Some(picture.cleared());
+            l.words = Some(None);
             return Err(tr("The captions' picture is another picture now: nothing shows there").into());
         }
         l.captions |= captions;
@@ -642,8 +650,17 @@ impl PicturePlace {
 
     /// Shows `picture` there from the compositor's next canvas.
     pub(crate) fn set(&self, picture: cast_core::picture::Picture) {
+        // (the captions' words found before the lock: the compositor never waits for it)
+        let words = match picture.words {
+            cast_core::picture::Words::None => None,
+            cast_core::picture::Words::Captions(None) => Some(None),
+            cast_core::picture::Words::Captions(Some(_)) => Some(cast_core::burned::words_box(&picture.rgba, picture.width, picture.height)),
+        };
         let mut l = lock(&self.0);
         if !l.retired {
+            if l.captions {
+                l.words = Some(words.flatten());
+            }
             l.picture = Some(picture);
         }
     }
@@ -654,6 +671,9 @@ impl PicturePlace {
         let size = l.picture.as_ref().map(|p| (p.width, p.height)).or(l.bufs[0].map(|b| (b.width, b.height)));
         if let (false, Some((width, height))) = (l.retired, size) {
             l.picture = Some(cast_core::picture::Picture::clear(width, height));
+            if l.captions {
+                l.words = Some(None);
+            }
         }
     }
 
@@ -1950,6 +1970,66 @@ fn wait_first_frames(
     }
 }
 
+/// Where the captions' words are on each canvas, told to the sink at each change ([`SceneSink::burned`]): what a clip
+/// cut from the recording later covers. Placed again every tick (a few layers: nothing allocated while nothing changes).
+struct Burn {
+    /// Each captions picture's capture as last uploaded: its slot, the box of its words (None: none), its size.
+    words: Vec<(usize, Option<[u32; 4]>, (u32, u32))>,
+    /// What each output's canvas shows, as last told.
+    shown: [Vec<cast_core::burned::Boxed>; 3],
+    /// This tick's boxes of one output (made once).
+    now: Vec<cast_core::burned::Boxed>,
+}
+
+impl Burn {
+    fn new() -> Burn {
+        Burn { words: Vec::with_capacity(8), shown: Default::default(), now: Vec::with_capacity(8) }
+    }
+
+    /// Slot `slot`'s picture was uploaded: a captions one with `words` (its words' box) or another one (None).
+    fn uploaded(&mut self, slot: usize, words: Option<Option<[u32; 4]>>, size: (u32, u32)) {
+        self.words.retain(|(s, _, _)| *s != slot);
+        if let Some(w) = words {
+            self.words.push((slot, w, size));
+        }
+    }
+
+    /// Places the words of the layers drawn this tick (`layers`, the scene on the air and, during a transition, the one
+    /// coming in: both are seen) in every output, and tells the sink what changed.
+    fn tell<'a>(
+        &mut self,
+        layers: impl Iterator<Item = &'a (Layer, usize)> + Clone,
+        drawn: impl Fn(&Layer) -> bool,
+        outputs: &[Output],
+        main: (u32, u32),
+        sink: &mut dyn SceneSink,
+        now: u64,
+    ) {
+        for (k, out) in outputs.iter().enumerate().take(self.shown.len()) {
+            self.now.clear();
+            if !self.words.is_empty() {
+                for (layer, slot) in layers.clone() {
+                    if !layer.shows_in(out.format) || layer.opacity <= 0.0 || !drawn(layer) {
+                        continue;
+                    }
+                    let Some(&(_, Some(w), size)) = self.words.iter().find(|(s, _, _)| s == slot) else { continue };
+                    let Some(crop) = layer_crop(&layer.source, layer.crop) else { continue };
+                    let place = layer.place_in(out.format, main);
+                    if let Some(b) = cast_core::burned::on_canvas(w, size, crop, place, layer.rotation, (out.width, out.height)) {
+                        self.now.push(b);
+                    }
+                }
+                self.now.sort_unstable();
+                self.now.dedup();
+            }
+            if self.now != self.shown[k] {
+                sink.burned(out.format, (out.width, out.height), &self.now, now);
+                std::mem::swap(&mut self.now, &mut self.shown[k]);
+            }
+        }
+    }
+}
+
 /// The compositor's loop: the encoder's side learns the scene's canvas's format, then gets the canvases of every output
 /// (`outputs`: the scene's own first, then its other formats) every frame until `stop` (the scene on the air; during a
 /// transition, the two scenes mixed, at the same point in every format).
@@ -1973,6 +2053,7 @@ fn compose(
     // what is handed on each tick (an output not drawn keeps id 0)
     let mut handed = [TextureFrame { id: 0, width: 0, height: 0 }; 3];
     let mut scratch = Scratch::new();
+    let mut burn = Burn::new();
     wait_first_frames(program, shared, &mut scratch, stop, FIRST_FRAMES_WAIT_NS);
     let mut next = monotonic_ns();
     while !stop.load(Ordering::Acquire) {
@@ -2029,10 +2110,13 @@ fn compose(
             let Some(sh) = slots.get(i) else { continue };
             // a picture shown for the first time: uploaded now, once (its texture is then its frame for good); a picture
             // that changed (refreshed by the app) is written into the same texture when its size is the same
-            let (picture, held, media) = {
+            let (picture, words, held, media) = {
                 let mut l = lock(sh);
-                (l.picture.take(), l.bufs[0], l.media.clone())
+                (l.picture.take(), l.words.take(), l.bufs[0], l.media.clone())
             };
+            if let Some(pic) = picture.as_ref() {
+                burn.uploaded(i, words, (pic.width, pic.height));
+            }
             // a media file's newest picture, when it has a new one: written into its texture (the same one while the
             // size stays), and its buffer given back to the player (nothing is allocated per picture)
             if let Some(m) = media {
@@ -2175,6 +2259,9 @@ fn compose(
                 gl.drop_fence(o);
             }
         }
+        // where the captions' words are now in each canvas, said before the canvases that show them
+        let on_air = p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter()));
+        burn.tell(on_air, |l| l.shown_with(&seen.focused) && !seen.covers.covers(&l.source), outputs, main, sink, now);
         drop(p);
         sink.canvases(&handed[..outputs.len()], now);
         frames.fetch_add(1, Ordering::Relaxed);
@@ -2942,6 +3029,127 @@ mod tests {
         capture.switch(&Scene { width: 64, height: 32, layers: vec![layer_of(&tall_pic)] }, Transition::Cut).unwrap();
         capture.prune();
         assert_eq!(capture.refresh_picture(&wide_again), Ok(0));
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The compositor's side of a test of the captions burned in: every canvas read back, and each change of where the
+    /// captions' words are, with the tick it came in.
+    struct Noting {
+        all: ReadBackAll,
+        burned: Arc<Mutex<Vec<(Format, (u32, u32), Vec<cast_core::burned::Boxed>, u64)>>>,
+    }
+
+    impl VideoSink for Noting {
+        fn format(&mut self, _f: &StreamFormat) {}
+        fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) -> Option<u64> {
+            None
+        }
+    }
+
+    impl SceneSink for Noting {
+        fn gl(&mut self) -> Option<&mut GlContext> {
+            Some(&mut self.all.gl)
+        }
+
+        fn canvases(&mut self, canvases: &[TextureFrame], now_ns: u64) {
+            self.all.canvases(canvases, now_ns);
+        }
+
+        fn burned(&mut self, format: Format, canvas: (u32, u32), boxes: &[cast_core::burned::Boxed], now_ns: u64) {
+            lock(&self.burned).push((format, canvas, boxes.to_vec(), now_ns));
+        }
+    }
+
+    /// On the GPU (skipped where there is none): where the captions' words are drawn in each format's canvas is said at
+    /// each change, the box of exactly the pixels they cover there (read back from the canvas), from the very canvas that
+    /// shows them; their place cleared, that nothing is there.
+    #[test]
+    fn the_captions_words_are_told_where_each_canvas_shows_them() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-burned", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // a 64 × 16 captions picture, its words white from (8, 4) to (40, 12)
+        let write = |name: &str, words: bool| {
+            let (p, tmp) = (dir.join(name), dir.join("tmp.kci"));
+            let mut rgba = vec![0u8; 64 * 16 * 4];
+            for y in 4..12 {
+                for x in 8..40 {
+                    rgba[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].copy_from_slice(&[255, 255, 255, if words { 255 } else { 0 }]);
+                }
+            }
+            let spoken = words.then_some(cast_core::clock::Spoken { from_ns: 1, to_ns: 2 });
+            let mut bytes = cast_core::picture::captions_header(64, 16, spoken);
+            bytes.extend_from_slice(&rgba);
+            std::fs::write(&tmp, bytes).unwrap();
+            std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            std::fs::rename(&tmp, &p).unwrap();
+            p
+        };
+        let (wide_pic, tall_pic) = (write("wide.kcc", false), write("tall.kcc", false));
+        // the 16:9 one across the canvas's lower half, the 9:16 one in its own place, 15 times as big
+        let wide = Layer {
+            formats: vec![Format::Landscape],
+            ..Layer::plain(Source::Image { path: wide_pic.clone() }, Rect { x: 0, y: 16, width: 64, height: 16 })
+        };
+        let tall = Layer {
+            formats: vec![Format::Vertical],
+            places: FormatPlaces { vertical: Some(Rect { x: 60, y: 1500, width: 960, height: 240 }.into()), square: None },
+            ..Layer::plain(Source::Image { path: tall_pic.clone() }, Rect { x: 0, y: 0, width: 64, height: 32 })
+        };
+        let out: Arc<Mutex<Vec<Canvas>>> = Arc::default();
+        let ticks = Arc::new(AtomicU64::new(0));
+        let burned: Arc<Mutex<Vec<(Format, (u32, u32), Vec<cast_core::burned::Boxed>, u64)>>> = Arc::default();
+        let (o2, t2, b2) = (out.clone(), ticks.clone(), burned.clone());
+        let formats = Format::Landscape.bit() | Format::Vertical.bit();
+        let scene = Scene { width: 64, height: 32, layers: vec![wide, tall] };
+        let mut capture = match SceneCapture::start_formats(scene, formats, None, Approved::default(), 0, 30, LostSources::default(), move |gl| {
+            Ok(Box::new(Noting { all: ReadBackAll { gl, out: o2, ticks: t2 }, burned: b2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        capture.set_speech(Speech::Here);
+        let after = |since: u64| {
+            let t = std::time::Instant::now();
+            while ticks.load(Ordering::Relaxed) < since + 2 && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            lock(&out).clone()
+        };
+        after(0);
+        assert!(lock(&burned).is_empty(), "no words yet: nothing to say");
+        // the words in both
+        write("wide.kcc", true);
+        write("tall.kcc", true);
+        assert_eq!(capture.refresh_picture(&wide_pic), Ok(1));
+        assert_eq!(capture.refresh_picture(&tall_pic), Ok(1));
+        let c = after(ticks.load(Ordering::Relaxed));
+        let told: Vec<_> = lock(&burned).iter().map(|(f, size, b, _)| (*f, *size, b.clone())).collect();
+        assert_eq!(told, [(Format::Landscape, (64, 32), vec![[8, 20, 32, 8]]), (Format::Vertical, (1080, 1920), vec![[180, 1560, 480, 120]])]);
+        // exactly the pixels the words cover on the canvases
+        let lit = |c: &Canvas| {
+            let on: Vec<(u32, u32)> =
+                (0..c.1).flat_map(|y| (0..c.0).map(move |x| (x, y))).filter(|&(x, y)| c.2[((y * c.0 + x) * 4) as usize] > 128).collect();
+            let (x0, y0) = (on.iter().map(|p| p.0).min().unwrap(), on.iter().map(|p| p.1).min().unwrap());
+            let (x1, y1) = (on.iter().map(|p| p.0).max().unwrap(), on.iter().map(|p| p.1).max().unwrap());
+            [x0 as i32, y0 as i32, (x1 + 1 - x0) as i32, (y1 + 1 - y0) as i32]
+        };
+        assert_eq!(lit(&c[0]), [8, 20, 32, 8]);
+        assert_eq!(lit(&c[1]), [180, 1560, 480, 120]);
+        // a tick with no change says nothing again; the 16:9 one cleared: nothing there from then on
+        let n = lock(&burned).len();
+        after(ticks.load(Ordering::Relaxed));
+        assert_eq!(lock(&burned).len(), n);
+        capture.read_picture(&wide_pic).unwrap().unwrap().places[0].clear();
+        after(ticks.load(Ordering::Relaxed));
+        let last = lock(&burned).last().cloned().unwrap();
+        assert_eq!((last.0, last.2), (Format::Landscape, vec![]));
+        assert_eq!(lock(&burned).len(), n + 1, "the 9:16 one did not change");
         capture.stop();
         std::fs::remove_dir_all(&dir).unwrap();
     }

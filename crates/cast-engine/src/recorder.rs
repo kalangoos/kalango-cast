@@ -386,6 +386,8 @@ pub(crate) struct MarkerBook {
     writer: Mutex<Option<Sender<()>>>,
     /// The last generation written and how it went.
     written: Arc<Written>,
+    /// The captions burned into the pictures, noted next to the recording with the same name and file.
+    burned: Arc<crate::burned::BurnLog>,
     /// Test seam: while set, the writer does not write (a disk that does not finish anything).
     #[cfg(test)]
     stuck: Arc<AtomicBool>,
@@ -403,6 +405,10 @@ struct Book {
 /// The last generation of the markers written and how it went; signalled at each.
 type Written = (Mutex<(u64, Result<(), String>)>, std::sync::Condvar);
 
+/// How long the end waits for the captions burned into the pictures to be noted on disk, at most (a stuck disk does not
+/// hold the end of the recording).
+const BURNED_FLUSH: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long a mark waits for its markers to be written before it answers (kept in memory meanwhile, written when the
 /// disk finishes, and with the file at its end).
 const MARK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -411,6 +417,7 @@ impl MarkerBook {
     fn new(path: PathBuf, ino: Option<u64>, placed: bool) -> MarkerBook {
         MarkerBook {
             state: Arc::new(Mutex::new(Book { placed, ..Book::default() })),
+            burned: Arc::new(crate::burned::BurnLog::new(path.clone(), ino, placed)),
             path,
             ino,
             writer: Mutex::new(None),
@@ -508,6 +515,7 @@ impl MarkerBook {
     /// beside it (round 36: the end waited for what was handed over, which could be an older list). Nothing to write
     /// while the recording is not at its name (its markers stay in memory for [`MarkerBook::write_for`]).
     fn flush(&self) {
+        self.burned.flush(BURNED_FLUSH);
         let (placed, generation) = {
             let b = lock(&self.state);
             (b.placed, b.generation)
@@ -522,6 +530,7 @@ impl MarkerBook {
     /// The markers written for a recording kept under another name (a replacement that did not take the old one's place).
     fn write_for(&self, kept: &std::path::Path) {
         use std::os::unix::fs::MetadataExt;
+        self.burned.write_for(kept);
         let list = self.list();
         if let (false, Ok(meta)) = (list.is_empty(), std::fs::metadata(kept)) {
             let _ = cast_core::markers::write(kept, meta.ino(), &list);
@@ -556,6 +565,7 @@ impl MarkerBook {
             b.generation += 1;
         }
         let _ = self.wake();
+        self.burned.placed();
     }
 }
 
@@ -1431,6 +1441,8 @@ struct VideoState {
     cover: Vec<u8>,
     size: (u32, u32),
     covered: bool,
+    /// Where the captions burned into the pictures are noted ([`crate::burned`]).
+    burned: Option<Arc<crate::burned::BurnLog>>,
 }
 
 /// How often a still screen's cover is looked at (it sends no frame, and the file would go on showing its last one).
@@ -1747,6 +1759,14 @@ impl crate::scene::SceneSink for VideoState {
             self.encode_extras(canvases, pts, key);
             self.feed_live(&VideoFrame::Texture(*first), pts);
         }
+    }
+
+    /// Noted next to the recording, at the media time of the canvas that shows it first (paused: where the recording
+    /// goes on).
+    fn burned(&mut self, format: Format, canvas: (u32, u32), boxes: &[cast_core::burned::Boxed], now_ns: u64) {
+        let Some(log) = self.burned.as_ref() else { return };
+        let media = self.pauses.media_ns(&self.clock, now_ns).unwrap_or_else(|| self.pauses.media_now(&self.clock)).max(0);
+        log.push(&cast_core::burned::Shown { t: media as f64 / 1e9, format, canvas, boxes: boxes.to_vec() });
     }
 }
 
@@ -3209,6 +3229,7 @@ impl Recorder {
         let live_feed = Arc::new(crate::live_encoder::FeedSlot::default());
         let vlive_feed = live_feed.clone();
         let (single, covers) = (options.scene.is_none().then(|| options.source.clone()), crate::privacy::Covers::here());
+        let vburned = markers.burned.clone();
         let make_state = move |gl: Option<GlContext>| VideoState {
             extras: extras
                 .into_iter()
@@ -3257,6 +3278,7 @@ impl Recorder {
             cover: Vec::new(),
             size: (0, 0),
             covered: false,
+            burned: Some(vburned),
         };
         let lost = crate::scene::LostSources::new(options.on_lost.clone());
         let video = match options.scene.clone() {
@@ -3890,6 +3912,7 @@ mod tests {
             cover: Vec::new(),
             size: (64, 32),
             covered: false,
+            burned: None,
         };
         (st, rx)
     }

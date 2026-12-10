@@ -40,6 +40,8 @@ struct Data {
     main: PathBuf,
     cues: Vec<Cue>,
     marks: Vec<Marker>,
+    /// The recording notes where the captions burned into its picture are ([`cast_core::burned`]): a clip can cover them.
+    burned_noted: bool,
     /// Whether the local model can be asked, or why not.
     model: Result<(), String>,
 }
@@ -238,6 +240,7 @@ pub fn panels(page: Page) -> Panels {
                     Data {
                         cues: crate::captions::cues_of(&main).unwrap_or_default(),
                         marks: cast_core::markers::read(&main),
+                        burned_noted: cast_core::burned::read(&main).is_some(),
                         model: crate::director::tasks_there(),
                         main,
                     }
@@ -405,6 +408,8 @@ struct Highlights {
     middle: gtk::ToggleButton,
     whole: gtk::ToggleButton,
     captions: gtk::CheckButton,
+    /// Why the captions start off (a recording that does not say where its own are).
+    unnoted: gtk::Label,
     cut: gtk::Button,
     cut_text: gtk::Label,
     stop: gtk::Button,
@@ -451,12 +456,23 @@ impl Highlights {
         let captions = gtk::CheckButton::builder().label(tr("Captions on the picture")).active(true).css_classes(["t12"]).build();
         options.append(&captions);
         options.append(&spacer());
+        // (a recording that does not say where its own captions are: why its captions start off)
+        let unnoted = note(&["t11", "muted"]);
+        unnoted.set_label(tr(
+            "This recording does not say where its own captions were drawn (it was made before the Cast noted it): captions drawn on the clips could be a second one over them. Turn them on only if it has none.",
+        ));
+        unnoted.set_visible(false);
         let stop = button(tr("Stop"), "close", false);
         options.append(&stop);
         let cut = button("", "phone", true);
         cut.set_widget_name("cut-clips");
         let cut_text = cut.child().and_then(|c| c.last_child()).and_downcast::<gtk::Label>().expect("the button's text");
         options.append(&cut);
+        // (the options and, under them, why the captions start off)
+        let row = options;
+        let options = vbox(4);
+        options.append(&row);
+        options.append(&unnoted);
         root.append(&options);
         let me = Rc::new(Highlights {
             root,
@@ -467,6 +483,7 @@ impl Highlights {
             middle,
             whole,
             captions,
+            unnoted,
             cut,
             cut_text,
             stop,
@@ -505,6 +522,9 @@ impl Highlights {
             b.set_visible(!own);
         }
         self.captions.set_visible(!d.cues.is_empty());
+        // one that does not say where its own are: off, and why
+        self.captions.set_active(d.burned_noted);
+        self.unnoted.set_visible(!d.cues.is_empty() && !d.burned_noted);
     }
 
     /// Something runs, or not any more.

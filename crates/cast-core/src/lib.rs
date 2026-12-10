@@ -1,6 +1,7 @@
 //! Kalango Cast's shared core: the one media clock every stream is placed on, the types the capture, encode, mux and
 //! engine crates exchange, and the UI/log translations (`tr`).
 
+pub mod burned;
 pub mod clock;
 pub mod fork;
 pub mod formats;
