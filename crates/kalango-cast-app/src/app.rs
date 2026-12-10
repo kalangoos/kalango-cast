@@ -2779,7 +2779,8 @@ impl App {
         {
             // the Streaming page's test: the live's picture (the scenes' canvas, the profile's frames) and this service's
             let m = self.model.borrow();
-            crate::broadcast::set_context(crate::scenes::CANVAS.1, m.profile.preset().fps, m.daemon == DaemonState::Ready);
+            let service = crate::broadcast::Service::of(&m.daemon, m.silent.is_some());
+            crate::broadcast::set_context(crate::scenes::CANVAS.1, m.profile.preset().fps, service);
         }
         self.render_dialog();
         self.render_grants();

@@ -281,6 +281,7 @@
   "Stop recording this program's sound": "Parar de gravar o som deste programa",
   "The recording service is not ready yet.": "O serviço de gravação ainda não está pronto.",
   "The recording service is not running: the test needs it. The result below is from before it stopped.": "O serviço de gravação não está rodando: o teste precisa dele. O resultado abaixo é de antes de ele parar.",
+  "The recording service is not answering: the test needs it. The result below is from before it stopped answering.": "O serviço de gravação não responde: o teste precisa dele. O resultado abaixo é de antes de ele parar de responder.",
   "The recording service is not running: the list comes when it is back.": "O serviço de gravação não está rodando: a lista aparece quando ele voltar.",
   "This scene cannot take another layer now (it has the most it can, or it is being recorded).": "Esta cena não aceita outra camada agora (já tem o máximo que pode, ou está sendo gravada).",
   "This session's compositor does not say which window has the focus: the window always shows.": "O compositor desta sessão não diz qual janela está em foco: a janela aparece sempre.",

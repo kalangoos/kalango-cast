@@ -385,22 +385,55 @@ pub fn suggestion(report: &Value) -> u32 {
     }
 }
 
-/// What the page does when the service goes away or comes back (whether it is there).
-type ServiceHook = Rc<dyn Fn(bool)>;
+/// The recording service as the window knows it: the bandwidth test's result is its word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Service {
+    Answers,
+    /// Not running (not found, ended, being started again).
+    Gone,
+    /// Running and not answering (frozen, stalled).
+    Silent,
+}
+
+impl Service {
+    /// The service as the model knows it: there and answering, there and `silent`, or not there.
+    pub fn of(daemon: &crate::model::DaemonState, silent: bool) -> Service {
+        match daemon {
+            crate::model::DaemonState::Ready if silent => Service::Silent,
+            crate::model::DaemonState::Ready => Service::Answers,
+            _ => Service::Gone,
+        }
+    }
+}
+
+/// What the page does when the service goes away, stops answering or comes back.
+type ServiceHook = Rc<dyn Fn(Service)>;
 
 thread_local! {
-    /// The live's picture (lines, frames a second) and whether the recording service answers, as the window says.
-    static CONTEXT: Cell<(u32, u32, bool)> = const { Cell::new((1080, 30, true)) };
+    /// The live's picture (lines, frames a second) and the recording service, as the window says.
+    static CONTEXT: Cell<(u32, u32, Service)> = const { Cell::new((1080, 30, Service::Answers)) };
     /// The page's word on the service coming and going (the test's result is the service's).
     static SERVICE_HOOK: RefCell<Option<ServiceHook>> = const { RefCell::new(None) };
 }
 
-/// The window says the live's picture and whether the recording service answers (every time it draws).
-pub fn set_context(height: u32, fps: u32, service: bool) {
+/// The window says the live's picture and the recording service (every time it draws).
+pub fn set_context(height: u32, fps: u32, service: Service) {
     let was = CONTEXT.with(|c| c.replace((height, fps, service)));
     if was.2 != service {
         if let Some(f) = SERVICE_HOOK.with(|h| h.borrow().clone()) {
             f(service);
+        }
+    }
+}
+
+/// Why the bandwidth test's result shown is no longer the service's word, when it is not: the test needs a service
+/// that answers.
+fn stale_test(service: Service) -> Option<&'static str> {
+    match service {
+        Service::Answers => None,
+        Service::Gone => Some(tr("The recording service is not running: the test needs it. The result below is from before it stopped.")),
+        Service::Silent => {
+            Some(tr("The recording service is not answering: the test needs it. The result below is from before it stopped answering."))
         }
     }
 }
@@ -1121,12 +1154,13 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
             });
         });
     }
-    // the recording service gone: the result shown is no longer its word (T40: "Done at 23:37" stayed, as if fresh)
+    // the recording service gone or not answering: the result shown is no longer its word (T40: "Done at 23:37" stayed,
+    // as if fresh; frozen, it stayed too)
     {
         let (side, settings) = (side.clone(), settings.clone());
-        let hook: Rc<dyn Fn(bool)> = Rc::new(move |up: bool| {
-            if !up {
-                side.sub.set_label(tr("The recording service is not running: the test needs it. The result below is from before it stopped."));
+        let hook: Rc<dyn Fn(Service)> = Rc::new(move |service: Service| {
+            if let Some(why) = stale_test(service) {
+                side.sub.set_label(why);
                 side.head.add_css_class("dim");
                 return;
             }
@@ -1140,8 +1174,9 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
             }
         });
         SERVICE_HOOK.with(|h| *h.borrow_mut() = Some(hook.clone()));
-        if !CONTEXT.with(Cell::get).2 {
-            hook(false);
+        let service = CONTEXT.with(Cell::get).2;
+        if service != Service::Answers {
+            hook(service);
         }
     }
     (root, LiveControls { go, note })
@@ -1211,6 +1246,28 @@ levelbar.bw-bar block.empty { background: transparent; border: none; }
 
 #[cfg(test)]
 mod tests {
+    /// The bandwidth test's result is said to be old whenever the service cannot speak for it: gone (T40), and running
+    /// without answering (frozen: "Done at 08:19" stayed, with no word).
+    #[test]
+    fn the_test_result_is_said_old_while_the_service_cannot_answer() {
+        use super::{stale_test, Service};
+        use crate::model::DaemonState;
+        use cast_core::tr;
+        assert_eq!(Service::of(&DaemonState::Ready, false), Service::Answers);
+        assert_eq!(Service::of(&DaemonState::Ready, true), Service::Silent);
+        assert_eq!(Service::of(&DaemonState::Connecting, false), Service::Gone);
+        assert_eq!(Service::of(&DaemonState::Unavailable("x".into()), true), Service::Gone);
+        assert_eq!(stale_test(Service::Answers), None);
+        assert_eq!(
+            stale_test(Service::Gone),
+            Some(tr("The recording service is not running: the test needs it. The result below is from before it stopped."))
+        );
+        assert_eq!(
+            stale_test(Service::Silent),
+            Some(tr("The recording service is not answering: the test needs it. The result below is from before it stopped answering."))
+        );
+    }
+
     /// The key never shows in a debug print; a live is on while any destination is not stopped.
     #[test]
     fn the_key_stays_out_and_the_state_is_read() {
