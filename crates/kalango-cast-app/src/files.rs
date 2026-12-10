@@ -676,7 +676,7 @@ mod tests {
                 let got: Rc<RefCell<Option<PathBuf>>> = Rc::default();
                 let g = got.clone();
                 let ask = Ask { title: "t".into(), pick: Pick::Folder, kind: None, folder: Some(start.clone()) };
-                choose_checked(None, ask, |d| crate::app::check_folder(d), move |p| *g.borrow_mut() = Some(p));
+                choose_checked(None, ask, crate::app::check_folder, move |p| *g.borrow_mut() = Some(p));
                 settle();
                 let w = gtk::Window::list_toplevels()
                     .into_iter()

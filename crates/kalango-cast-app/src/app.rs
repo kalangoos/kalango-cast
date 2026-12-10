@@ -830,7 +830,7 @@ impl App {
         self.w.banner_dismiss.connect_clicked(move |_| app.dispatch(Msg::BannerAction(Instant::now())));
         let app = self.clone();
         self.w.banner_close.connect_clicked(move |_| {
-            let close = app.st.borrow().banner_close.clone();
+            let close = app.st.borrow().banner_close;
             if let Some(msg) = close.and_then(|c| c.msg()) {
                 app.dispatch(msg);
             }
@@ -2645,16 +2645,11 @@ impl App {
         };
         let app = self.clone();
         // a folder the engine would refuse is refused here, with why (not at Record); the one taken is kept
-        crate::files::choose_checked(
-            Some(self.w.window.upcast_ref()),
-            ask,
-            |dir| check_folder(dir),
-            move |path| {
-                crate::settings::change(|p| p.folder = Some(path.clone()));
-                *app.w.out_folder.borrow_mut() = path;
-                app.render_output();
-            },
-        );
+        crate::files::choose_checked(Some(self.w.window.upcast_ref()), ask, check_folder, move |path| {
+            crate::settings::change(|p| p.folder = Some(path.clone()));
+            *app.w.out_folder.borrow_mut() = path;
+            app.render_output();
+        });
     }
 
     // ---- rendering --------------------------------------------------------------------------------------------
