@@ -245,6 +245,9 @@ mod tests {
         let any = why_none(&caps, None, VideoCodec::H264);
         assert!(any.contains("nvenc: no GPU") && any.contains("vaapi: no driver") && any.contains("openh264: wrong file"), "{any}");
         let h264_only = vec![cap(EncoderKind::Openh264, None)];
-        assert!(why_none(&h264_only, Some(EncoderKind::Openh264), VideoCodec::Hevc).contains("openh264: does not encode Hevc"));
+        // (in the language of the system, as it is said)
+        let not_hevc = cast_core::trf("{encoder}: does not encode {codec}", &[("encoder", "openh264".into()), ("codec", "Hevc".into())]);
+        let said = why_none(&h264_only, Some(EncoderKind::Openh264), VideoCodec::Hevc);
+        assert!(said.contains(&not_hevc), "{said}");
     }
 }
