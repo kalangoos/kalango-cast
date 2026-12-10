@@ -3298,7 +3298,7 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) -> Fa
     let source = source_text(o, window, found);
     // each sound also in a file of its own, and each video source of a scene: more files with the person's sound and
     // pictures
-    let pictures = o.video_isos().map_or(0, |v| v.len());
+    let pictures = o.video_isos().0.len();
     let iso_audio = match (o.iso_audio, o.overwrite, pictures) {
         (false, ..) => String::new(),
         (true, true, 0) => tr("one per sound, next to the file (replacing the ones of the same name)").to_string(),
@@ -3405,17 +3405,18 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool, 
     if !iso_audio.is_empty() {
         facts.push((tr("ISO sound files"), iso_audio));
     }
-    // each video source of the scenes alone in a file of its own: said whole, each with its file
-    let alone = o.video_isos().unwrap_or_default();
-    if !alone.is_empty() {
-        let list = alone
-            .iter()
-            .map(|(_, name, p)| {
-                trf("{format} in {file}", &[("format", name.clone()), ("file", quote(&p.file_name().unwrap_or_default().to_string_lossy()))])
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        facts.push((tr("Each source in its own file (ISO)"), list));
+    // each video source of the scenes alone in a file of its own: said whole, each with its file (and why one is not,
+    // or none is)
+    let (alone, why_not) = o.video_isos();
+    let list = alone
+        .iter()
+        .map(|(_, name, p)| {
+            trf("{format} in {file}", &[("format", name.clone()), ("file", quote(&p.file_name().unwrap_or_default().to_string_lossy()))])
+        })
+        .chain(why_not)
+        .collect::<Vec<_>>();
+    if !list.is_empty() {
+        facts.push((tr("Each source in its own file (ISO)"), list.join("; ")));
     }
     if !replay.is_empty() {
         facts.push((tr("Replay buffer"), replay));
@@ -8197,7 +8198,7 @@ mod tests {
         let text = describe(&o);
         assert!(text.contains(&trf("one per sound and one per video source ({n}), next to the file", &[("n", "2".into())])), "{text}");
         let files = text.lines().find(|l| l.starts_with(tr("Each source in its own file (ISO)"))).unwrap_or_else(|| panic!("{text}"));
-        for (_, name, p) in o.video_isos().unwrap() {
+        for (_, name, p) in o.video_isos().0 {
             let file = quote(&p.file_name().unwrap().to_string_lossy());
             assert!(files.contains(&trf("{format} in {file}", &[("format", name), ("file", file)])), "{files}");
         }

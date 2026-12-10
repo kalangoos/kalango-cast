@@ -3,19 +3,12 @@
 //! (`.fcpxml` 1.9, which DaVinci Resolve imports too) and Final Cut Pro 7 XML (`xmeml` 4, what Premiere Pro imports as
 //! "Final Cut Pro XML"). The media is pointed at where it is (`file://` URLs): never copied, never re-encoded.
 //!
-//! What goes in: the recording's picture; its sound, each track in a file of its own on a track of its own (an editor
-//! takes one sound per file, or plays them all): the mix copied from the recording, and each source from its ISO file
-//! when there is one for each, else copied from the recording too (the very packets: never re-encoded,
-//! [`cast_mux::extract`]); its markers on the frame grid. What plays when the project opens is what the recording
-//! plays, every sound once: the mix; its sources are there, turned off (they are in it), for editing. A recording from
-//! before the mix plays each source, but the sound of a program or of a media file beside the computer's (a program's is
-//! in it already, and that file does not say which is which). Each source of a scene recorded alone (its video ISO file,
-//! `<name> · ISO tela DP-1.mp4`) is on a picture track of its own above the recording's, turned off: the recording's
-//! picture is what shows. The engine keeps no record of scene switches (no file beside the recording says when a scene
-//! changed), so a recording is one clip.
+//! What goes in: the recording's picture; its sound, from the ISO files when there is one per sound of the recording
+//! (each on a track of its own), from the recording's own sound tracks otherwise, never both (every sound would play
+//! twice: the ISO files hold the same sounds as the recording's tracks); its markers on the frame grid. The engine keeps
+//! no record of scene switches (no file beside the recording says when a scene changed), so a recording is one clip.
 //!
-//! The generators are pure (a [`Project`] in, text out); [`gather`] reads the files and copies the sound tracks (off
-//! the GTK thread).
+//! The generators are pure (a [`Project`] in, text out); [`gather`] reads the files (off the GTK thread).
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -158,57 +151,18 @@ impl Media {
     }
 }
 
-/// One sound of a project, or one source's picture: a file holding that alone (an editor's track).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Track {
-    /// Its name in the recording ("Mistura", "Microfone", "tela DP-1").
-    pub name: String,
-    pub media: Media,
-    /// Played (shown) when the project opens (see the module's text: every sound once, the recording's picture); off,
-    /// it is there for editing.
-    pub on: bool,
-}
-
 /// A recording as a project: what the generators take.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Project {
     pub name: String,
     /// Frames per second (one of [`RATES`]).
     pub fps: u32,
-    /// The recording: its picture is the project's, its length the project's (its sound is in `sounds`, apart).
     pub main: Media,
-    /// The sound, each in a file of its own: the mix first, then each source, in the recording's order.
-    pub sounds: Vec<Track>,
-    /// Each source of the scene recorded alone (its video ISO file, its picture only), off: by name.
-    pub pictures: Vec<Track>,
+    /// The ISO sound files, one per source of `main` (its sounds but the mix), in its order; empty when not every one
+    /// has one (the sound is then `main`'s own tracks).
+    pub iso: Vec<Media>,
     /// The markers: frame (inside `main`) and label, in time order.
     pub markers: Vec<(u64, String)>,
-}
-
-impl Project {
-    /// The frames of `m` that the project plays: never past the picture's end (a sound may last a little longer).
-    fn played(&self, m: &Media) -> u64 {
-        if self.main.video.is_some() {
-            m.frames.min(self.main.frames)
-        } else {
-            m.frames
-        }
-    }
-
-    /// The files of the project, each once: the recording first (when its picture is there, or nothing else is), then
-    /// each sound's, then each source's picture.
-    fn files(&self) -> Vec<&Media> {
-        let mut files = Vec::new();
-        if self.main.video.is_some() || self.sounds.is_empty() {
-            files.push(&self.main);
-        }
-        for t in self.sounds.iter().chain(&self.pictures) {
-            if !files.iter().any(|m| m.path == t.media.path) {
-                files.push(&t.media);
-            }
-        }
-        files
-    }
 }
 
 /// The nominal rate of a picture whose most common frame interval is `usual_ms` and that has `samples` frames over
@@ -288,78 +242,15 @@ fn media_of(path: &Path, i: &cast_mux::inspect::Inspection, fps: u32) -> Media {
     }
 }
 
-/// The file sound track `k` (from 0) of the recording at `path`, named `name`, is copied to, beside it:
-/// `<name> · faixa 2 microfone.mp4` (renamed and removed with it).
-pub fn track_file(path: &Path, k: usize, name: &str) -> PathBuf {
-    let stem = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let name: String = name.to_lowercase().chars().map(|c| if c == '/' || c.is_control() { '_' } else { c }).collect();
-    path.with_file_name(format!("{stem} · {} {} {name}.mp4", tr("track"), k + 1))
-}
-
-/// Sound track `k` of the recording at `path` (read as `info`) in a file of its own at `to`: the one there when it is
-/// that copy already (a file of ours, not a link, with that one sound, as many packets, to the same end), else copied
-/// anew, written whole beside it and renamed over it. It has the recording's time (a list of recordings, newest first,
-/// shows it with its recording, not above it).
-fn copied(path: &Path, info: &cast_mux::inspect::Inspection, k: usize, to: &Path, fps: u32) -> Result<Media, String> {
-    let Some(t) = info.audio().nth(k) else { return Err(trf("{file} has no such sound track.", &[("file", shown(path))])) };
-    let same = |i: &cast_mux::inspect::Inspection| {
-        let mut sounds = i.audio();
-        i.is_ours()
-            && i.video().is_none()
-            && sounds.next().is_some_and(|a| (a.samples, a.end_ticks, a.name.as_str()) == (t.samples, t.end_ticks, t.name.as_str()))
-            && sounds.next().is_none()
-    };
-    if std::fs::symlink_metadata(to).is_ok_and(|m| m.is_file()) {
-        if let Some(i) = cast_mux::inspect::inspect_file(to).ok().filter(same) {
-            return Ok(media_of(to, &i, fps));
-        }
-    }
-    let failed =
-        |why: String| trf("Could not copy the sound {name} of {file}: {why}", &[("name", t.name.clone()), ("file", shown(path)), ("why", why)]);
-    let name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = to.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), TMP.fetch_add(1, Ordering::Relaxed)));
-    let done = cast_mux::extract::copy_sound(path, k, &tmp).and_then(|_| std::fs::rename(&tmp, to));
-    if let Err(e) = done {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(failed(e.to_string()));
-    }
-    if let Ok(when) = std::fs::metadata(path).and_then(|m| m.modified()) {
-        let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(to).and_then(|f| f.set_modified(when));
-    }
-    let i = cast_mux::inspect::inspect_file(to).map_err(|e| failed(e.to_string()))?;
-    Ok(media_of(to, &i, fps))
-}
-
-/// Whether a sound track named `name` is the computer's sound (by the name the recorder gives it, in this language or
-/// in English).
-fn is_computer(name: &str) -> bool {
-    [tr("Desktop"), "Desktop", tr("Computer sound"), "Computer sound"].contains(&name)
-}
-
-/// Whether a sound track named `name` is a program's or a media file's (the recorder names both alike).
-fn is_sound_of(name: &str) -> bool {
-    let prefix = |lang: &str| lang.split("{app}").next().unwrap_or_default().to_string();
-    [prefix(tr("Sound of {app}")), prefix("Sound of {app}")].iter().any(|p| !p.is_empty() && name.starts_with(p.as_str()))
-}
-
-/// Reads a recording (and the files beside it) as a project: its picture, markers and sound, each sound track in a file
-/// of its own ([`Track`]): the mix copied from it ([`track_file`]), each source from its ISO file (`<name> · ISO
-/// <sound>.mp4`, the recorder's names) when there is one for each, else copied from it too; and each source of the scene
-/// recorded alone ([`pictures_beside`]). A file of one sound (an ISO file) is that sound; a source's picture alone (a
-/// video ISO file) is its recording's project. A format's file (`<name> · 9x16.mp4`) or an ISO file without markers of
-/// its own takes its recording's.
+/// Reads a recording (and the files beside it) as a project: its picture, sound and markers, and its ISO sound files
+/// (`<name> · ISO <sound>.mp4`, the recorder's names) when there is one for each of its sources (the mix has none). A format's file
+/// (`<name> · 9x16.mp4`) or an ISO file without markers of its own takes its recording's.
 pub fn gather(path: &Path) -> Result<Project, String> {
     let read =
         |p: &Path| cast_mux::inspect::inspect_file(p).map_err(|e| trf("Could not read {file}: {why}", &[("file", shown(p)), ("why", e.to_string())]));
     let info = read(path)?;
     if !info.is_ours() || info.tracks.iter().all(|t| t.samples == 0) {
         return Err(trf("{file} has no picture or sound recorded by Kalango Cast: there is nothing to put in a project.", &[("file", shown(path))]));
-    }
-    // a source's picture alone: the recording it is part of (with it, and every other source, beside its picture)
-    if info.video().is_some() && info.audio().next().is_none() && path.file_stem().is_some_and(|s| s.to_string_lossy().contains(" · ISO ")) {
-        if let Some(owner) = main_recording(path) {
-            return gather(&owner);
-        }
     }
     let fps = info.video().filter(|v| v.samples > 0).map_or(FALLBACK_RATE, |v| nominal_fps(v.usual_frame_ms(), v.samples, v.duration_s()));
     let main = media_of(path, &info, fps);
@@ -369,8 +260,7 @@ pub fn gather(path: &Path) -> Result<Project, String> {
     let owner = main_recording(path);
     let stem = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let is_iso = owner.is_some() && stem.contains(" · ISO ");
-    let alone = main.video.is_none() && main.sounds.len() == 1;
-    let iso = if is_iso || alone || main.sources().is_empty() {
+    let iso = if is_iso || main.sources().is_empty() {
         Vec::new()
     } else {
         // the recorder names them after the recording (the format's own recording, for a format's file)
@@ -391,62 +281,13 @@ pub fn gather(path: &Path) -> Result<Project, String> {
             Vec::new()
         }
     };
-    // what plays: the mix alone; before the mix, each source but a program's or a media file's beside the computer's
-    let computer = main.sounds.iter().any(|s| is_computer(&s.name));
-    let mut sounds = Vec::new();
-    for (k, s) in main.sounds.iter().enumerate() {
-        let mix = main.mix && k == 0;
-        let on = if main.mix { mix } else { !(computer && is_sound_of(&s.name)) };
-        // (the mix is the first; the ISO files are the sources')
-        let media = if alone {
-            main.clone()
-        } else if let Some(m) = k.checked_sub(usize::from(main.mix)).and_then(|j| iso.get(j)) {
-            m.clone()
-        } else {
-            copied(path, &info, k, &track_file(path, k, &s.name), fps)?
-        };
-        sounds.push(Track { name: s.name.clone(), media, on });
-    }
     let mut marks = cast_core::markers::read(path);
     if marks.is_empty() {
         if let Some(o) = &owner {
             marks = cast_core::markers::read(o);
         }
     }
-    // the sources alone, beside the recording (a format's file's recording's), with a picture to show them over
-    let pictures = if main.video.is_some() && !is_iso {
-        let base = owner.as_deref().unwrap_or(path);
-        pictures_beside(base, fps).into_iter().map(|(name, media)| Track { name, media, on: false }).collect()
-    } else {
-        Vec::new()
-    };
-    Ok(Project { name: main.name(), fps, markers: place_markers(&marks, fps, main.frames), main, sounds, pictures })
-}
-
-/// The sources of the scene recorded alone beside `recording` (`<name> · ISO <source>.mp4`: a file of ours with a picture
-/// and no sound; an ISO sound file has no picture), by name (the part after "ISO "), in the order of their names.
-pub fn pictures_beside(recording: &Path, fps: u32) -> Vec<(String, Media)> {
-    let Some(stem) = recording.file_stem().map(|s| s.to_string_lossy().to_string()) else { return Vec::new() };
-    let Some(dir) = recording.parent() else { return Vec::new() };
-    let prefix = format!("{stem} · ISO ");
-    let Ok(entries) = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) else { return Vec::new() };
-    let mut out: Vec<(String, Media)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let file = e.file_name().to_string_lossy().to_string();
-            let name = file.strip_prefix(&prefix)?.strip_suffix(".mp4")?.to_string();
-            // (a regular file, never through a link)
-            if !e.file_type().ok()?.is_file() {
-                return None;
-            }
-            let p = recording.with_file_name(&file);
-            let i = cast_mux::inspect::inspect_file(&p).ok()?;
-            let picture = i.is_ours() && i.audio().next().is_none() && i.video().is_some_and(|v| v.samples > 0);
-            picture.then(|| (name, media_of(&p, &i, fps))).filter(|(_, m)| m.frames > 0)
-        })
-        .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    Ok(Project { name: main.name(), fps, markers: place_markers(&marks, fps, main.frames), main, iso })
 }
 
 /// A `file://` URL of an absolute path: every byte but the unreserved ones and `/` percent-encoded (a space, `·`, `ç`,
@@ -540,43 +381,27 @@ fn fcp_time(frames: u64, fps: u32) -> String {
 }
 
 /// Final Cut Pro X XML 1.9 (the first with `media-rep`; Final Cut Pro 10.4.7 and later, DaVinci Resolve 17 and later
-/// import it): one event with one project whose primary storyline is the recording's picture (its own sound left out),
-/// each sound a clip connected below it, from its own file, the ones not played turned off (`enabled="0"`, there for
-/// editing), each source's picture a clip connected above it, turned off; the markers on the recording's clip
-/// (`chapter-marker` with `chapters`, `marker` otherwise). Without a picture, the first sound is the storyline.
+/// import it): one event with one project whose primary storyline is the recording, the ISO files connected below it,
+/// the markers on the recording's clip (`chapter-marker` with `chapters`, `marker` otherwise). The sound: the ISO files
+/// when there are (each source apart), the recording's own otherwise (its mix and, apart, its sources: the file says
+/// the mix is the one played).
 pub fn fcpxml(p: &Project, chapters: bool) -> String {
     let t = |f: u64| fcp_time(f, p.fps);
     let (w, h) = p.main.video.unwrap_or(FALLBACK_SIZE);
     let mut x = Xml::new("fcpxml");
     x.start("fcpxml", &[("version", "1.9")]);
     x.start("resources", &[]);
-    let format = |x: &mut Xml, id: &str, (w, h): (u32, u32)| {
-        x.empty(
-            "format",
-            &[("id", id), ("frameDuration", &t(1)), ("width", &w.to_string()), ("height", &h.to_string()), ("colorSpace", "1-1-1 (Rec. 709)")],
-        );
-    };
-    format(&mut x, "r1", (w, h));
-    // (a picture of another size than the recording's has a format of its own: a source alone beside a 9:16 file)
-    let format_id = |m: &Media| match m.video {
-        Some((mw, mh)) if (mw, mh) != (w, h) => format!("rf{mw}x{mh}"),
-        _ => "r1".to_string(),
-    };
-    let mut sizes: Vec<(u32, u32)> = Vec::new();
-    for size in p.pictures.iter().filter_map(|t| t.media.video).filter(|s| *s != (w, h)) {
-        if !sizes.contains(&size) {
-            sizes.push(size);
-            format(&mut x, &format!("rf{}x{}", size.0, size.1), size);
-        }
-    }
-    let files = p.files();
-    let id_of = |m: &Media| format!("r{}", files.iter().position(|f| f.path == m.path).unwrap_or(0) + 2);
-    for m in &files {
-        let (id, name, duration, fmt) = (id_of(m), m.name(), t(m.frames), format_id(m));
+    x.empty(
+        "format",
+        &[("id", "r1"), ("frameDuration", &t(1)), ("width", &w.to_string()), ("height", &h.to_string()), ("colorSpace", "1-1-1 (Rec. 709)")],
+    );
+    let files: Vec<&Media> = std::iter::once(&p.main).chain(&p.iso).collect();
+    for (k, m) in files.iter().enumerate() {
+        let (id, name, duration) = (format!("r{}", k + 2), m.name(), t(m.frames));
         let (sources, channels) = (m.sounds.len().to_string(), m.channels().to_string());
         let mut a: Vec<(&str, &str)> = vec![("id", &id), ("name", &name), ("start", "0s"), ("duration", &duration)];
         if m.video.is_some() {
-            a.extend([("hasVideo", "1"), ("format", fmt.as_str()), ("videoSources", "1")]);
+            a.extend([("hasVideo", "1"), ("format", "r1"), ("videoSources", "1")]);
         }
         if !m.sounds.is_empty() {
             a.extend([("hasAudio", "1"), ("audioSources", sources.as_str()), ("audioChannels", channels.as_str()), ("audioRate", "48000")]);
@@ -589,65 +414,31 @@ pub fn fcpxml(p: &Project, chapters: bool) -> String {
     x.start("library", &[]);
     x.start("event", &[("name", "Kalango Cast")]);
     x.start("project", &[("name", &p.name)]);
-    let layout = if files.iter().any(|m| m.channels() >= 2) { "stereo" } else { "mono" };
+    let layout = if p.iso.iter().chain([&p.main]).any(|m| m.channels() >= 2) { "stereo" } else { "mono" };
     x.start(
         "sequence",
         &[("format", "r1"), ("duration", &t(p.main.frames)), ("tcStart", "0s"), ("tcFormat", "NDF"), ("audioLayout", layout), ("audioRate", "48k")],
     );
     x.start("spine", &[]);
-    // the storyline: the picture (its sound left out: each sound is a clip below), or the first sound without one
-    let video = p.main.video.is_some();
-    let (lead, lead_name, lead_on, below) = match p.sounds.split_first() {
-        Some((first, rest)) if !video => (&first.media, first.name.clone(), first.on, rest),
-        _ => (&p.main, p.main.name(), true, &p.sounds[..]),
-    };
-    let (lead_id, lead_duration) = (id_of(lead), t(p.played(lead)));
+    let main_duration = t(p.main.frames);
+    let main_name = p.main.name();
     let mut clip: Vec<(&str, &str)> =
-        vec![("ref", &lead_id), ("offset", "0s"), ("name", &lead_name), ("start", "0s"), ("duration", &lead_duration), ("tcFormat", "NDF")];
-    if video {
+        vec![("ref", "r2"), ("offset", "0s"), ("name", &main_name), ("start", "0s"), ("duration", &main_duration), ("tcFormat", "NDF")];
+    if p.main.video.is_some() {
         clip.push(("format", "r1"));
-        if !p.sounds.is_empty() {
+        // the sound comes from the ISO files below: the recording's own tracks (the same sounds) are left out
+        if !p.iso.is_empty() {
             clip.push(("srcEnable", "video"));
         }
     }
-    if !lead_on {
-        clip.push(("enabled", "0"));
-    }
     x.start("asset-clip", &clip);
     // connected clips first, then the markers (the order of the DTD)
-    for (k, s) in below.iter().enumerate() {
-        let (id, lane, duration) = (id_of(&s.media), format!("-{}", k + 1), t(p.played(&s.media)));
-        let mut a: Vec<(&str, &str)> = vec![
-            ("ref", &id),
-            ("lane", &lane),
-            ("offset", "0s"),
-            ("name", &s.name),
-            ("start", "0s"),
-            ("duration", &duration),
-            ("audioRole", "dialogue"),
-        ];
-        if !s.on {
-            a.push(("enabled", "0"));
-        }
-        x.empty("asset-clip", &a);
-    }
-    // each source's picture above it, at the recording's start
-    for (k, s) in p.pictures.iter().enumerate() {
-        let (id, lane, duration, fmt) = (id_of(&s.media), (k + 1).to_string(), t(p.played(&s.media)), format_id(&s.media));
-        let mut a: Vec<(&str, &str)> = vec![
-            ("ref", &id),
-            ("lane", &lane),
-            ("offset", "0s"),
-            ("name", &s.name),
-            ("start", "0s"),
-            ("duration", &duration),
-            ("format", &fmt),
-            ("tcFormat", "NDF"),
-        ];
-        if !s.on {
-            a.push(("enabled", "0"));
-        }
-        x.empty("asset-clip", &a);
+    for (k, m) in p.iso.iter().enumerate() {
+        let (id, lane, name, duration) = (format!("r{}", k + 3), format!("-{}", k + 1), m.name(), t(m.frames));
+        x.empty(
+            "asset-clip",
+            &[("ref", &id), ("lane", &lane), ("offset", "0s"), ("name", &name), ("start", "0s"), ("duration", &duration), ("audioRole", "dialogue")],
+        );
     }
     for (frame, label) in &p.markers {
         if chapters {
@@ -703,8 +494,6 @@ fn xmeml_sound_format(x: &mut Xml) {
 /// A clip item of the sequence.
 struct Item<'a> {
     id: String,
-    /// Its name in the editor.
-    name: String,
     media: &'a Media,
     file_id: String,
     master_id: String,
@@ -712,62 +501,33 @@ struct Item<'a> {
     sound: Option<usize>,
     /// Its track in the sequence (from 1, among the picture's or the sound's tracks).
     track: usize,
-    /// Played (the sources beside the mix are there, turned off).
+    /// Played (a recording's sources, beside its mix, are there turned off).
     on: bool,
 }
 
-/// Final Cut Pro 7 XML (`xmeml` version 4), which Premiere Pro imports: one sequence, the picture on V1, each source's
-/// picture alone on a track above it, turned off, each sound on a track of its own from its own file, the ones not
-/// played turned off (the mix plays; its sources, the same sounds, are there for editing), the markers on the
-/// recording's clip.
+/// Final Cut Pro 7 XML (`xmeml` version 4), which Premiere Pro imports: one sequence, the picture on V1, each sound on
+/// a track of its own (the recording's tracks, or the ISO files), the recording's clips linked, the markers on the
+/// recording's clip. A recording's mix plays, its sources are there turned off (the same sounds: on with the mix, they
+/// would be heard twice); with the ISO files, those play, each source apart.
 pub fn xmeml(p: &Project) -> String {
     let fps = p.fps;
     let size = p.main.video.unwrap_or(FALLBACK_SIZE);
-    let files = p.files();
-    let file_of = |m: &Media| files.iter().position(|f| f.path == m.path).unwrap_or(0) + 1;
     let mut items: Vec<Item> = Vec::new();
+    fn item(n: usize, media: &Media, file: usize, sound: Option<usize>, track: usize) -> Item<'_> {
+        let on = !(media.mix && sound.is_some_and(|k| k > 1));
+        Item { id: format!("clipitem-{n}"), media, file_id: format!("file-{file}"), master_id: format!("masterclip-{file}"), sound, track, on }
+    }
     if p.main.video.is_some() {
-        let f = file_of(&p.main);
-        items.push(Item {
-            id: "clipitem-1".into(),
-            name: p.main.name(),
-            media: &p.main,
-            file_id: format!("file-{f}"),
-            master_id: format!("masterclip-{f}"),
-            sound: None,
-            track: 1,
-            on: true,
-        });
+        items.push(item(1, &p.main, 1, None, 1));
     }
-    for (k, s) in p.sounds.iter().enumerate() {
-        let f = file_of(&s.media);
-        // (a file of one sound: its first)
-        let source = if s.media.sounds.len() == 1 { 1 } else { k + 1 };
-        items.push(Item {
-            id: format!("clipitem-{}", items.len() + 1),
-            name: s.name.clone(),
-            media: &s.media,
-            file_id: format!("file-{f}"),
-            master_id: format!("masterclip-{f}"),
-            sound: Some(source),
-            track: k + 1,
-            on: s.on,
-        });
-    }
-    // each source's picture on a track above the recording's
-    let first = 1 + usize::from(p.main.video.is_some());
-    for (k, t) in p.pictures.iter().enumerate() {
-        let f = file_of(&t.media);
-        items.push(Item {
-            id: format!("clipitem-{}", items.len() + 1),
-            name: t.name.clone(),
-            media: &t.media,
-            file_id: format!("file-{f}"),
-            master_id: format!("masterclip-{f}"),
-            sound: None,
-            track: first + k,
-            on: t.on,
-        });
+    if p.iso.is_empty() {
+        for k in 0..p.main.sounds.len() {
+            items.push(item(items.len() + 1, &p.main, 1, Some(k + 1), k + 1));
+        }
+    } else {
+        for (k, m) in p.iso.iter().enumerate() {
+            items.push(item(items.len() + 1, m, k + 2, Some(1), k + 1));
+        }
     }
     // the markers go on the picture's clip, or on the first sound's when there is no picture
     let marked = items.first().map(|i| i.id.clone());
@@ -785,17 +545,17 @@ pub fn xmeml(p: &Project) -> String {
     x.start("media", &[]);
     let write_item = |x: &mut Xml, it: &Item, defined: &mut Vec<String>| {
         let m = it.media;
-        let (frames, played) = (m.frames.to_string(), p.played(m).to_string());
+        let frames = m.frames.to_string();
         x.start("clipitem", &[("id", &it.id)]);
         x.leaf("masterclipid", &it.master_id);
-        x.leaf("name", &it.name);
+        x.leaf("name", &m.name());
         x.leaf("enabled", if it.on { "TRUE" } else { "FALSE" });
         x.leaf("duration", &frames);
         xmeml_rate(x, fps);
         x.leaf("start", "0");
-        x.leaf("end", &played);
+        x.leaf("end", &frames);
         x.leaf("in", "0");
-        x.leaf("out", &played);
+        x.leaf("out", &frames);
         if defined.contains(&it.file_id) {
             x.empty("file", &[("id", &it.file_id)]);
         } else {
@@ -884,10 +644,9 @@ pub fn xmeml(p: &Project) -> String {
 }
 
 /// OpenTimelineIO (the JSON of `.otio`: `Timeline.1`, `Stack.1`, `Track.1`, `Clip.2`, `ExternalReference.1`,
-/// `Marker.2`): the picture on a video track, each source's picture alone on a video track above it, turned off, each
-/// sound on an audio track of its own from its own file, the ones not played turned off (the track's `enabled`: the mix
-/// plays; its sources, the same sounds, are there for editing), the markers on the recording's clip (on the first
-/// sound's without a picture).
+/// `Marker.2`): the picture on a video track, each sound on an audio track of its own when they come from the ISO
+/// files (the recording's own clip on one audio track otherwise: OTIO cannot point at one track of a file; a player
+/// plays the one the file says, its mix), the markers on the recording's clip.
 pub fn otio(p: &Project) -> String {
     let rate = p.fps as f64;
     let rt = |v: u64| json!({ "OTIO_SCHEMA": "RationalTime.1", "rate": rate, "value": v as f64 });
@@ -910,12 +669,12 @@ pub fn otio(p: &Project) -> String {
             })
             .collect()
     };
-    let clip = |m: &Media, name: String, markers: Vec<Value>| {
+    let clip = |m: &Media, name: String, markers: Vec<Value>, metadata: Value| {
         json!({
             "OTIO_SCHEMA": "Clip.2",
-            "metadata": {},
+            "metadata": metadata,
             "name": name,
-            "source_range": range(0, p.played(m)),
+            "source_range": range(0, m.frames),
             "effects": [],
             "markers": markers,
             "enabled": true,
@@ -932,7 +691,7 @@ pub fn otio(p: &Project) -> String {
             "active_media_reference_key": "DEFAULT_MEDIA",
         })
     };
-    let track = |name: String, kind: &str, on: bool, children: Vec<Value>| {
+    let track = |name: String, kind: &str, children: Vec<Value>| {
         json!({
             "OTIO_SCHEMA": "Track.1",
             "metadata": {},
@@ -940,7 +699,7 @@ pub fn otio(p: &Project) -> String {
             "source_range": null,
             "effects": [],
             "markers": [],
-            "enabled": on,
+            "enabled": true,
             "children": children,
             "kind": kind,
         })
@@ -948,19 +707,20 @@ pub fn otio(p: &Project) -> String {
     let mut tracks = Vec::new();
     let has_video = p.main.video.is_some();
     if has_video {
-        tracks.push(track("V1".into(), "Video", true, vec![clip(&p.main, p.main.name(), markers(true))]));
+        tracks.push(track("V1".into(), "Video", vec![clip(&p.main, p.main.name(), markers(true), json!({}))]));
     }
-    for (k, t) in p.pictures.iter().enumerate() {
-        tracks.push(track(
-            format!("V{} · {}", k + 1 + usize::from(has_video), t.name),
-            "Video",
-            t.on,
-            vec![clip(&t.media, t.name.clone(), Vec::new())],
-        ));
-    }
-    for (k, s) in p.sounds.iter().enumerate() {
-        let first = !has_video && k == 0;
-        tracks.push(track(format!("A{} · {}", k + 1, s.name), "Audio", s.on, vec![clip(&s.media, s.name.clone(), markers(first))]));
+    if p.iso.is_empty() {
+        if !p.main.sounds.is_empty() {
+            let sounds: Vec<&str> = p.main.sounds.iter().map(|s| s.name.as_str()).collect();
+            // (the track the file plays, its first, when it is the mix of the others)
+            let mix = p.main.mix.then_some(1);
+            let meta = json!({ "kalango_cast": { "sound_tracks": sounds, "mix_track": mix } });
+            tracks.push(track("A1".into(), "Audio", vec![clip(&p.main, p.main.name(), markers(!has_video), meta)]));
+        }
+    } else {
+        for (k, (m, s)) in p.iso.iter().zip(p.main.sources()).enumerate() {
+            tracks.push(track(format!("A{} · {}", k + 1, s.name), "Audio", vec![clip(m, m.name(), Vec::new(), json!({}))]));
+        }
     }
     let timeline = json!({
         "OTIO_SCHEMA": "Timeline.1",
@@ -1173,152 +933,28 @@ mod tests {
         (0..n).map(|k| if k < odd.len() { odd[k].to_string() } else { format!("Marcador {k}") }).collect()
     }
 
-    /// A recording of `frames` at 30 fps from before the mix, with two sounds, each in a file of its own (its ISO file
-    /// with `iso`, a little longer than the picture; a copy otherwise), both played, `n` markers spread over it.
+    /// A recording of `frames` at 30 fps with two sounds, `n` markers spread over it, its ISO files with `iso`.
     fn project(n: usize, iso: bool, video: bool, frames: u64) -> Project {
         let main_path = format!("{DIR}/{STEM}.mp4");
-        let names = ["Área de trabalho", "Microfone"];
-        let main = media(&main_path, video, &names, frames);
-        let sounds = names
-            .iter()
-            .enumerate()
-            .map(|(k, s)| {
-                let (path, frames) = match iso {
-                    true => (format!("{DIR}/{STEM} · ISO {}.mp4", s.to_lowercase()), frames + 3),
-                    false => (track_file(Path::new(&main_path), k, s).to_string_lossy().to_string(), frames),
-                };
-                Track { name: s.to_string(), media: media(&path, false, &[s], frames), on: true }
-            })
-            .collect();
+        let sounds = ["Área de trabalho", "Microfone"];
+        let main = media(&main_path, video, &sounds, frames);
+        let iso = if iso {
+            sounds.iter().map(|s| media(&format!("{DIR}/{STEM} · ISO {}.mp4", s.to_lowercase()), false, &[s], frames - 1)).collect()
+        } else {
+            Vec::new()
+        };
         let markers = labels(n).into_iter().enumerate().map(|(k, l)| ((k as u64 * 7) % frames, l)).collect::<Vec<_>>();
         let mut markers = markers;
         markers.sort_by_key(|(f, _)| *f);
-        Project { name: STEM.into(), fps: 30, main, sounds, markers, pictures: Vec::new() }
+        Project { name: STEM.into(), fps: 30, main, iso, markers }
     }
 
-    /// The same, a scene's recording with each of its sources alone in a file of its own (a little longer than the
-    /// picture; one of another size), off.
-    fn with_pictures(mut p: Project) -> Project {
-        let frames = p.main.frames;
-        p.pictures = ["câmera 1", "tela DP-1 & <2>"]
-            .iter()
-            .enumerate()
-            .map(|(k, n)| {
-                let mut m = media(&format!("{DIR}/{STEM} · ISO {n}.mp4"), true, &[], frames + 2);
-                if k == 0 {
-                    m.video = Some((1280, 720));
-                }
-                Track { name: n.to_string(), media: m, on: false }
-            })
-            .collect();
-        p
-    }
-
-    /// The same, recorded since the mix: its first sound the mix of the others (copied, played), the others off.
+    /// The same, recorded since the mix: its first sound the mix of the others, ISO files for those only.
     fn project_with_mix(n: usize, iso: bool, video: bool, frames: u64) -> Project {
         let mut p = project(n, iso, video, frames);
         p.main.sounds.insert(0, Sound { name: "Mistura".into(), channels: 2 });
         p.main.mix = true;
-        p.sounds.iter_mut().for_each(|t| t.on = false);
-        let mix = track_file(&p.main.path, 0, "Mistura");
-        p.sounds.insert(0, Track { name: "Mistura".into(), media: media(&mix.to_string_lossy(), false, &["Mistura"], frames), on: true });
         p
-    }
-
-    /// A file of one sound alone (an ISO file chosen in the list): that sound, from that very file, played.
-    fn sound_alone(n: usize, frames: u64) -> Project {
-        let mut p = project(n, false, false, frames);
-        p.main.sounds.truncate(1);
-        p.sounds = vec![Track { name: p.main.sounds[0].name.clone(), media: p.main.clone(), on: true }];
-        p
-    }
-
-    /// The names of the sounds an editor plays when it opens `text` (a file of `kind`): every clip of sound not turned
-    /// off, by its name (each sound's file holds that sound alone; the recording's own sound plays with its picture
-    /// unless it is left out).
-    fn plays(kind: Kind, text: &str) -> Vec<String> {
-        match kind {
-            Kind::Resolve | Kind::FinalCut => {
-                let doc = parse(text);
-                let spine = doc.descendants().find(|n| n.has_tag_name("spine")).unwrap();
-                let lead = spine.children().find(|n| n.is_element()).unwrap();
-                let on = |n: roxmltree::Node| n.attribute("enabled") != Some("0");
-                let mut out = Vec::new();
-                let lead_sound = !lead.has_attribute("format") && on(lead);
-                if lead_sound || (lead.has_attribute("format") && lead.attribute("srcEnable") != Some("video")) {
-                    out.push(attr(lead, "name").to_string());
-                }
-                out.extend(lead.children().filter(|n| n.has_tag_name("asset-clip") && on(*n)).map(|n| attr(n, "name").to_string()));
-                out
-            }
-            Kind::Premiere => {
-                let doc = parse(text);
-                let audio = doc.descendants().find(|n| n.has_tag_name("audio") && n.children().any(|c| c.has_tag_name("track"))).unwrap();
-                audio
-                    .descendants()
-                    .filter(|n| n.has_tag_name("clipitem") && text_of(*n, "enabled") == "TRUE")
-                    .map(|n| text_of(n, "name").to_string())
-                    .collect()
-            }
-            Kind::Otio => {
-                let v: Value = serde_json::from_str(text).unwrap();
-                v["tracks"]["children"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|t| t["kind"] == "Audio" && t["enabled"] == true)
-                    .flat_map(|t| {
-                        t["children"].as_array().unwrap().iter().filter(|c| c["enabled"] == true).map(|c| c["name"].as_str().unwrap().to_string())
-                    })
-                    .collect()
-            }
-        }
-    }
-
-    /// The names of the pictures an editor shows when it opens `text` (a file of `kind`): every clip of a picture not
-    /// turned off.
-    fn shows(kind: Kind, text: &str) -> Vec<String> {
-        match kind {
-            Kind::Resolve | Kind::FinalCut => {
-                let doc = parse(text);
-                let spine = doc.descendants().find(|n| n.has_tag_name("spine")).unwrap();
-                let lead = spine.children().find(|n| n.is_element()).unwrap();
-                let on = |n: &roxmltree::Node| n.attribute("enabled") != Some("0") && n.has_attribute("format");
-                std::iter::once(lead)
-                    .chain(lead.children().filter(|n| n.has_tag_name("asset-clip")))
-                    .filter(on)
-                    .map(|n| attr(n, "name").to_string())
-                    .collect()
-            }
-            Kind::Premiere => {
-                let doc = parse(text);
-                // (no picture track: nothing shows)
-                let Some(video) = doc.descendants().find(|n| n.has_tag_name("video") && n.children().any(|c| c.has_tag_name("track"))) else {
-                    return Vec::new();
-                };
-                video
-                    .descendants()
-                    .filter(|n| n.has_tag_name("clipitem") && text_of(*n, "enabled") == "TRUE")
-                    .map(|n| text_of(n, "name").to_string())
-                    .collect()
-            }
-            Kind::Otio => {
-                let v: Value = serde_json::from_str(text).unwrap();
-                v["tracks"]["children"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|t| t["kind"] == "Video" && t["enabled"] == true)
-                    .flat_map(|t| {
-                        t["children"].as_array().unwrap().iter().filter(|c| c["enabled"] == true).map(|c| c["name"].as_str().unwrap().to_string())
-                    })
-                    .collect()
-            }
-        }
-    }
-
-    fn text_of<'a>(n: roxmltree::Node<'a, '_>, k: &str) -> &'a str {
-        text(n, k)
     }
 
     /// What a label reads as once an XML parser has read it back (what XML cannot carry became U+FFFD).
@@ -1394,12 +1030,8 @@ mod tests {
         let (w, h) = p.main.video.unwrap_or(FALLBACK_SIZE);
         assert_eq!((attr(format, "width"), attr(format, "height")), (w.to_string().as_str(), h.to_string().as_str()));
         let assets: Vec<_> = resources.children().filter(|n| n.has_tag_name("asset")).collect();
-        let files = p.files();
+        let files: Vec<&Media> = std::iter::once(&p.main).chain(&p.iso).collect();
         assert_eq!(assets.len(), files.len());
-        let asset_of = |id: &str| -> &Media {
-            let a = assets.iter().position(|a| attr(*a, "id") == id).unwrap_or_else(|| panic!("{id}: no asset"));
-            files[a]
-        };
         for (a, m) in assets.iter().zip(&files) {
             assert_eq!(url_path(attr(child(*a, "media-rep"), "src"), "file://"), m.path.as_os_str().as_bytes());
             assert_eq!(attr(child(*a, "media-rep"), "kind"), "original-media");
@@ -1416,39 +1048,21 @@ mod tests {
         let clips: Vec<_> = spine.children().filter(|n| n.is_element()).collect();
         assert_eq!(clips.len(), 1, "one clip: the engine records no scene switches");
         let clip = clips[0];
-        let video = p.main.video.is_some();
-        // the storyline: the picture, or the first sound without one; the sounds below it
-        let (lead, below) = if video || p.sounds.is_empty() { (&p.main, &p.sounds[..]) } else { (&p.sounds[0].media, &p.sounds[1..]) };
-        assert_eq!((clip.tag_name().name(), attr(clip, "offset")), ("asset-clip", "0s"));
-        assert_eq!(asset_of(attr(clip, "ref")).path, lead.path);
-        assert_eq!(grid(attr(clip, "duration"), p.fps), p.played(lead));
+        assert_eq!((clip.tag_name().name(), attr(clip, "ref"), attr(clip, "offset")), ("asset-clip", "r2", "0s"));
+        assert_eq!(grid(attr(clip, "duration"), p.fps), p.main.frames);
         assert_eq!(grid(attr(clip, "start"), p.fps), 0);
-        assert_eq!(clip.attribute("srcEnable") == Some("video"), video && !p.sounds.is_empty(), "the recording's own sound left out");
+        assert_eq!(clip.attribute("srcEnable") == Some("video"), !p.iso.is_empty() && p.main.video.is_some(), "never every sound twice");
         let inside: Vec<_> = clip.children().filter(|n| n.is_element()).collect();
         let first_marker = inside.iter().position(|n| n.tag_name().name().ends_with("marker")).unwrap_or(inside.len());
         assert!(inside[first_marker..].iter().all(|n| n.tag_name().name().ends_with("marker")), "connected clips before markers");
-        // the sounds below it, then each source's picture above it
-        let (connected, above) = inside[..first_marker].split_at(below.len());
-        assert_eq!(above.len(), p.pictures.len());
-        for (k, (c, s)) in above.iter().zip(&p.pictures).enumerate() {
-            assert_eq!((c.tag_name().name(), attr(*c, "lane")), ("asset-clip", (k + 1).to_string().as_str()));
-            let m = asset_of(attr(*c, "ref"));
-            assert_eq!((&m.path, attr(*c, "name")), (&s.media.path, s.name.as_str()), "its own file");
-            assert_eq!((grid(attr(*c, "offset"), p.fps), grid(attr(*c, "duration"), p.fps)), (0, p.played(&s.media)));
-            let format = doc.descendants().find(|n| n.has_tag_name("format") && n.attribute("id") == c.attribute("format")).unwrap();
-            let size = s.media.video.unwrap();
-            assert_eq!((attr(format, "width"), attr(format, "height")), (size.0.to_string().as_str(), size.1.to_string().as_str()), "its own size");
-            assert_eq!(c.attribute("enabled"), Some("0"), "{}: off, the recording's picture shows", s.name);
-        }
-        assert_eq!(connected.len(), below.len());
-        for (k, (c, s)) in connected.iter().zip(below).enumerate() {
+        let connected = &inside[..first_marker];
+        assert_eq!(connected.len(), p.iso.len());
+        for (k, (c, m)) in connected.iter().zip(&p.iso).enumerate() {
             assert_eq!(c.tag_name().name(), "asset-clip");
             assert_eq!(attr(*c, "lane"), format!("-{}", k + 1));
-            assert_eq!(asset_of(attr(*c, "ref")).path, s.media.path, "its own file");
-            assert_eq!(attr(*c, "name"), s.name);
+            assert_eq!(attr(*c, "ref"), format!("r{}", k + 3));
             assert_eq!(grid(attr(*c, "offset"), p.fps), 0, "aligned with the recording's start");
-            assert_eq!(grid(attr(*c, "duration"), p.fps), p.played(&s.media));
-            assert_eq!(c.attribute("enabled") == Some("0"), !s.on, "{}: on as it plays", s.name);
+            assert_eq!(grid(attr(*c, "duration"), p.fps), m.frames);
         }
         let marks = &inside[first_marker..];
         assert_eq!(marks.len(), p.markers.len());
@@ -1492,9 +1106,9 @@ mod tests {
             let duration: u64 = text(*it, "duration").parse().unwrap();
             assert!(end - start == out - inp && out <= duration && start == 0, "{start} {end} {inp} {out} {duration}");
         }
-        let files = p.files();
-        // the recording's picture and each sound's file
-        assert_eq!(described.len(), files.len());
+        let files: Vec<&Media> = std::iter::once(&p.main).chain(&p.iso).collect();
+        // the recording (its picture, or its sound without ISO files) and each ISO file
+        assert_eq!(described.len(), usize::from(p.main.video.is_some() || p.iso.is_empty()) + p.iso.len());
         for f in described.values() {
             let path = url_path(text(*f, "pathurl"), "file://localhost");
             let m = files.iter().find(|m| m.path.as_os_str().as_bytes() == path).expect("the file of one of the project's media");
@@ -1505,36 +1119,22 @@ mod tests {
             assert_eq!(media.children().any(|n| n.has_tag_name("video")), m.video.is_some());
         }
         let seq_media = child(seq, "media");
-        let video_tracks: Vec<_> = child(seq_media, "video").children().filter(|n| n.has_tag_name("track")).collect();
-        assert_eq!(video_tracks.len(), usize::from(p.main.video.is_some()) + p.pictures.len());
-        // above the recording's picture, each source's alone from its own file, off
-        for (t, s) in video_tracks.iter().skip(usize::from(p.main.video.is_some())).zip(&p.pictures) {
-            let it = t.children().find(|n| n.has_tag_name("clipitem")).unwrap();
-            assert_eq!((text(it, "name"), text(it, "enabled")), (s.name.as_str(), "FALSE"));
-            let id = attr(child(it, "file"), "id");
-            assert_eq!(url_path(text(described[id], "pathurl"), "file://localhost"), s.media.path.as_os_str().as_bytes());
-        }
+        let video_tracks = child(seq_media, "video").children().filter(|n| n.has_tag_name("track")).count();
+        assert_eq!(video_tracks, usize::from(p.main.video.is_some()));
         let audio = child(seq_media, "audio");
         let audio_items: Vec<_> = audio.descendants().filter(|n| n.has_tag_name("clipitem")).collect();
         let sources: Vec<String> = audio_items.iter().map(|n| text(child(*n, "sourcetrack"), "trackindex").to_string()).collect();
-        assert_eq!(sources, vec!["1".to_string(); p.sounds.len()], "each sound's file, its one sound");
-        let paths: Vec<Vec<u8>> = audio_items
-            .iter()
-            .map(|n| {
-                let id = attr(child(*n, "file"), "id");
-                url_path(text(described[id], "pathurl"), "file://localhost")
-            })
-            .collect();
-        let want: Vec<Vec<u8>> = p.sounds.iter().map(|s| s.media.path.as_os_str().as_bytes().to_vec()).collect();
-        assert_eq!(paths, want, "each sound from its own file");
-        // what plays: the mix alone, or each source of a recording from before the mix
+        if p.iso.is_empty() {
+            assert_eq!(sources, (1..=p.main.sounds.len()).map(|k| k.to_string()).collect::<Vec<_>>(), "each of the recording's sounds");
+        } else {
+            assert_eq!(sources, vec!["1".to_string(); p.iso.len()], "each ISO file's one sound");
+            assert_eq!(p.iso.len(), p.main.sources().len(), "one per source");
+        }
+        // what plays: the mix alone, or each ISO file, or every track of a recording from before the mix
         let on: Vec<bool> = audio_items.iter().map(|n| text(*n, "enabled") == "TRUE").collect();
-        assert_eq!(on, p.sounds.iter().map(|s| s.on).collect::<Vec<_>>(), "never a sound twice");
-        let pictures: Vec<&str> = p.pictures.iter().map(|t| t.name.as_str()).collect();
-        assert!(
-            items.iter().filter(|n| !audio_items.contains(n) && !pictures.contains(&text(**n, "name"))).all(|n| text(*n, "enabled") == "TRUE"),
-            "the picture plays"
-        );
+        let want: Vec<bool> = (0..audio_items.len()).map(|k| !(p.iso.is_empty() && p.main.mix && k > 0)).collect();
+        assert_eq!(on, want, "never a sound twice");
+        assert!(items.iter().filter(|n| !audio_items.contains(n)).all(|n| text(*n, "enabled") == "TRUE"), "the picture plays");
         let marked: Vec<_> = items.iter().filter(|n| n.children().any(|c| c.has_tag_name("marker"))).collect();
         assert!(marked.len() <= 1);
         let marks: Vec<_> = marked.iter().flat_map(|n| n.children().filter(|c| c.has_tag_name("marker"))).collect();
@@ -1597,31 +1197,29 @@ mod tests {
         assert_eq!(v["tracks"]["OTIO_SCHEMA"], "Stack.1");
         let tracks = v["tracks"]["children"].as_array().unwrap();
         let kinds: Vec<&str> = tracks.iter().map(|t| t["kind"].as_str().unwrap()).collect();
-        let mut want = vec!["Video"; usize::from(p.main.video.is_some()) + p.pictures.len()];
-        want.extend(vec!["Audio"; p.sounds.len()]);
+        let sounds = if p.iso.is_empty() { usize::from(!p.main.sounds.is_empty()) } else { p.iso.len() };
+        let mut want = vec!["Video"; usize::from(p.main.video.is_some())];
+        want.extend(vec!["Audio"; sounds]);
         assert_eq!(kinds, want);
-        let alone: Vec<&Value> = tracks.iter().filter(|t| t["kind"] == "Video").skip(usize::from(p.main.video.is_some())).collect();
-        for (k, (t, s)) in alone.iter().zip(&p.pictures).enumerate() {
-            assert_eq!(t["name"], format!("V{} · {}", k + 2, s.name).as_str());
-            assert_eq!(t["enabled"], false, "{}: off, the recording's picture shows", s.name);
+        if p.iso.is_empty() && !p.main.sounds.is_empty() {
+            let meta = &tracks.last().unwrap()["children"][0]["metadata"]["kalango_cast"];
+            assert_eq!(meta["sound_tracks"].as_array().unwrap().len(), p.main.sounds.len());
+            assert_eq!(meta["mix_track"].as_u64(), p.main.mix.then_some(1), "the track a player plays");
+        } else {
+            let names: Vec<&str> = tracks.iter().filter(|t| t["kind"] == "Audio").map(|t| t["name"].as_str().unwrap()).collect();
+            let sources: Vec<String> = p.main.sources().iter().enumerate().map(|(k, s)| format!("A{} · {}", k + 1, s.name)).collect();
+            assert_eq!(names, sources, "each source's ISO file, named after it");
         }
-        let audio: Vec<&Value> = tracks.iter().filter(|t| t["kind"] == "Audio").collect();
-        let names: Vec<&str> = audio.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        let sounds: Vec<String> = p.sounds.iter().enumerate().map(|(k, s)| format!("A{} · {}", k + 1, s.name)).collect();
-        assert_eq!(names, sounds, "each sound on a track of its own, named after it");
-        let on: Vec<bool> = audio.iter().map(|t| t["enabled"] == true).collect();
-        assert_eq!(on, p.sounds.iter().map(|s| s.on).collect::<Vec<_>>(), "never a sound twice");
         let clips: Vec<&Value> = tracks.iter().flat_map(|t| t["children"].as_array().unwrap()).collect();
         assert!(clips.iter().all(|c| c["OTIO_SCHEMA"] == "Clip.2"));
         let medias: Vec<&Media> =
-            p.main.video.iter().map(|_| &p.main).chain(p.pictures.iter().map(|s| &s.media)).chain(p.sounds.iter().map(|s| &s.media)).collect();
-        assert_eq!(clips.len(), medias.len());
+            if p.iso.is_empty() { vec![&p.main; clips.len()] } else { p.main.video.iter().map(|_| &p.main).chain(&p.iso).collect() };
         for (c, m) in clips.iter().zip(medias) {
             let key = c["active_media_reference_key"].as_str().unwrap();
             let r = &c["media_references"][key];
             assert_eq!(r["OTIO_SCHEMA"], "ExternalReference.1");
             assert_eq!(url_path(r["target_url"].as_str().unwrap(), "file://"), m.path.as_os_str().as_bytes());
-            assert_eq!(frames_of(&c["source_range"]), (0, p.played(m)));
+            assert_eq!(frames_of(&c["source_range"]), (0, m.frames));
             assert_eq!(frames_of(&r["available_range"]), (0, m.frames));
         }
         let marked: Vec<&&Value> = clips.iter().filter(|c| !c["markers"].as_array().unwrap().is_empty()).collect();
@@ -1641,14 +1239,6 @@ mod tests {
         check_fcpxml(&fcpxml(p, true), p, true);
         check_xmeml(&xmeml(p), p);
         check_otio(&otio(p), p);
-        // every editor plays what the project says, each sound once
-        let want: Vec<String> = p.sounds.iter().filter(|s| s.on).map(|s| s.name.clone()).collect();
-        // and shows the recording's picture alone (each source's picture is in it)
-        let picture: Vec<String> = p.main.video.iter().map(|_| p.main.name()).collect();
-        for k in Kind::ALL {
-            assert_eq!(plays(k, &k.render(p)), want, "{k:?}: what plays as it opens");
-            assert_eq!(shows(k, &k.render(p)), picture, "{k:?}: what shows as it opens");
-        }
     }
 
     /// Every kind of file, for recordings with and without ISO files, picture, markers: well-formed, every reference
@@ -1659,15 +1249,13 @@ mod tests {
             for n in [0, 1, 6, 40] {
                 check_all(&project(n, iso, true, 9000));
                 check_all(&project_with_mix(n, iso, true, 9000));
-                // a scene's, with each source alone
-                check_all(&with_pictures(project_with_mix(n, iso, true, 9000)));
             }
         }
-        check_all(&with_pictures(project(1, false, true, 1)));
         check_all(&project_with_mix(2, false, false, 300));
-        check_all(&project(2, true, false, 300));
         // a sound file alone (an ISO file chosen in the list): no picture, the markers on its sound
-        check_all(&sound_alone(3, 300));
+        let mut p = project(3, false, false, 300);
+        p.main.sounds.truncate(1);
+        check_all(&p);
         // one frame
         check_all(&project(1, false, true, 1));
     }
@@ -1828,16 +1416,8 @@ mod tests {
         cast_core::markers::write(path, ino, &at.iter().map(|(t, l)| Marker { at_s: *t, label: l.to_string() }).collect::<Vec<_>>()).unwrap();
     }
 
-    /// What a file holds, by sound track: its name and how many packets, to which end.
-    fn sound_tracks(path: &Path) -> Vec<(String, u64, u64)> {
-        let i = cast_mux::inspect::inspect_file(path).unwrap();
-        i.audio().map(|t| (t.name.clone(), t.samples, t.end_ticks)).collect()
-    }
-
-    /// A real recording, read as the page reads it: picture, rate, sounds, markers on the grid. Each sound track is in a
-    /// file of its own: the mix copied beside it (the same packets, to the same end), each source from its ISO file when
-    /// there is one for each, else copied too; the mix plays, the sources are there turned off; a copy already there is
-    /// taken as it is, a wrong one made anew.
+    /// A real recording, read as the page reads it: picture, rate, sounds, markers on the grid; its ISO files take the
+    /// sound when there is one per sound, and none when one is missing (never a sound twice, never one lost).
     #[test]
     fn a_recording_and_its_iso_files_are_gathered() {
         let d = folder("gather");
@@ -1851,85 +1431,35 @@ mod tests {
         assert_eq!(named, [("Mistura", 2), ("Área de trabalho", 2), ("Microfone", 2)]);
         assert!(p.main.mix, "the first sound is the one played: the mix");
         assert_eq!(p.markers, [(30, "Intro".to_string()), (75, "Demo & <código>".into()), (89, "after the end".into())]);
-        let whole = sound_tracks(&main);
-        for (k, s) in p.sounds.iter().enumerate() {
-            assert_eq!(s.media.path, track_file(&main, k, sounds[k]), "copied beside it");
-            assert_eq!(sound_tracks(&s.media.path), [whole[k].clone()], "{}: that sound alone, every packet", s.name);
-            assert!(s.media.video.is_none() && s.media.frames >= 89);
-        }
-        assert_eq!(
-            p.sounds.iter().map(|s| (s.name.as_str(), s.on)).collect::<Vec<_>>(),
-            [("Mistura", true), ("Área de trabalho", false), ("Microfone", false)]
-        );
+        assert!(p.iso.is_empty(), "no ISO files beside it");
         check_all(&p);
-        // with the recording's time: listed with it, right after it
-        let modified = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
-        assert!(p.sounds.iter().all(|s| modified(&s.media.path) == modified(&main)));
-        let mut listed: Vec<PathBuf> = crate::after_recording::list(&d).into_iter().map(|r| r.path).take(4).collect();
-        listed.sort();
-        let mut family: Vec<PathBuf> = p.sounds.iter().map(|s| s.media.path.clone()).chain([main.clone()]).collect();
-        family.sort();
-        assert_eq!(listed, family, "listed together, the newest");
-        // read again: the copies are taken as they are; one that is not that copy is made anew
-        use std::os::unix::fs::MetadataExt;
-        let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
-        let before: Vec<u64> = p.sounds.iter().map(|s| ino(&s.media.path)).collect();
-        std::fs::write(&p.sounds[2].media.path, b"not the copy").unwrap();
-        let again = gather(&main).unwrap();
-        assert_eq!(again, p);
-        let after: Vec<u64> = again.sounds.iter().map(|s| ino(&s.media.path)).collect();
-        assert_eq!((after[0], after[1]), (before[0], before[1]), "taken as they are");
-        assert_eq!(sound_tracks(&again.sounds[2].media.path), [whole[2].clone()], "made anew");
-        let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
-        assert!(left.is_empty(), "no temporary file left");
 
-        // one ISO file of two (the mix has none): the recording's own sources, copied (all of them), not half from ISO files
+        // one ISO file of two (the mix has none): the recording's own sound (all of it), not half from ISO files
         let iso = |s: &str| d.join(format!("Gravação · ISO-like · ISO {}.mp4", s.to_lowercase()));
         record(&iso("Microfone"), None, &["Microfone"], 3);
-        assert!(gather(&main).unwrap().sounds.iter().all(|s| !s.media.path.to_string_lossy().contains(" · ISO microfone")));
+        assert!(gather(&main).unwrap().iso.is_empty());
         record(&iso("Área de trabalho"), None, &["Área de trabalho"], 3);
         let p = gather(&main).unwrap();
-        let files: Vec<PathBuf> = p.sounds.iter().map(|s| s.media.path.clone()).collect();
-        assert_eq!(files, [track_file(&main, 0, "Mistura"), iso("Área de trabalho"), iso("Microfone")], "the mix copied, the sources' ISO files");
-        assert_eq!(p.sounds.iter().map(|s| s.on).collect::<Vec<_>>(), [true, false, false]);
+        assert_eq!(p.iso.iter().map(|m| m.path.clone()).collect::<Vec<_>>(), [iso("Área de trabalho"), iso("Microfone")]);
+        assert!(p.iso.iter().all(|m| m.video.is_none() && m.sounds.len() == 1 && m.frames >= 89));
         check_all(&p);
 
-        // an ISO file chosen in the list: its sound alone, from that file, with its recording's markers
+        // an ISO file chosen in the list: its sound alone, with its recording's markers
         let p = gather(&iso("Microfone")).unwrap();
-        assert!(p.main.video.is_none());
-        assert_eq!(p.sounds.iter().map(|s| (s.media.path.clone(), s.on)).collect::<Vec<_>>(), [(iso("Microfone"), true)]);
+        assert!(p.main.video.is_none() && p.iso.is_empty());
         assert_eq!(p.fps, FALLBACK_RATE);
         assert_eq!(p.markers.len(), 3);
         check_all(&p);
 
-        // a format's file: its picture, its own mix copied, its recording's ISO files and markers
+        // a format's file: its picture, its recording's ISO files and markers
         let vertical = d.join("Gravação · ISO-like · 9x16.mp4");
         record(&vertical, Some(60), &sounds, 2);
         let p = gather(&vertical).unwrap();
-        assert_eq!((p.fps, p.main.frames, p.sounds.len()), (60, 120, 3));
-        assert_eq!(p.sounds[0].media.path, track_file(&vertical, 0, "Mistura"));
-        assert_eq!(p.sounds[2].media.path, iso("Microfone"));
+        assert_eq!((p.fps, p.main.frames, p.iso.len()), (60, 120, 2));
         assert_eq!(p.markers.iter().map(|(f, _)| *f).collect::<Vec<_>>(), [60, 119, 119], "on its own grid, inside its own clip");
         check_all(&p);
 
-        // a scene's: each source alone beside it (its picture, no sound) is there, off, over the recording's picture (a
-        // sound's ISO file is no source's picture); a source's file chosen in the list is its recording's project
-        let alone = |s: &str| d.join(format!("Gravação · ISO-like · ISO {s}.mp4"));
-        record(&alone("tela DP-1"), Some(30), &[], 3);
-        record(&alone("câmera 1"), Some(30), &[], 3);
-        let p = gather(&main).unwrap();
-        let pictures: Vec<(&str, PathBuf, bool)> = p.pictures.iter().map(|t| (t.name.as_str(), t.media.path.clone(), t.on)).collect();
-        assert_eq!(pictures, [("câmera 1", alone("câmera 1"), false), ("tela DP-1", alone("tela DP-1"), false)]);
-        assert!(p.pictures.iter().all(|t| t.media.video == Some((1280, 720)) && t.media.sounds.is_empty() && t.media.frames == 90));
-        check_all(&p);
-        assert_eq!(gather(&alone("tela DP-1")).unwrap(), p, "a source's file: its recording's project");
-        let of_vertical: Vec<(String, PathBuf, u64)> =
-            gather(&vertical).unwrap().pictures.into_iter().map(|t| (t.name, t.media.path, t.media.frames)).collect();
-        let at_60: Vec<(String, PathBuf, u64)> = p.pictures.iter().map(|t| (t.name.clone(), t.media.path.clone(), 180)).collect();
-        assert_eq!(of_vertical, at_60, "and a format's file's (on its own grid)");
-
-        // a recording from before the mix (every sound track enabled: each is a source), with an ISO file for each: each
-        // plays
+        // a recording from before the mix (every sound track enabled: each is a source), with an ISO file for each
         let older = d.join("Antiga.mp4");
         let older_sounds = ["Área de trabalho", "Microfone"];
         record(&older, Some(30), &older_sounds, 3);
@@ -1938,29 +1468,8 @@ mod tests {
             record(&d.join(format!("Antiga · ISO {}.mp4", s.to_lowercase())), None, &[s], 3);
         }
         let p = gather(&older).unwrap();
-        assert!(!p.main.mix && p.main.sources().len() == 2);
-        assert!(p.sounds.iter().all(|s| s.on && s.media.path.to_string_lossy().contains(" · ISO ")));
+        assert!(!p.main.mix && p.main.sources().len() == 2 && p.iso.len() == 2);
         check_all(&p);
-
-        // from before the mix too, with the computer's sound and a program's (in it already) and the microphone: the
-        // program's (or a media file's: the file does not say which) is there, off
-        let program = trf("Sound of {app}", &[("app", "Firefox".into())]);
-        let mut computers = vec![tr("Desktop"), "Desktop"];
-        computers.dedup();
-        for computer in computers {
-            let both = d.join(format!("Antiga com programa {computer}.mp4"));
-            record(&both, Some(30), &[computer, "Microfone", program.as_str()], 3);
-            every_track_enabled(&both);
-            let p = gather(&both).unwrap();
-            let on: Vec<(&str, bool)> = p.sounds.iter().map(|s| (s.name.as_str(), s.on)).collect();
-            assert_eq!(on, [(computer, true), ("Microfone", true), (program.as_str(), false)], "never a program twice");
-            check_all(&p);
-        }
-        // a program's sound without the computer's: it plays
-        let alone = d.join("Antiga só programa.mp4");
-        record(&alone, Some(30), &["Microfone", program.as_str()], 3);
-        every_track_enabled(&alone);
-        assert!(gather(&alone).unwrap().sounds.iter().all(|s| s.on));
     }
 
     /// Makes a file of the writer look like one of the writer's from before the mix: every track enabled, no group.

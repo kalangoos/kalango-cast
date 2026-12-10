@@ -320,32 +320,29 @@ impl RecordOptions {
 
     /// The sources a scene recording with ISO on (`iso_audio`) also records each alone in a file of its own, next to the
     /// recording (`<name> · ISO tela DP-1.mp4`): every screen, area, window, camera and media file its scenes show, each
-    /// once (a picture is no video source), with its name. None without ISO or a scene (one source recorded alone is
-    /// the recording itself). More than [`MAX_VIDEO_ISO`]: none, and why (the sound's ISO files are still written).
-    pub fn video_isos(&self) -> Result<Vec<(crate::scene::IsoSource, String, PathBuf)>, String> {
-        let Some(scene) = self.scene.as_ref().filter(|_| self.iso_audio) else { return Ok(Vec::new()) };
-        let mut isos: Vec<crate::scene::IsoSource> = Vec::new();
-        for l in std::iter::once(scene).chain(self.collection.iter()).flat_map(|s| s.layers.iter()) {
-            if matches!(l.source, Source::Image { .. }) {
-                continue;
-            }
-            match isos.iter_mut().find(|i| i.source == l.source) {
-                Some(i) => i.only_focused |= l.only_focused,
-                None => isos.push(crate::scene::IsoSource { source: l.source.clone(), only_focused: l.only_focused }),
+    /// once (a picture is no video source), with its name, drawn as its layers let it show ([`IsoSource::of`]). None
+    /// without ISO or a scene (one source recorded alone is the recording itself). And why one is not (a source no one
+    /// cut of could hide what each of its layers hides), or none is (more than [`MAX_VIDEO_ISO`]; the sound's ISO files
+    /// are still written).
+    ///
+    /// [`IsoSource::of`]: crate::scene::IsoSource::of
+    pub fn video_isos(&self) -> (Vec<(crate::scene::IsoSource, String, PathBuf)>, Option<String>) {
+        let Some(scene) = self.scene.as_ref().filter(|_| self.iso_audio) else { return (Vec::new(), None) };
+        let layers: Vec<&crate::scene::Layer> = std::iter::once(scene).chain(self.collection.iter()).flat_map(|s| s.layers.iter()).collect();
+        let mut sources: Vec<&Source> = Vec::new();
+        for l in &layers {
+            if !matches!(l.source, Source::Image { .. }) && !sources.contains(&&l.source) {
+                sources.push(&l.source);
             }
         }
-        if isos.len() > MAX_VIDEO_ISO {
-            return Err(trf(
-                "The scenes have {n} video sources: at most {max} are recorded each in a file of its own, so none is (the sound's ISO files are)",
-                &[("n", isos.len().to_string()), ("max", MAX_VIDEO_ISO.to_string())],
-            ));
-        }
+        let formats: Vec<Format> = std::iter::once(Format::Landscape).chain(self.extra_formats()).collect();
         let stem = self.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let mut cameras = 0;
         let mut names: Vec<String> = Vec::new();
-        let mut out = Vec::with_capacity(isos.len());
-        for iso in isos {
-            let name = match &iso.source {
+        let mut out = Vec::with_capacity(sources.len());
+        let mut refused: Vec<String> = Vec::new();
+        for source in sources {
+            let name = match source {
                 Source::Monitor { connector } => trf("screen {name}", &[("name", connector.clone())]),
                 Source::Area { connector, width, height, .. } => {
                     trf("area {w}×{h} of {name}", &[("w", width.to_string()), ("h", height.to_string()), ("name", connector.clone())])
@@ -372,10 +369,23 @@ impl RecordOptions {
                 unique = format!("{name} {n}");
             }
             names.push(unique.clone());
-            let path = self.path.with_file_name(format!("{stem} · ISO {unique}.mp4"));
-            out.push((iso, unique, path));
+            let of: Vec<&crate::scene::Layer> = layers.iter().copied().filter(|l| &l.source == source).collect();
+            match crate::scene::IsoSource::of(source, &of, &formats, (scene.width, scene.height)) {
+                Ok(iso) => {
+                    let path = self.path.with_file_name(format!("{stem} · ISO {unique}.mp4"));
+                    out.push((iso, unique, path));
+                }
+                Err(why) => refused.push(trf("{source} is not recorded alone: {why}", &[("source", unique), ("why", tr(why).into())])),
+            }
         }
-        Ok(out)
+        if out.len() > MAX_VIDEO_ISO {
+            let why = trf(
+                "The scenes have {n} video sources: at most {max} are recorded each in a file of its own, so none is (the sound's ISO files are)",
+                &[("n", out.len().to_string()), ("max", MAX_VIDEO_ISO.to_string())],
+            );
+            return (Vec::new(), Some(why));
+        }
+        (out, (!refused.is_empty()).then(|| refused.join("; ")))
     }
 
     /// Brings numbers into the range the encoders and the muxer take, whoever filled them (the RPC and the command
@@ -2339,7 +2349,7 @@ impl Starting {
 
 /// What another video file of a recording shows: another format of the scene (9:16, 1:1), with the recording's sound,
 /// or one of its sources alone (its ISO file: the picture only, the sound has ISO files of its own).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Shows {
     Format(Format),
     Alone { iso: crate::scene::IsoSource, name: String },
@@ -2393,7 +2403,7 @@ fn open_format_files(options: &RecordOptions, replacing: bool) -> Result<Vec<For
     let mut out: Vec<FormatFile> = Vec::new();
     let formats = options.format_paths().into_iter().map(|(f, p)| (Shows::Format(f), p));
     // (more sources than are recorded alone: none is, and the status says why)
-    let alone = options.video_isos().unwrap_or_default().into_iter().map(|(iso, name, p)| (Shows::Alone { iso, name }, p));
+    let alone = options.video_isos().0.into_iter().map(|(iso, name, p)| (Shows::Alone { iso, name }, p));
     for (shows, path) in formats.chain(alone) {
         let opened = if replacing && std::fs::symlink_metadata(&path).is_ok() {
             cast_mux::open_replacement(&path).map(|(f, tmp)| (f, Some(tmp)))
@@ -3509,7 +3519,7 @@ impl Recorder {
         if options.scene.is_some() {
             watch_lost(Arc::downgrade(&capture), lost.clone());
         }
-        let iso_video_error = options.video_isos().err();
+        let iso_video_error = options.video_isos().1;
         let view = Arc::new(View {
             speech,
             audio_tracks,
@@ -5294,10 +5304,7 @@ mod tests {
     fn a_source_alone_goes_at_the_main_frames_time_only_while_its_encoder_runs() {
         const S: u64 = 1_000_000_000;
         let (mut st, rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(|_| {}));
-        let alone = |n: &str| Shows::Alone {
-            iso: crate::scene::IsoSource { source: Source::Monitor { connector: n.into() }, only_focused: false },
-            name: n.into(),
-        };
+        let alone = |n: &str| Shows::Alone { iso: crate::scene::IsoSource::whole(Source::Monitor { connector: n.into() }, false), name: n.into() };
         let counters: Vec<Arc<OutputCounters>> = (0..3).map(|_| Arc::default()).collect();
         for (shows, c) in [Shows::Format(Format::Square), alone("DP-1"), alone("DP-2")].into_iter().zip(&counters) {
             let (width, height) = shows.canvas((1920, 1080));
@@ -5462,20 +5469,23 @@ mod tests {
         o.scene = Some(Scene { width: 1920, height: 1080, layers });
         o.collection = vec![other.clone()];
         o.approved_windows = vec![(7, "org.gnome/Calc".into())];
-        assert_eq!(o.video_isos(), Ok(Vec::new()), "ISO off: none");
+        assert_eq!(o.video_isos(), (Vec::new(), None), "ISO off: none");
         o.iso_audio = true;
         let named = |k: &str, v: &str| trf(k, &[("name", v.to_string())]);
-        let alone = |source: &Source, only_focused| IsoSource { source: source.clone(), only_focused };
+        let alone = |source: &Source, only_focused| IsoSource::whole(source.clone(), only_focused);
         let expect = |list: Vec<(IsoSource, String)>| -> Vec<(IsoSource, String, PathBuf)> {
             list.into_iter().map(|(i, n)| (i, n.clone(), PathBuf::from(format!("/v/aula · ISO {n}.mp4")))).collect()
         };
         assert_eq!(
             o.video_isos(),
-            Ok(expect(vec![
-                (alone(&screen, false), named("screen {name}", "DP-1")),
-                (alone(&window, true), named("window {name}", "org.gnome_Calc")),
-                (alone(&camera, false), trf("camera {n}", &[("n", "1".into())])),
-            ])),
+            (
+                expect(vec![
+                    (alone(&screen, false), named("screen {name}", "DP-1")),
+                    (alone(&window, true), named("window {name}", "org.gnome_Calc")),
+                    (alone(&camera, false), trf("camera {n}", &[("n", "1".into())])),
+                ]),
+                None
+            ),
             "each once, in the order they are shown; the picture is no video source"
         );
         // an area, and two media files of one name in two folders
@@ -5489,21 +5499,46 @@ mod tests {
         let intro = named("media {name}", "intro");
         assert_eq!(
             a.video_isos(),
-            Ok(expect(vec![(alone(&area, false), area_name), (alone(&m1, false), intro.clone()), (alone(&m2, false), format!("{intro} 2"))]))
+            (expect(vec![(alone(&area, false), area_name), (alone(&m1, false), intro.clone()), (alone(&m2, false), format!("{intro} 2"))]), None)
         );
         // too many: none of them, and why
         a.collection = vec![other];
         assert_eq!(
             a.video_isos(),
-            Err(trf(
-                "The scenes have {n} video sources: at most {max} are recorded each in a file of its own, so none is (the sound's ISO files are)",
-                &[("n", "5".into()), ("max", MAX_VIDEO_ISO.to_string())]
-            ))
+            (
+                Vec::new(),
+                Some(trf(
+                    "The scenes have {n} video sources: at most {max} are recorded each in a file of its own, so none is (the sound's ISO files are)",
+                    &[("n", "5".into()), ("max", MAX_VIDEO_ISO.to_string())]
+                ))
+            )
         );
+        // drawn as its layers let it show (what all of them show, the most blurred); one no single cut could hide what
+        // each of its layers hides for is not recorded alone, and why (the others are)
+        let crop = |x| Some(Rect { x, y: 0, width: 100, height: 100 });
+        let blur = |strength| Some(crate::scene::BackgroundBlur { on: true, strength });
+        let mut c = RecordOptions::new(screen.clone(), "/v/aula.mp4".into());
+        c.iso_audio = true;
+        let layers = vec![
+            Layer { crop: crop(0), ..Layer::plain(screen.clone(), r) },
+            Layer { crop: crop(500), ..Layer::plain(screen.clone(), r) },
+            Layer { background_blur: blur(0.3), ..Layer::plain(camera.clone(), r) },
+            Layer { crop: crop(40), background_blur: blur(0.8), ..Layer::plain(camera.clone(), r) },
+        ];
+        c.scene = Some(Scene { width: 1920, height: 1080, layers });
+        let (files, why) = c.video_isos();
+        assert_eq!(files.len(), 1, "the screen is not");
+        let cam = &files[0].0;
+        assert_eq!((cam.blur, cam.shown(1280, 720)), (Some(0.8), Some(Rect { x: 40, y: 0, width: 100, height: 100 })));
+        let refused = trf(
+            "{source} is not recorded alone: {why}",
+            &[("source", named("screen {name}", "DP-1")), ("why", tr("no part of it is shown by every layer that shows it").into())],
+        );
+        assert_eq!(why, Some(refused));
         // one source recorded alone: the recording is it
         let mut single = RecordOptions::new(screen, "/v/aula.mp4".into());
         single.iso_audio = true;
-        assert_eq!(single.video_isos(), Ok(Vec::new()));
+        assert_eq!(single.video_isos(), (Vec::new(), None));
     }
 
     /// With ISO on, each source alone gets a file of its own next to the recording, opened with the other formats'

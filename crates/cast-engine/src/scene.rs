@@ -420,15 +420,163 @@ fn shown_with(source: &Source, only_focused: bool, focused: &crate::focus::Focus
     }
 }
 
-/// A source drawn alone on a canvas of its own every tick, for its ISO file ([`SceneCapture::start_outputs`]): the
-/// whole of what it captures (an area: its part of the monitor), fitted to the scene's canvas with its proportions,
-/// whether a scene on the air shows it or not; covered as the recording covers it, nothing of it while it is lost.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A source drawn alone on a canvas of its own every tick, for its ISO file ([`SceneCapture::start_outputs`]), fitted to
+/// the scene's canvas with its proportions, whether a scene on the air shows it or not: never more of it than each
+/// layer of the recording's scenes that shows it shows ([`IsoSource::of`]); covered as the recording covers it,
+/// nothing of it while it is lost.
+#[derive(Clone, Debug, PartialEq)]
 pub struct IsoSource {
     pub source: Source,
     /// A layer of it shows only while its window has the focus: alone, it shows only then too (what the person keeps
     /// out of the recording is out of its ISO file).
     pub only_focused: bool,
+    /// Each different part of it a layer shows (its crop and its trim: top, right, bottom, left): alone, only what all
+    /// of them show.
+    pub parts: Vec<(Option<Rect>, [u32; 4])>,
+    /// The shape its layers cut it to, once with the size of each place it is cut in (each format a layer is drawn
+    /// in): alone, cut at least as much as in each of them (one shape, in one part of it: [`IsoSource::of`]).
+    pub masks: Vec<(Mask, (u32, u32))>,
+    /// The strongest background blur of its layers (alone, the background is blurred as much).
+    pub blur: Option<f32>,
+}
+
+impl IsoSource {
+    /// `source` alone as `layers` (every layer of the recording's scenes that shows it) let it show, drawn in
+    /// `formats` of a scene whose canvas is `main`: only the part every one of them shows, cut to their shape, its
+    /// background blurred as the most blurred one does, shown only with the focus when one is. Why it cannot be drawn
+    /// alone without showing what one of them hides (English: translate with `tr`): no part of it is shown by every
+    /// layer; layers cut it to different shapes, or to a shape in a part of it another layer does not show the same.
+    pub fn of(source: &Source, layers: &[&Layer], formats: &[Format], main: (u32, u32)) -> Result<IsoSource, &'static str> {
+        const NO_PART: &str = cast_core::i18n::n_("no part of it is shown by every layer that shows it");
+        const SHAPES: &str = cast_core::i18n::n_(
+            "its layers cut it to different shapes, or to a shape in a part of it another layer shows differently: drawn alone, no one shape hides what each hides",
+        );
+        let mut iso = IsoSource { source: source.clone(), only_focused: false, parts: Vec::new(), masks: Vec::new(), blur: None };
+        let mut common: Option<Rect> = None;
+        for l in layers {
+            iso.only_focused |= l.only_focused;
+            let t = l.trim.unwrap_or_default();
+            let part = (l.crop, [t.top, t.right, t.bottom, t.left]);
+            if !iso.parts.contains(&part) {
+                iso.parts.push(part);
+            }
+            // (a crop off its area shows nothing; two crops that do not meet: nothing is shown by both)
+            let Some(crop) = layer_crop(source, l.crop) else { return Err(NO_PART) };
+            if let Some(c) = crop {
+                common = Some(match common {
+                    None => c,
+                    Some(k) => meet(k, c).ok_or(NO_PART)?,
+                });
+            }
+            if let Some(b) = l.blur_strength() {
+                iso.blur = Some(iso.blur.map_or(b, |k: f32| k.max(b)));
+            }
+            if let Some(m) = l.mask {
+                let mut sizes: Vec<(u32, u32)> =
+                    formats.iter().filter(|f| l.shows_in(**f)).map(|f| l.place_in(*f, main)).map(|p| (p.width, p.height)).collect();
+                if sizes.is_empty() {
+                    sizes.push((l.place.width, l.place.height));
+                }
+                for size in sizes {
+                    if !iso.masks.contains(&(m, size)) {
+                        iso.masks.push((m, size));
+                    }
+                }
+            }
+        }
+        if let Some(&(first, size)) = iso.masks.first() {
+            let masked: Vec<_> = layers.iter().filter(|l| l.mask.is_some()).map(|l| (l.crop, l.trim.unwrap_or_default())).collect();
+            let (crop, trim) = masked[0];
+            // one shape, in one part of it: every masked layer shows the same part, every other one that part or the whole
+            let same_part = masked.iter().all(|m| *m == (crop, trim))
+                && layers.iter().all(|l| {
+                    (l.crop, l.trim.unwrap_or_default()) == (crop, trim) || (l.crop.is_none() && l.trim.unwrap_or_default() == Trim::default())
+                });
+            let toward = |m: &Mask, (w, h): (u32, u32)| match m {
+                // (the direction of the fade over the part shown, whatever the place stretches it to)
+                Mask::Gradient { angle, .. } => {
+                    let (dx, dy) = (angle.to_radians().cos() * w as f32, angle.to_radians().sin() * h as f32);
+                    Some(dy.atan2(dx))
+                }
+                _ => None,
+            };
+            let a0 = toward(&first, size);
+            let same_shape = iso.masks.iter().all(|(m, s)| {
+                std::mem::discriminant(m) == std::mem::discriminant(&first)
+                    && match (toward(m, *s), a0) {
+                        (Some(a), Some(b)) => {
+                            let d = (a - b).abs() % std::f32::consts::TAU;
+                            d.min(std::f32::consts::TAU - d) < 0.5f32.to_radians()
+                        }
+                        _ => true,
+                    }
+            });
+            if !same_part || !same_shape {
+                return Err(SHAPES);
+            }
+        }
+        Ok(iso)
+    }
+
+    /// `source` alone, whole (as a layer that shows all of it, with no effect, would).
+    pub fn whole(source: Source, only_focused: bool) -> IsoSource {
+        IsoSource { source, only_focused, parts: vec![(None, [0; 4])], masks: Vec::new(), blur: None }
+    }
+
+    /// What of a `w` × `h` frame of it is drawn alone: the part every layer shows (as each shows it: [`layer_src`]'s
+    /// crop clipped to the frame, then trimmed), in pixels of the frame. None: nothing.
+    pub fn shown(&self, w: u32, h: u32) -> Option<Rect> {
+        let mut out: Option<Rect> = None;
+        for (crop, [top, right, bottom, left]) in &self.parts {
+            let c = match layer_crop(&self.source, *crop)? {
+                Some(c) => c.clipped(w, h)?,
+                None => Rect { x: 0, y: 0, width: w, height: h },
+            };
+            let width = c.width.checked_sub(left.checked_add(*right)?).filter(|v| *v > 0)?;
+            let height = c.height.checked_sub(top.checked_add(*bottom)?).filter(|v| *v > 0)?;
+            let part = Rect { x: c.x + left, y: c.y + top, width, height };
+            out = Some(match out {
+                None => part,
+                Some(k) => meet(k, part)?,
+            });
+        }
+        // (as a layer's crop is drawn: even sides)
+        out?.clipped(w, h)
+    }
+
+    /// The shape it is cut to drawn alone at a place of `size`: its layers' one, each size in it scaled up by as much
+    /// as this place is bigger than that layer's on either side, the biggest of them (at least as much is cut as in
+    /// each); a fade's direction as it goes over the part shown.
+    pub fn mask_at(&self, size: (u32, u32)) -> LayerMask {
+        let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        let scale = |(pw, ph): (u32, u32)| (w / pw.max(1) as f32).max(h / ph.max(1) as f32);
+        let most = |f: &dyn Fn(&Mask) -> f32| self.masks.iter().map(|(m, s)| f(m) * scale(*s)).fold(0.0f32, f32::max);
+        match self.masks.first() {
+            None => LayerMask::None,
+            Some((Mask::Rect { .. }, _)) => LayerMask::Rect {
+                radius: most(&|m| if let Mask::Rect { radius, .. } = m { *radius } else { 0.0 }),
+                feather: most(&|m| if let Mask::Rect { feather, .. } = m { *feather } else { 0.0 }),
+            },
+            Some((Mask::Ellipse { .. }, _)) => {
+                LayerMask::Ellipse { feather: most(&|m| if let Mask::Ellipse { feather } = m { *feather } else { 0.0 }) }
+            }
+            Some((Mask::Gradient { angle, .. }, (pw, ph))) => {
+                let (dx, dy) = (angle.to_radians().cos() * *pw as f32 / w, angle.to_radians().sin() * *ph as f32 / h);
+                // (a fade across the whole layer, 0, fades the most)
+                let whole = self.masks.iter().any(|(m, _)| matches!(m, Mask::Gradient { feather, .. } if *feather <= 0.0));
+                let feather = if whole { 0.0 } else { most(&|m| if let Mask::Gradient { feather, .. } = m { *feather } else { 0.0 }) };
+                LayerMask::Gradient { angle_deg: dy.atan2(dx).to_degrees(), feather }
+            }
+        }
+    }
+}
+
+/// Where two rectangles meet (None: they do not).
+fn meet(a: Rect, b: Rect) -> Option<Rect> {
+    let (x0, y0) = (a.x.max(b.x), a.y.max(b.y));
+    let x1 = (u64::from(a.x) + u64::from(a.width)).min(u64::from(b.x) + u64::from(b.width));
+    let y1 = (u64::from(a.y) + u64::from(a.height)).min(u64::from(b.y) + u64::from(b.height));
+    (x1 > u64::from(x0) && y1 > u64::from(y0)).then(|| Rect { x: x0, y: y0, width: (x1 - u64::from(x0)) as u32, height: (y1 - u64::from(y0)) as u32 })
 }
 
 /// A canvas the compositor draws every tick: a format of the scene, its size.
@@ -1207,7 +1355,17 @@ impl SceneCapture {
             }
         }
         self.publish_isos();
+        for i in self.iso_blurs() {
+            self.segment(i);
+        }
         Ok(out.into())
+    }
+
+    /// The captures of the sources drawn alone with their background blurred: their person is found all along, on the
+    /// air or not (never the background shown sharp in an ISO file).
+    fn iso_blurs(&self) -> Vec<usize> {
+        let at = lock(&self.iso_slots).clone();
+        self.isos.iter().zip(at).filter(|(iso, _)| iso.blur.is_some()).filter_map(|(_, at)| at).collect()
     }
 
     /// Tells the compositor the slot of each source drawn alone (a source's slot never changes once it has one: a
@@ -1313,6 +1471,7 @@ impl SceneCapture {
                 .chain(p.next.iter().flat_map(|(n, _, _)| n.iter()))
                 .filter(|(l, _)| l.blur_strength().is_some())
                 .map(|(_, i)| *i)
+                .chain(self.iso_blurs())
                 .collect()
         };
         let shared = lock(&self.shared).clone();
@@ -1380,6 +1539,9 @@ impl SceneCapture {
             }
         }
         self.publish_isos();
+        for i in self.iso_blurs() {
+            self.segment(i);
+        }
     }
 
     /// How the background blur of each source a layer on the air blurs goes.
@@ -1955,9 +2117,11 @@ fn render_output(
 }
 
 /// Draws `iso`'s source alone onto `target` (a canvas of `size`, cleared first) from this tick's frame of its capture
-/// (`slot`): the whole of what it captures (an area: its part of the monitor), fitted with its proportions; the cover
-/// over the whole canvas while the recording covers it; nothing (black) while it has no frame (lost, over, never
-/// captured) or (shown only with the focus) its window does not have the focus.
+/// (`slot`): the part of it every layer that shows it shows ([`IsoSource::shown`]; an area: of its part of the
+/// monitor), fitted with its proportions, cut to their shape and its background blurred as theirs are; the cover over
+/// the whole canvas while the recording covers it; nothing (black) while it has no frame (lost, over, never captured),
+/// no part of it is shown by all of them on this frame or (shown only with the focus) its window does not have the
+/// focus.
 fn render_iso(
     gl: &mut GlContext,
     iso: &IsoSource,
@@ -1972,15 +2136,23 @@ fn render_iso(
     if !shown_with(&iso.source, iso.only_focused, &seen.focused) {
         return Ok(());
     }
-    let Some(b) = slot.and_then(|s| frames.iter().find(|(i, _, _)| *i == s)).and_then(|(_, b, _)| *b) else { return Ok(()) };
+    let Some((b, person)) = slot.and_then(|s| frames.iter().find(|(i, _, _)| *i == s)).and_then(|(_, b, m)| Some(((*b)?, *m))) else {
+        return Ok(());
+    };
     let whole = Place { x: 0, y: 0, width: w, height: h };
     let drawn = if seen.covers.covers(&iso.source) {
         let Some(cover) = seen.cover else { return Ok(()) };
         gl.draw_layer(cover, COVER_SIDE, COVER_SIDE, None, target, w, h, whole, 1.0, &LayerEffects::NONE)
     } else {
-        let Some(crop) = layer_crop(&iso.source, None) else { return Ok(()) };
-        let src = crop.map_or((b.width, b.height), |c| (c.width, c.height));
-        gl.draw_layer(b.tex, b.width, b.height, crop, target, w, h, fitted(src, size), 1.0, &LayerEffects::NONE)
+        let Some(part) = iso.shown(b.width, b.height) else { return Ok(()) };
+        let place = fitted((part.width, part.height), size);
+        let effects = LayerEffects {
+            mask: iso.mask_at((place.width, place.height)),
+            picture_alpha: iso.source.is_file(),
+            background_blur: iso.blur,
+            ..LayerEffects::NONE
+        };
+        gl.draw_layer_with_person(b.tex, b.width, b.height, Some(part), target, w, h, place, 1.0, &effects, person)
     };
     if let Err(e) = drawn {
         eprintln!("{}: {e}", tr("scene"));
@@ -2346,7 +2518,9 @@ fn compose(
                         *g = Arc::new(Program { current: incoming.clone(), next: None, generation: p.generation });
                         for (l, i) in p.current.iter() {
                             let still = |(n, k): &(Layer, usize)| k == i && n.blur_strength().is_some();
-                            if l.blur_strength().is_some() && !incoming.iter().any(still) {
+                            // (a source drawn alone blurred keeps it)
+                            let alone = isos.iter().zip(iso_at.iter()).any(|(iso, at)| iso.blur.is_some() && *at == Some(*i));
+                            if l.blur_strength().is_some() && !incoming.iter().any(still) && !alone {
                                 if let Some(seg) = slots.get(*i).and_then(|sh| lock(sh).seg.take()) {
                                     seg.feed_off();
                                 }
@@ -2931,7 +3105,7 @@ mod tests {
         let mut px = Vec::new();
         // the canvas read back: (red, green, blue) at (x, y)
         let mut draw = |gl: &mut GlContext, source: Source, only_focused: bool, slot: Option<usize>| {
-            render_iso(gl, &IsoSource { source, only_focused }, slot, &frames, target, (64, 32), &seen).unwrap();
+            render_iso(gl, &IsoSource::whole(source, only_focused), slot, &frames, target, (64, 32), &seen).unwrap();
             gl.read_bgra(target, 64, 32, &mut px);
             let at = |x: usize, y: usize| (px[(y * 64 + x) * 4 + 2], px[(y * 64 + x) * 4 + 1], px[(y * 64 + x) * 4]);
             (0..32).flat_map(|y| (0..64).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect::<Vec<_>>()
@@ -2966,6 +3140,215 @@ mod tests {
         assert_eq!(at(&draw(&mut gl, Source::Window { id: 3 }, true, Some(0)), 20, 16), (255, 0, 0), "with it: the window");
         assert_eq!(fitted((1080, 1920), (1920, 1080)), Place { x: 656, y: 0, width: 608, height: 1080 });
         assert_eq!(fitted((1920, 1080), (1920, 1080)), Place { x: 0, y: 0, width: 1920, height: 1080 });
+    }
+
+    /// On the GPU (skipped where there is none): drawn alone, a source never shows what a layer of the recording's scenes
+    /// that shows it hides, for each way a layer hides part of it (its crop, its trim, its shape, its background blur),
+    /// with one layer and with several layers of it hiding by different amounts (in different places, stretched): pixel
+    /// by pixel, what it shows alone is in the part every layer shows and no brighter than where each layer, drawn as the
+    /// recording draws it, shows it; and it is what the most hiding of them leaves (no less). Layers no one cut could
+    /// hide what each hides for (no part shown by all; a shape in a part another layer shows differently; two shapes)
+    /// are refused, with why.
+    #[test]
+    fn a_source_alone_shows_nothing_a_layer_of_it_hides() {
+        use cast_encode::gl::layer_src;
+        let Ok(mut gl) = GlContext::new(None) else {
+            eprintln!("skipped: no GPU context");
+            return;
+        };
+        let seen = Seen { focused: crate::focus::Focused::default(), covers: crate::privacy::Covers::default(), cover: None };
+        // a 32×32 frame whose every pixel says where it is: red 8·x, green 8·y, blue full
+        const S: u32 = 32;
+        let rgba: Vec<u8> = (0..S * S).flat_map(|i| [(i % S * 8) as u8, (i / S * 8) as u8, 255, 255]).collect();
+        let tex = gl.picture_texture(S, S, &rgba).unwrap();
+        let frames: Vec<TickFrame> = vec![(0, Some(Buf { tex, width: S, height: S }), None)];
+        const CANVAS: (u32, u32) = (160, 120);
+        let iso_tex = gl.create_texture(CANVAS.0, CANVAS.1);
+        let screen = Source::Monitor { connector: "DP-1".into() };
+        let mut px = Vec::new();
+        let read = |gl: &GlContext, t: u32, (w, h): (u32, u32), px: &mut Vec<u8>| -> Vec<[u8; 3]> {
+            gl.read_bgra(t, w, h, px);
+            px.chunks(4).map(|p| [p[2], p[1], p[0]]).collect()
+        };
+        let alone_of = |layers: &[Layer]| IsoSource::of(&screen, &layers.iter().collect::<Vec<_>>(), &[Format::Landscape], CANVAS);
+        let mut draw_alone = |gl: &mut GlContext, iso: &IsoSource, frames: &[TickFrame]| {
+            render_iso(gl, iso, Some(0), frames, iso_tex, CANVAS, &seen).unwrap();
+            read(gl, iso_tex, CANVAS, &mut px)
+        };
+        // each layer drawn as the recording draws it, alone on a canvas of its place's size
+        let mut lpx = Vec::new();
+        let mut draw_layer = |gl: &mut GlContext, l: &Layer| {
+            let (w, h) = (l.place.width, l.place.height);
+            let t = gl.create_texture(w, h);
+            gl.clear(t, w, h, [0.0, 0.0, 0.0, 1.0]).unwrap();
+            let crop = layer_crop(&l.source, l.crop).unwrap();
+            gl.draw_layer(tex, S, S, crop, t, w, h, Place { x: 0, y: 0, width: w, height: h }, 1.0, &l.effects()).unwrap();
+            let out = read(gl, t, (w, h), &mut lpx);
+            gl.delete_texture(t);
+            out
+        };
+        let place = |w: u32, h: u32| Place { x: 0, y: 0, width: w, height: h };
+        let layer = |p: Place| Layer::plain(screen.clone(), p);
+        let rect = |x: u32, y: u32, width: u32, height: u32| Rect { x, y, width, height };
+        let trim = |top: u32, right: u32, bottom: u32, left: u32| Some(Trim { top, right, bottom, left });
+        // alone: nothing outside a layer's part, nothing brighter than that layer shows it; something shown
+        let mut check = |gl: &mut GlContext, layers: &[Layer], what: &str| -> Vec<[u8; 3]> {
+            let iso = alone_of(layers).unwrap_or_else(|e| panic!("{what}: refused: {e}"));
+            let alone = draw_alone(gl, &iso, &frames);
+            let drawn: Vec<_> = layers.iter().map(|l| draw_layer(gl, l)).collect();
+            let mut shown = 0;
+            for (k, p) in alone.iter().enumerate() {
+                let b = f32::from(p[2]);
+                if b <= 24.0 {
+                    continue;
+                }
+                shown += 1;
+                // (the frame's point it shows, over black at its alpha)
+                let (u, v) = (f32::from(p[0]) * 255.0 / b / 8.0 + 0.5, f32::from(p[1]) * 255.0 / b / 8.0 + 0.5);
+                for (l, lp) in layers.iter().zip(&drawn) {
+                    let t = l.trim.unwrap_or_default();
+                    let crop = layer_crop(&l.source, l.crop).unwrap();
+                    let [u0, v0, u1, v1] = layer_src(S, S, crop, [t.top, t.right, t.bottom, t.left]).unwrap().map(|c| c * S as f32);
+                    let (x, y) = (k as u32 % CANVAS.0, k as u32 / CANVAS.0);
+                    assert!(
+                        u > u0 - 1.5 && u < u1 + 1.5 && v > v0 - 1.5 && v < v1 + 1.5,
+                        "{what}: ({x}, {y}) shows the frame's ({u:.1}, {v:.1}), out of a layer's part {:?}",
+                        [u0, v0, u1, v1]
+                    );
+                    // as bright as that layer shows it there at most (its nearest pixels)
+                    let (w, h) = (l.place.width as i32, l.place.height as i32);
+                    let lx = ((u - u0) / (u1 - u0) * w as f32) as i32;
+                    let ly = ((v - v0) / (v1 - v0) * h as f32) as i32;
+                    let near = (-1..=1)
+                        .flat_map(|dy| (-1..=1).map(move |dx| (dx, dy)))
+                        .map(|(dx, dy)| lp[((ly + dy).clamp(0, h - 1) * w + (lx + dx).clamp(0, w - 1)) as usize][2])
+                        .max()
+                        .unwrap();
+                    assert!(p[2] <= near.saturating_add(24), "{what}: ({x}, {y}) is {} bright, a layer shows it {near} at most", p[2]);
+                }
+            }
+            assert!(shown > 100, "{what}: something of it is shown ({shown} pixels)");
+            alone
+        };
+        let whole = place(64, 64);
+        // its crop: one layer's part; several layers' parts, only where all meet (as one layer of that part draws it)
+        check(&mut gl, &[Layer { crop: Some(rect(4, 6, 20, 16)), ..layer(whole) }], "a crop");
+        let two = check(
+            &mut gl,
+            &[
+                Layer { crop: Some(rect(4, 6, 20, 16)), ..layer(whole) },
+                Layer { crop: Some(rect(10, 2, 20, 26)), ..layer(place(40, 30)) },
+                layer(whole),
+            ],
+            "crops of several layers",
+        );
+        assert_eq!(
+            two,
+            check(&mut gl, &[Layer { crop: Some(rect(10, 6, 14, 16)), ..layer(whole) }], "where they meet"),
+            "only where all of them meet"
+        );
+        // its trim: each side as much as the layer that trims it most
+        check(&mut gl, &[Layer { trim: trim(2, 4, 6, 8), ..layer(whole) }], "a trim");
+        let trims = check(
+            &mut gl,
+            &[Layer { trim: trim(2, 9, 0, 3), ..layer(whole) }, Layer { trim: trim(7, 1, 5, 0), ..layer(place(30, 50)) }],
+            "trims of several layers",
+        );
+        assert_eq!(trims, check(&mut gl, &[Layer { trim: trim(7, 9, 5, 3), ..layer(whole) }], "the most of each side"));
+        // a crop with a trim, against another crop
+        check(
+            &mut gl,
+            &[
+                Layer { crop: Some(rect(2, 2, 26, 26)), trim: trim(3, 0, 0, 5), ..layer(whole) },
+                Layer { crop: Some(rect(0, 8, 32, 20)), ..layer(whole) },
+            ],
+            "a trimmed crop and a crop",
+        );
+        // an area of the monitor: its part, then the layer's crop inside it
+        let area = Source::Area { connector: "DP-1".into(), x: 4, y: 4, width: 24, height: 20 };
+        let iso =
+            IsoSource::of(&area, &[&Layer { crop: Some(rect(2, 2, 30, 30)), ..Layer::plain(area.clone(), whole) }], &[Format::Landscape], CANVAS)
+                .unwrap();
+        assert_eq!(iso.shown(S, S), Some(rect(6, 6, 22, 18)), "the area's part, cut by the layer's crop");
+        // its shape: a rounded rectangle, an ellipse, a fade; one layer, and several of different sizes (as cut on a
+        // bigger, a smaller, a stretched place), each of them hiding most somewhere
+        let masked = |m: Mask, p: Place| Layer { mask: Some(m), ..layer(p) };
+        for (m, n) in [
+            (Mask::Rect { radius: 12.0, feather: 3.0 }, Mask::Rect { radius: 4.0, feather: 9.0 }),
+            (Mask::Ellipse { feather: 2.0 }, Mask::Ellipse { feather: 10.0 }),
+            (Mask::Gradient { angle: 0.0, feather: 20.0 }, Mask::Gradient { angle: 0.0, feather: 6.0 }),
+            (Mask::Gradient { angle: 90.0, feather: 0.0 }, Mask::Gradient { angle: 90.0, feather: 30.0 }),
+        ] {
+            check(&mut gl, &[masked(m, whole)], &format!("{m:?}"));
+            check(&mut gl, &[masked(m, place(30, 30)), masked(n, place(90, 40)), layer(whole)], &format!("{m:?} and {n:?}"));
+            // the same part cut by the same shape, or whole: drawn alone as cut
+            let crop = Some(rect(3, 5, 22, 18));
+            check(
+                &mut gl,
+                &[Layer { crop, ..masked(m, place(44, 20)) }, Layer { crop, ..masked(n, place(20, 40)) }, Layer { crop, ..layer(whole) }],
+                &format!("{m:?} and {n:?} of one part"),
+            );
+        }
+        // its background blurred (here no person is found: all of it is background), as much as the most blurred one:
+        // a 256×256 frame of 8-pixel squares, black and white, whose squares a blur turns grey (the more, the stronger)
+        const Q: u32 = 256;
+        let squares: Vec<u8> = (0..Q * Q).flat_map(|i| if (i % Q / 8 + i / Q / 8) % 2 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+        let squares = gl.picture_texture(Q, Q, &squares).unwrap();
+        let checked = vec![(0, Some(Buf { tex: squares, width: Q, height: Q }), None)];
+        let blurred = |strength: f32, p: Place| Layer { background_blur: Some(BackgroundBlur { on: true, strength }), ..layer(p) };
+        // (how far it is from black or white on the whole: 0 sharp, more the more it is blurred)
+        let grey =
+            |c: &[[u8; 3]]| c.iter().skip((62 * CANVAS.0) as usize).take(CANVAS.0 as usize).map(|p| u32::from(p[0].min(255 - p[0]))).sum::<u32>();
+        let sharp = draw_alone(&mut gl, &alone_of(&[layer(whole)]).unwrap(), &checked);
+        let soft = draw_alone(&mut gl, &alone_of(&[blurred(0.2, whole)]).unwrap(), &checked);
+        let strong = draw_alone(&mut gl, &alone_of(&[blurred(0.9, whole)]).unwrap(), &checked);
+        assert!(
+            grey(&sharp) < grey(&soft) && grey(&soft) < grey(&strong),
+            "blurred, as strongly as asked: {} {} {}",
+            grey(&sharp),
+            grey(&soft),
+            grey(&strong)
+        );
+        let both = alone_of(&[blurred(0.2, whole), layer(whole), blurred(0.9, place(20, 20))]).unwrap();
+        assert_eq!(both.blur, Some(0.9));
+        assert!(draw_alone(&mut gl, &both, &checked) == strong, "as blurred as the most blurred layer");
+        // with the person found (the left half): the right half blurred, the person sharp
+        let person = gl.create_mask_texture(SAMPLE_W, SAMPLE_H);
+        let half: Vec<u8> = (0..SAMPLE_W * SAMPLE_H).map(|i| if i % SAMPLE_W < SAMPLE_W / 2 { 255 } else { 0 }).collect();
+        gl.upload_mask(person, SAMPLE_W, SAMPLE_H, &half).unwrap();
+        let with_person = draw_alone(&mut gl, &both, &[(0, Some(Buf { tex: squares, width: Q, height: Q }), Some(person))]);
+        let near = |a: &[[u8; 3]], b: &[[u8; 3]], x: u32, y: u32| {
+            let k = (y * CANVAS.0 + x) as usize;
+            a[k].iter().zip(&b[k]).all(|(p, q)| p.abs_diff(*q) <= 3)
+        };
+        assert!(near(&with_person, &sharp, 52, 62) && !near(&with_person, &strong, 52, 62), "the person sharp");
+        assert!(near(&with_person, &strong, 110, 62) && !near(&with_person, &sharp, 110, 62), "the background blurred");
+        // refused, with why: no part shown by all; a shape in a part another layer shows differently; two shapes
+        let no_part = "no part of it is shown by every layer that shows it";
+        let shapes = "its layers cut it to different shapes, or to a shape in a part of it another layer shows differently: drawn alone, no one shape hides what each hides";
+        let ellipse = Mask::Ellipse { feather: 0.0 };
+        for (layers, why) in [
+            (vec![Layer { crop: Some(rect(0, 0, 10, 10)), ..layer(whole) }, Layer { crop: Some(rect(12, 0, 10, 10)), ..layer(whole) }], no_part),
+            (
+                vec![Layer { crop: Some(rect(0, 0, 10, 10)), ..masked(ellipse, whole) }, Layer { crop: Some(rect(4, 0, 10, 10)), ..layer(whole) }],
+                shapes,
+            ),
+            (vec![masked(ellipse, whole), Layer { trim: trim(1, 0, 0, 0), ..layer(whole) }], shapes),
+            (vec![masked(ellipse, whole), masked(Mask::Rect { radius: 3.0, feather: 0.0 }, whole)], shapes),
+            (vec![masked(Mask::Gradient { angle: 0.0, feather: 0.0 }, whole), masked(Mask::Gradient { angle: 90.0, feather: 0.0 }, whole)], shapes),
+            // (a slanted fade over a stretched place goes another way over the frame)
+            (
+                vec![
+                    masked(Mask::Gradient { angle: 45.0, feather: 0.0 }, whole),
+                    masked(Mask::Gradient { angle: 45.0, feather: 0.0 }, place(90, 30)),
+                ],
+                shapes,
+            ),
+        ] {
+            assert_eq!(alone_of(&layers).map(|_| ()), Err(why), "{layers:?}");
+        }
+        gl.delete_texture(person);
+        gl.delete_texture(squares);
     }
 
     /// On the GPU (skipped where there is none), with no screen at all: two pictures read from their files and composed,
@@ -3152,7 +3535,7 @@ mod tests {
         // the red one on the air, in the left half; the blue one only in a scene it may switch to
         let on_air = Scene { width: 64, height: 32, layers: vec![Layer::plain(Source::Image { path: red.clone() }, r(0, 0, 32, 32))] };
         let kept = Scene { width: 64, height: 32, layers: vec![Layer::plain(Source::Image { path: blue.clone() }, r(0, 0, 8, 8))] };
-        let alone = |p: &std::path::Path| IsoSource { source: Source::Image { path: p.to_path_buf() }, only_focused: false };
+        let alone = |p: &std::path::Path| IsoSource::whole(Source::Image { path: p.to_path_buf() }, false);
         let out: Arc<Mutex<Vec<Canvas>>> = Arc::default();
         let ticks = Arc::new(AtomicU64::new(0));
         let (o2, t2) = (out.clone(), ticks.clone());
