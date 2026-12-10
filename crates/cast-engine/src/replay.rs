@@ -1,6 +1,7 @@
 //! The replay buffer: the last seconds of the recording, already encoded, kept in memory so that a moment can be saved
-//! as a clip without stopping the recording. The samples are copied into one preallocated byte ring (no allocation
-//! per frame); the oldest go when the window or the memory limit is passed. Saving copies the ring once and writes a
+//! as a clip without stopping the recording. The samples are copied into one byte ring (no allocation per frame: it
+//! grows, doubling, only while what it holds grows, up to its limit); the oldest go when the window or the memory limit
+//! is passed. Saving copies the ring once and writes a
 //! new fragmented MP4 from its first keyframe, with the times starting at zero.
 
 use std::collections::VecDeque;
@@ -38,13 +39,20 @@ pub struct Ring {
     entries: VecDeque<Entry>,
 }
 
+/// The ring's bytes to begin with: it grows as what it holds does ([`Ring::push`]).
+const RING_START: usize = 4 << 20;
+
 impl Ring {
-    /// Keeps `window_s` seconds, in at most `max_bytes` (both allocated up front).
+    /// Keeps `window_s` seconds, in at most `max_bytes`. The bytes are not all taken up front: a ring writes on around
+    /// all its room before it comes back to its start, so room reserved for a high rate was all touched, little by
+    /// little, by a low one too (F12: the service grew 3.4 MB a minute, the file's own rate, for over an hour, on a
+    /// still screen whose 2 minutes take a few MB). It starts small and doubles while what it holds grows, never past
+    /// `max_bytes`.
     pub fn new(window_s: u32, max_bytes: usize) -> Ring {
         Ring {
             window_ns: u64::from(window_s) * 1_000_000_000,
             max_bytes,
-            bytes: VecDeque::with_capacity(max_bytes),
+            bytes: VecDeque::with_capacity(max_bytes.min(RING_START)),
             entries: VecDeque::with_capacity(window_s as usize * 200),
         }
     }
@@ -67,6 +75,12 @@ impl Ring {
         }
         while self.bytes.len() + data.len() > self.max_bytes {
             self.drop_oldest();
+        }
+        // more than it has room for: twice the room (a few times in a recording), never past the limit
+        let need = self.bytes.len() + data.len();
+        if need > self.bytes.capacity() {
+            let room = need.max(self.bytes.capacity() * 2).min(self.max_bytes);
+            self.bytes.reserve_exact(room - self.bytes.len());
         }
         self.bytes.extend(data.iter().copied());
         self.entries.push_back(Entry { kind, pts_ns, len: data.len() });
@@ -416,6 +430,29 @@ mod tests {
             println!("{name}: reservado {reserved:.0} MB, residente +{:.0} MB, {:.0} s guardados", after - before, r.held_s());
             assert!(after - before < reserved + 16.0);
         }
+    }
+
+    /// A ring sized for a high rate holding a low one takes room for what it holds only, however long it runs (F12: all
+    /// of its 270 MB was touched little by little, at the file's own rate); it still grows to hold a high rate, and
+    /// never past its limit.
+    #[test]
+    fn a_ring_takes_room_for_what_it_holds() {
+        let max = Ring::bytes_for(120, 12_000);
+        let mut r = Ring::new(120, max);
+        // a still screen: 2 KB a frame at 30 fps (60 kB/s, 7.2 MB in 2 min), for 20 minutes
+        let small = vec![1u8; 2_000];
+        for i in 0..(20 * 60 * 30u64) {
+            r.push_video(&small, i * S / 30, i % 60 == 0);
+        }
+        assert!((r.held_s() - 120.0).abs() < 0.1, "{}", r.held_s());
+        assert!(r.bytes.capacity() <= 16 << 20, "room for what it holds, not for its limit: {} MB", r.bytes.capacity() >> 20);
+        // motion: 50 kB a frame (12 Mbit/s): it grows to hold it, up to its limit and no more
+        let big = vec![2u8; 50_000];
+        for i in 0..(4 * 60 * 30u64) {
+            r.push_video(&big, (20 * 60 * 30 + i) * S / 30, i % 60 == 0);
+        }
+        assert!(r.bytes.capacity() <= max && r.bytes.len() <= max, "{} > {max}", r.bytes.capacity());
+        assert!(r.held_s() > 100.0, "{}", r.held_s());
     }
 
     #[test]
