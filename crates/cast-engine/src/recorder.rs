@@ -6925,10 +6925,10 @@ mod tests {
             })
         };
         tx.send(MuxMsg::Start(track())).unwrap();
-        // 2 KiB frames, a keyframe (a fragment) every 2 s: the first fragment alone passes the limit
+        // 256 B frames, a keyframe (a fragment) every 2 s: two fragments fit (15 kB each), the third passes the limit
         for i in 0..600u64 {
             let frame = MuxMsg::Video {
-                data: vec![if i % 60 == 0 { 0x65 } else { 0x41 }; 2048],
+                data: vec![if i % 60 == 0 { 0x65 } else { 0x41 }; 256],
                 pts_ns: i * 33_333_333,
                 key: i % 60 == 0,
                 arrived_ns: monotonic_ns(),
