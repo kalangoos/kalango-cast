@@ -1331,5 +1331,8 @@
   "The clip was asked for: the Studio says how it went.": "Clipe pedido: o Estúdio diz como foi.",
   "screens hidden": "telas escondidas",
   "local vision (Kalango Cast does not use it yet)": "visão local (o Kalango Cast ainda não usa)",
-  "This recording does not say where its own captions were drawn (it was made before the Cast noted it): captions drawn on the clips could be a second one over them. Turn them on only if it has none.": "Esta gravação não diz onde as suas próprias legendas foram desenhadas (foi feita antes de o Cast anotar isso): legendas desenhadas nos clipes poderiam ficar por cima de outras. Ligue só se ela não tiver nenhuma."
+  "This recording does not say where its own captions were drawn (it was made before the Cast noted it): captions drawn on the clips could be a second one over them. Turn them on only if it has none.": "Esta gravação não diz onde as suas próprias legendas foram desenhadas (foi feita antes de o Cast anotar isso): legendas desenhadas nos clipes poderiam ficar por cima de outras. Ligue só se ela não tiver nenhuma.",
+  "track": "faixa",
+  "{file} has no such sound track.": "{file} não tem essa faixa de som.",
+  "Could not copy the sound {name} of {file}: {why}": "Não foi possível copiar o som {name} de {file}: {why}"
 }

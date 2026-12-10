@@ -353,5 +353,8 @@
   "What this recording captures does not fit in the question to the person: use shorter paths or fewer media files": "O que esta gravação captura não cabe na pergunta à pessoa: use caminhos mais curtos ou menos arquivos de mídia",
   "The compositor of this session does not say which windows are open and where: private windows cannot be hidden": "O compositor desta sessão não diz quais janelas estão abertas nem onde: não dá para esconder janelas privadas",
   "Only Kalango Cast, open, can hide or show what is captured of the screen (the person decides)": "Só o Kalango Cast, aberto, pode esconder ou mostrar o que é capturado da tela (a pessoa decide)",
-  "The captions burned into the video could not be noted": "As legendas queimadas no vídeo não puderam ser anotadas"
+  "The captions burned into the video could not be noted": "As legendas queimadas no vídeo não puderam ser anotadas",
+  "not a recording of Kalango Cast": "não é uma gravação do Kalango Cast",
+  "the recording has no such sound track": "a gravação não tem essa faixa de som",
+  "the sound track has nothing in it": "a faixa de som não tem nada gravado"
 }

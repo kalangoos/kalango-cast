@@ -16,6 +16,7 @@
 pub mod avc;
 mod boxes;
 pub mod cea608;
+pub mod extract;
 pub mod flv;
 pub mod inspect;
 pub mod recover;
