@@ -238,6 +238,11 @@ struct Gauge {
     /// (when, bytes that went out) over the last [`RATE_WINDOW`]; (when, frames lost) over the last [`DROPS_WINDOW`].
     rate: VecDeque<(Instant, u64)>,
     drops: VecDeque<(Instant, u64)>,
+    /// (when, bytes that went out) over the last [`DROPS_WINDOW`], and the rate over it (kbit/s; over what there is
+    /// from one second on): how fast what waits in the socket drains, steadier than the rate lately (a server that
+    /// stalls for a moment does not make the live seem half a minute late).
+    long: VecDeque<(Instant, u64)>,
+    drain_kbps: u32,
     /// Looks in a row the live was late.
     late: u32,
     /// What the words said last (seconds late, frames lost lately).
@@ -246,7 +251,14 @@ struct Gauge {
 
 impl Default for Gauge {
     fn default() -> Gauge {
-        Gauge { rate: VecDeque::with_capacity(16), drops: VecDeque::with_capacity(48), late: 0, said: None }
+        Gauge {
+            rate: VecDeque::with_capacity(16),
+            drops: VecDeque::with_capacity(48),
+            long: VecDeque::with_capacity(48),
+            drain_kbps: 0,
+            late: 0,
+            said: None,
+        }
     }
 }
 
@@ -262,6 +274,10 @@ impl Gauge {
         };
         keep(&mut self.rate, RATE_WINDOW, bytes);
         keep(&mut self.drops, DROPS_WINDOW, lost);
+        keep(&mut self.long, DROPS_WINDOW, bytes);
+        let (l0, lb) = self.long.front().copied().unwrap_or((now, bytes));
+        let long_ms = now.duration_since(l0).as_millis() as u64;
+        self.drain_kbps = if long_ms >= 1000 { (bytes.saturating_sub(lb) * 8 / long_ms).min(u64::from(u32::MAX)) as u32 } else { 0 };
         let (t0, b0) = self.rate.front().copied().unwrap_or((now, bytes));
         let ms = now.duration_since(t0).as_millis() as u64;
         // half the window at least: a rate from one look is noise
@@ -912,11 +928,12 @@ impl Hub {
                 *lock(&s.slow) = None;
                 continue;
             }
-            // how late: the media waiting in the queue, and the bytes waiting in the socket at the rate lately (at the
-            // live's own rate while nothing was confirmed)
+            // how late: the media waiting in the queue, and the bytes waiting in the socket at the rate they drain (the
+            // last 10 s; the rate lately before that, the live's own rate while nothing was confirmed)
             let sent = s.sent_ms.load(Ordering::Relaxed);
             let media = if sent == NOTHING_SENT { 0 } else { last.saturating_sub(sent) };
-            let rate = u64::from(if kbps > 0 { kbps } else { s.nominal_kbps.load(Ordering::Relaxed).max(1) });
+            let drain = [o.gauge.drain_kbps, kbps].into_iter().find(|k| *k > 0);
+            let rate = u64::from(drain.unwrap_or_else(|| s.nominal_kbps.load(Ordering::Relaxed).max(1)));
             let in_socket = (s.queued.load(Ordering::Relaxed) * 8 / rate).min(u64::from(u32::MAX)) as u32;
             let delay = media.saturating_add(in_socket);
             s.delay_ms.store(delay, Ordering::Relaxed);
@@ -1484,12 +1501,14 @@ mod tests {
             kbps = g.look(at(k * 250), k * 3_750, 0).0;
         }
         assert!((115..=125).contains(&kbps), "{kbps}");
+        assert!((115..=125).contains(&g.drain_kbps), "the drain over what there is: {}", g.drain_kbps);
         // nothing more goes out (a send blocked on the server): the rate falls to nothing within the window
         let mut last = (0, 0);
         for k in 13..=24u64 {
             last = g.look(at(k * 250), 12 * 3_750, 5);
         }
         assert_eq!(last, (0, 5), "no rate, and the 5 frames lost lately");
+        assert!(g.drain_kbps > 0, "a stall of 3 s: what waits still drains at the rate of the last 10 s");
         for k in 25..=70u64 {
             last = g.look(at(k * 250), 12 * 3_750, 5);
         }
