@@ -9,5 +9,6 @@
   "it showed nothing in time": "não mostrou nada a tempo",
   "The recording could not be read: {why}": "Não deu para ler a gravação: {why}",
   "The microphone that came back could not be linked": "Não deu para ligar o microfone que voltou",
-  "The microphone is back, it goes on being recorded:": "O microfone voltou e segue sendo gravado:"
+  "The microphone is back, it goes on being recorded:": "O microfone voltou e segue sendo gravado:",
+  "A microphone in its name came, but nothing says it is the same card's (a program could make one): not recorded, the warning stays:": "Chegou um microfone com o nome dele, mas nada diz que é da mesma placa (um programa poderia criar um): não é gravado, o aviso continua:"
 }
