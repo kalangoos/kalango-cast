@@ -2285,6 +2285,9 @@ fn to_the_live(h: &Heard, ticked: bool) -> Option<Spoken> {
 /// The languages the captions tell apart, in the order of [`language_scores`].
 const LANGUAGES: [&str; 3] = ["pt", "en", "es"];
 
+/// The languages the page offers as the one spoken (its three buttons).
+pub const SPOKEN_LANGUAGES: [&str; 3] = LANGUAGES;
+
 /// The frequent words of each of [`LANGUAGES`] (articles, prepositions, pronouns, the commonest verbs, adverbs and
 /// numbers): a word two or three languages have is in each of their lists and counts for all of them ("a", "no", "me",
 /// Spanish and Portuguese "dos", "como", "para", "todos", "da"; English and Portuguese "as"; English and Spanish
@@ -3340,10 +3343,25 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
         .valign(gtk::Align::Center)
         .css_classes(["toggle30"])
         .tooltip_text(tr("Captions on: the microphone is read while this is on"))
+        .name("cap-on")
         .build();
     on.connect_active_notify({
         let on_l = on_l.clone();
         move |sw| on_l.set_label(if sw.is_active() { tr("Captions are on") } else { tr("Captions are off") })
+    });
+    // set while the page itself moves a control (starting failed, a translation this kalango-agente does not have): the
+    // person's choice stays kept as they gave it
+    let quiet = Rc::new(Cell::new(false));
+    // the person's word, kept as given even when starting then fails ("state-set" comes once per change, as it is made:
+    // a change made inside "notify" restarts that signal's handlers, after the page's own flag is down again)
+    on.connect_state_set({
+        let quiet = quiet.clone();
+        move |_, state| {
+            if !quiet.get() {
+                keep_choice(|c| c.on = state);
+            }
+            glib::Propagation::Proceed
+        }
     });
     head.append(&on);
     root.append(&head);
@@ -3635,9 +3653,11 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
         chips.push(b);
     }
     let more_box = vbox(6);
+    let mut more_checks: Vec<gtk::CheckButton> = Vec::new();
     for (code, name) in TRANSLATION_LANGUAGES.into_iter().filter(|(c, _)| matches!(*c, "de" | "it")) {
         let c = gtk::CheckButton::builder().label(name).build();
         c.set_widget_name(code);
+        more_checks.push(c.clone());
         let chip = chips.iter().find(|b| b.widget_name() == code).cloned();
         c.connect_toggled(move |c| {
             if let Some(chip) = &chip {
@@ -3713,6 +3733,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
     // the kalango-agente translates, or the chips are off and the page says why (looked at again every 20 s)
     {
         let (chips, more, note) = (chips.iter().map(|b| b.downgrade()).collect::<Vec<_>>(), more.downgrade(), tr_note.downgrade());
+        let quiet = quiet.clone();
         glib::spawn_future_local(async move {
             loop {
                 let (tx, rx) = async_channel::bounded(1);
@@ -3724,7 +3745,9 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                 for b in chips.iter().filter_map(|b| b.upgrade()) {
                     let yes = langs.iter().any(|l| *l == b.widget_name().as_str());
                     if !yes {
+                        quiet.set(true);
                         b.set_active(false);
+                        quiet.set(false);
                     }
                     b.set_sensitive(yes);
                 }
@@ -3836,7 +3859,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
     let capture: Rc<RefCell<Option<cast_capture::audio::AudioCapture>>> = Rc::new(RefCell::new(None));
     let generation = Rc::new(Cell::new(0u64));
     {
-        let (capture, generation) = (capture.clone(), generation.clone());
+        let (capture, generation, quiet) = (capture.clone(), generation.clone(), quiet.clone());
         let (delay, note, history, language, vtt_check, live_check) =
             (delay.clone(), note.clone(), history.clone(), language.clone(), vtt_check.clone(), live_check.clone());
         let (targets, translated, dnote) = (targets.clone(), translated.clone(), dnote.clone());
@@ -3856,7 +3879,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
             }
             let Some(bin) = transcriber() else {
                 note.set_label(unavailable());
-                sw.set_active(false);
+                off_quietly(sw, &quiet);
                 return;
             };
             // the speech detector, before the microphone (it loads in tens of milliseconds)
@@ -3864,7 +3887,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                 Ok(g) => g,
                 Err(e) => {
                     note.set_label(&trf("The speech detection could not start: {why}", &[("why", cast_core::text::escape_unsafe(&e))]));
-                    sw.set_active(false);
+                    off_quietly(sw, &quiet);
                     return;
                 }
             };
@@ -3877,7 +3900,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                 Ok(c) => *capture.borrow_mut() = Some(c),
                 Err(e) => {
                     note.set_label(&trf("The microphone could not be read: {why}", &[("why", cast_core::text::escape_unsafe(&e.0))]));
-                    sw.set_active(false);
+                    off_quietly(sw, &quiet);
                     return;
                 }
             }
@@ -4090,12 +4113,271 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
             });
         });
     }
+    // the choices kept in Ajustes come back as the person left them, and each change of theirs is kept (a language or a
+    // translation this kalango-agente does not have stays theirs: off here, back once it has it). Captions left on come
+    // on again alone only with an «Always» permission for the microphone ([`grants_known`])
+    {
+        let kept = crate::settings::prefs().captions;
+        vtt_check.set_active(kept.vtt);
+        live_check.set_active(kept.live_track);
+        if let Some(b) = lang_btns.iter().find(|b| b.widget_name() == kept.language.as_str()) {
+            b.emit_clicked();
+        }
+        for code in &kept.translations {
+            match more_checks.iter().find(|c| c.widget_name() == code.as_str()) {
+                Some(c) => c.set_active(true),
+                None => {
+                    if let Some(chip) = chips.iter().find(|b| b.widget_name() == code.as_str()) {
+                        chip.set_active(true);
+                    }
+                }
+            }
+        }
+        for b in &lang_btns {
+            b.connect_clicked(|me| keep_choice(|c| c.language = me.widget_name().to_string()));
+        }
+        for b in &chips {
+            let (all, quiet) = (chips.clone(), quiet.clone());
+            b.connect_toggled(move |_| {
+                if !quiet.get() {
+                    let now = all.iter().filter(|b| b.is_active()).map(|b| b.widget_name().to_string()).collect();
+                    keep_choice(|c| c.translations = now);
+                }
+            });
+        }
+        vtt_check.connect_toggled(|c| keep_choice(|p| p.vtt = c.is_active()));
+        live_check.connect_toggled(|c| keep_choice(|p| p.live_track = c.is_active()));
+        let restore: Option<Rc<dyn Fn(bool)>> = kept.on.then(|| {
+            let (on, note) = (on.downgrade(), note.downgrade());
+            Rc::new(move |alone: bool| {
+                let (Some(on), Some(note)) = (on.upgrade(), note.upgrade()) else { return };
+                // (turned on by the person meanwhile: nothing to do)
+                if on.is_active() {
+                    return;
+                }
+                if alone {
+                    on.set_active(true);
+                } else {
+                    note.set_label(tr(
+                        "The captions were on when the app closed. They come on alone only when recordings with the microphone are allowed \"Always for this app\": turn them on to read it again.",
+                    ));
+                }
+            }) as Rc<dyn Fn(bool)>
+        });
+        RESTORE.with(|r| *r.borrow_mut() = restore);
+    }
     root
+}
+
+thread_local! {
+    /// What turns the captions on again as the person left them, once the service said what it allows always.
+    static RESTORE: std::cell::RefCell<Option<std::rc::Rc<dyn Fn(bool)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether captions left on may come on again alone at the start: only with an «Always» permission for Kalango Cast's
+/// window that covers the microphone (one for this session, or for the meters only, does not count).
+pub fn may_start_alone(grants: &[crate::model::GrantRow]) -> bool {
+    grants.iter().any(|g| g.window && g.scope == "always" && g.mic)
+}
+
+/// The service listed what it allows (`grants`): captions left on come on again ([`may_start_alone`]) or the page says
+/// how they were left. Once a run.
+pub fn grants_known(grants: &[crate::model::GrantRow]) {
+    if let Some(f) = RESTORE.with(|r| r.borrow_mut().take()) {
+        f(may_start_alone(grants));
+    }
+}
+
+/// Keeps a change of the captions' choices in Ajustes.
+fn keep_choice(f: impl FnOnce(&mut crate::settings::CaptionPrefs)) {
+    crate::settings::change(|p| f(&mut p.captions));
+}
+
+/// Turns `sw` off without that being the person's choice (starting failed: they still want the captions).
+fn off_quietly(sw: &gtk::Switch, quiet: &std::cell::Cell<bool>) {
+    quiet.set(true);
+    sw.set_active(false);
+    quiet.set(false);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A grant as the service lists it.
+    fn grant(scope: &str, window: bool, levels: bool, mic: bool) -> crate::model::GrantRow {
+        crate::model::GrantRow {
+            key: format!("{scope}:{window}:{levels}:{mic}"),
+            scope: scope.into(),
+            window,
+            levels,
+            pid: (!window && !levels).then_some(42),
+            path: if window || levels { String::new() } else { "/usr/bin/obs".into() },
+            mic,
+            sound: true,
+            others: Vec::new(),
+        }
+    }
+
+    /// Captions left on come on alone at the next start only with an «Always» permission for the window that covers
+    /// the microphone: never with one for this session, one for the meters only, one without the microphone, or another
+    /// program's.
+    #[test]
+    fn captions_come_on_alone_only_with_an_always_permission_for_the_microphone() {
+        assert!(!may_start_alone(&[]), "nothing allowed");
+        assert!(may_start_alone(&[grant("always", true, false, true)]));
+        for (why, g) in [
+            ("this session only", grant("session", true, false, true)),
+            ("without the microphone", grant("always", true, false, false)),
+            ("the meters only", grant("always", false, true, true)),
+            ("another program's", grant("always", false, false, true)),
+        ] {
+            assert!(!may_start_alone(&[g]), "{why}");
+        }
+        assert!(may_start_alone(&[grant("session", true, false, true), grant("always", true, false, true)]));
+    }
+
+    /// [`the_page_comes_back_as_it_was_left`] on every run of the tests, on a private display.
+    #[test]
+    fn the_page_comes_back_on_a_private_display() {
+        crate::on_private_display("captions::tests::the_page_comes_back_as_it_was_left");
+    }
+
+    /// The captions' page and the Director's, built again, show the choices the person left (kept in Ajustes) and keep
+    /// each new one; the captions left on come on again only with an «Always» permission for the microphone, and a
+    /// start that fails (no kalango-agente here) leaves the person's choice kept.
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the pages are built)"]
+    fn the_page_comes_back_as_it_was_left() {
+        use gtk::prelude::*;
+        crate::gtk_thread::on_gtk(|| {
+            fn find<T: IsA<gtk::Widget>>(w: &gtk::Widget, name: &str) -> Option<T> {
+                if w.widget_name() == name {
+                    if let Some(t) = w.downcast_ref::<T>() {
+                        return Some(t.clone());
+                    }
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if let Some(t) = find(&x, name) {
+                        return Some(t);
+                    }
+                    c = x.next_sibling();
+                }
+                None
+            }
+            let path = cast_core::testing::path("captions-kept").join("ajustes.json");
+            let _ = std::fs::remove_file(&path);
+            crate::settings::keep_in(path.clone());
+            let ctx = gtk::glib::MainContext::default();
+            // what is waiting on the main loop, a bounded number of times
+            let spin = || {
+                for _ in 0..500 {
+                    if !ctx.iteration(false) {
+                        break;
+                    }
+                }
+            };
+            // what the person left last time
+            crate::settings::change(|p| {
+                p.captions = crate::settings::CaptionPrefs {
+                    on: true,
+                    language: "en".into(),
+                    translations: vec!["fr".into(), "de".into()],
+                    vtt: false,
+                    live_track: true,
+                };
+                p.director = crate::settings::DirectorPrefs {
+                    on: true,
+                    level: crate::director::Autonomy::Acts,
+                    marks: false,
+                    clips: true,
+                    scenes: true,
+                    mutes: false,
+                };
+            });
+            let left = crate::settings::prefs();
+            let first = page(&gtk::Switch::builder().active(true).build());
+            let w = first.upcast_ref::<gtk::Widget>();
+            let chip = |code: &str| find::<gtk::ToggleButton>(w, code).unwrap_or_else(|| panic!("chip {code}"));
+            assert_eq!(status().language, "en", "the language spoken");
+            assert!(find::<gtk::Button>(w, "en").unwrap().has_css_class("on"));
+            assert!(chip("fr").is_active() && chip("de").is_active() && chip("de").is_visible(), "the translations");
+            assert!(!chip("en").is_visible() && !chip("es").is_active());
+            let on = find::<gtk::Switch>(w, "cap-on").unwrap();
+            assert!(!on.is_active(), "never on before the service says what it allows");
+            assert_eq!(crate::settings::prefs(), left, "building the page changed nothing kept");
+            // no «Always» for the microphone: still off, and the person's choice is still on
+            grants_known(&[]);
+            assert!(!on.is_active());
+            assert!(crate::settings::prefs().captions.on);
+            // once a run only: a later listing turns nothing on
+            grants_known(&[grant("always", true, false, true)]);
+            assert!(!on.is_active());
+            // no kalango-agente here translates: the chips go off, and the person's translations stay kept
+            let t0 = std::time::Instant::now();
+            while chip("fr").is_active() && t0.elapsed() < std::time::Duration::from_secs(10) {
+                ctx.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!chip("fr").is_active() && !chip("de").is_active());
+            assert_eq!(crate::settings::prefs().captions.translations, vec![String::from("fr"), String::from("de")]);
+            // built again with «Always» for the microphone: it is turned on; here there is no kalango-agente, so it goes
+            // off again, and the person's choice stays
+            let again = page(&gtk::Switch::builder().active(true).build());
+            let w = again.upcast_ref::<gtk::Widget>();
+            let on = find::<gtk::Switch>(w, "cap-on").unwrap();
+            let turned: std::rc::Rc<std::cell::Cell<u32>> = std::rc::Rc::default();
+            {
+                let turned = turned.clone();
+                on.connect_state_set(move |_, state| {
+                    if state {
+                        turned.set(turned.get() + 1);
+                    }
+                    gtk::glib::Propagation::Proceed
+                });
+            }
+            grants_known(&[grant("session", true, false, true), grant("always", true, false, true)]);
+            assert_eq!(turned.get(), 1, "turned on alone");
+            assert!(!on.is_active(), "no kalango-agente here: off again");
+            assert!(crate::settings::prefs().captions.on, "a start that failed is not the person turning them off");
+            // the person's own changes are kept
+            find::<gtk::Button>(w, "es").unwrap().emit_clicked();
+            let fr = find::<gtk::ToggleButton>(w, "fr").unwrap();
+            assert!(fr.is_active(), "restored again on the new page");
+            fr.set_active(false);
+            let c = crate::settings::prefs().captions;
+            assert_eq!((c.language.as_str(), c.translations.clone(), c.on), ("es", vec![String::from("de")], true));
+            spin();
+
+            // the Director's page: its switches and its level as left; turned on again as by hand (here no
+            // kalango-agente answers: it stays off, and the choice is kept)
+            let dir = crate::director::page();
+            let d = dir.upcast_ref::<gtk::Widget>();
+            let switch = |name: &str| find::<gtk::Switch>(d, name).unwrap_or_else(|| panic!("{name}"));
+            assert!(switch("dir-clips").is_active() && switch("dir-scenes").is_active() && !switch("dir-mutes").is_active());
+            assert!(crate::director::allowed().scenes, "what the Director may deal with is in use, not only shown");
+            assert!(switch("dir-manual").is_active(), "no local model here: off");
+            assert_eq!(crate::settings::prefs().director, left.director, "and the person's choice is kept");
+            switch("dir-mutes").set_active(true);
+            assert!(crate::settings::prefs().director.mutes);
+            find::<gtk::Button>(d, "1").unwrap().emit_clicked();
+            let k = crate::settings::prefs().director;
+            assert_eq!((k.on, k.level), (true, crate::director::Autonomy::Watches), "a level picked: on at it");
+            assert!(switch("dir-manual").is_active(), "(still no local model here)");
+            // Manual mode turned off by the person: their word is kept, even when the model is then not there
+            crate::settings::change(|p| p.director.on = false);
+            switch("dir-manual").set_active(false);
+            assert!(crate::settings::prefs().director.on);
+            assert!(switch("dir-manual").is_active(), "(off again: no local model)");
+            // and it is all in the file, for the next start
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let file = crate::settings::load_from(&path);
+            assert_eq!((file.director.level, file.captions.language.as_str()), (crate::director::Autonomy::Watches, "es"));
+            // the next tests on this thread find the defaults
+            crate::settings::keep_in(cast_core::testing::path("captions-kept").join("none.json"));
+        });
+    }
 
     fn tone(hz: f32, amp: f32) -> Vec<f32> {
         (0..RATE * PIECE_S)

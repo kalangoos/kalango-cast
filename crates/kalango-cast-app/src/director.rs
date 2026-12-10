@@ -91,6 +91,20 @@ pub enum Autonomy {
     Acts,
 }
 
+/// A level's word in Ajustes (Manual has none: it is the Director off).
+pub fn level_key(a: Autonomy) -> &'static str {
+    match a {
+        Autonomy::Manual | Autonomy::Proposes => "proposes",
+        Autonomy::Watches => "watches",
+        Autonomy::Acts => "acts",
+    }
+}
+
+/// The level a word of Ajustes names (Manual is none).
+pub fn level_of(key: &str) -> Option<Autonomy> {
+    [Autonomy::Watches, Autonomy::Proposes, Autonomy::Acts].into_iter().find(|a| level_key(*a) == key)
+}
+
 fn as_json(l: &[&(f64, String)]) -> Vec<Value> {
     l.iter().map(|(at, t)| json!({"at_s": at, "texto": t})).collect()
 }
@@ -1093,12 +1107,27 @@ pub fn page() -> gtk::Box {
             syncing.set(true);
             manual.set_active(false);
             syncing.set(false);
+            keep_choice(|d| {
+                d.on = true;
+                d.level = level;
+            });
             turn_to(level, &select, &note, &turning, &after);
         });
     }
     {
         let (select, note, turning, after, chosen, syncing) =
             (select.clone(), note.clone(), turning.clone(), after.clone(), chosen.clone(), syncing.clone());
+        // the person's word on Manual mode, kept ("state-set" comes once per change, as it is made: a change made inside
+        // "notify" restarts that signal's handlers, after `syncing` is down again)
+        {
+            let syncing = syncing.clone();
+            manual.connect_state_set(move |_, manual_on| {
+                if !syncing.get() {
+                    keep_choice(|d| d.on = !manual_on);
+                }
+                glib::Propagation::Proceed
+            });
+        }
         manual.connect_active_notify(move |m| {
             if syncing.get() {
                 return;
@@ -1793,7 +1822,30 @@ pub fn page() -> gtk::Box {
             glib::ControlFlow::Continue
         });
     }
+    // the choices kept in Ajustes come back as the person left them, and each change of theirs is kept: what it may deal
+    // with, the level beside the switch, and whether it is on (turned on again as by hand: only once the local model
+    // answers; one that does not leaves it off, and the person's choice kept)
+    {
+        let kept = crate::settings::prefs().director;
+        allow_marks.set_active(kept.marks);
+        allow_clips.set_active(kept.clips);
+        allow_scenes.set_active(kept.scenes);
+        allow_mutes.set_active(kept.mutes);
+        chosen.set(kept.level);
+        if kept.on {
+            turn_to(kept.level, &select, &note, &turning, &after);
+        }
+        allow_marks.connect_active_notify(|s| keep_choice(|d| d.marks = s.is_active()));
+        allow_clips.connect_active_notify(|s| keep_choice(|d| d.clips = s.is_active()));
+        allow_scenes.connect_active_notify(|s| keep_choice(|d| d.scenes = s.is_active()));
+        allow_mutes.connect_active_notify(|s| keep_choice(|d| d.mutes = s.is_active()));
+    }
     root
+}
+
+/// Keeps a change of the Director's choices in Ajustes.
+fn keep_choice(f: impl FnOnce(&mut crate::settings::DirectorPrefs)) {
+    crate::settings::change(|p| f(&mut p.director));
 }
 
 /// A person's turns, as seconds before now (from, to).

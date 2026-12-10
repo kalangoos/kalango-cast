@@ -1107,10 +1107,11 @@ impl App {
 
     /// Updates the model with every message, then draws once and runs what they asked for.
     fn dispatch_all(self: &Rc<Self>, msgs: Vec<Msg>) {
-        let (mut daemon_ready, mut profile_changed, mut registered) = (false, false, false);
+        let (mut daemon_ready, mut profile_changed, mut registered, mut listed) = (false, false, false, false);
         let mut effects = Vec::new();
         for msg in msgs {
             registered |= matches!(msg, Msg::HandlerRegistered);
+            listed |= matches!(msg, Msg::GrantsListed(Ok(_)));
             if let Msg::Privacy(r) = &msg {
                 crate::privacy::answered(r.clone());
                 continue;
@@ -1177,6 +1178,11 @@ impl App {
         crate::levels::set_allowed(self.model.borrow().levels_allowed());
         if registered {
             crate::levels::recheck();
+            // what the service allows always: captions left on come on again only with it
+            effects.push(Effect::ListGrants);
+        }
+        if listed {
+            crate::captions::grants_known(&self.model.borrow().grants);
         }
         self.follow_panic();
         // what the Director proposed of a recording's scenes goes with it

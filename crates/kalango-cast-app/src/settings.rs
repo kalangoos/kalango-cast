@@ -1,5 +1,5 @@
-//! "Ajustes": the app's own choices — the theme (dark by default, light, or the system's), the studio mode and the
-//! panic key's safe scene — kept in `$XDG_CONFIG_HOME/kalango/cast/ajustes.json` (a private file), and the way to the
+//! "Ajustes": the app's own choices — the theme (dark by default, light, or the system's), the studio mode, the
+//! panic key's safe scene, the AI Director's and the live captions' (with their translations) — kept in `$XDG_CONFIG_HOME/kalango/cast/ajustes.json` (a private file), and the way to the
 //! page where each other setting acts (the output folder and the profile on the Studio, the sound on Audio, the keys
 //! on Control, and so on).
 
@@ -63,11 +63,104 @@ pub struct Prefs {
     pub studio_mode: bool,
     /// Each profile's safe scene (by the profile's key): the scene the panic key puts on the air, by its name.
     pub safe_scene: BTreeMap<String, String>,
+    /// The AI Director's page, as the person left it.
+    pub director: DirectorPrefs,
+    /// The live captions' page, as the person left it.
+    pub captions: CaptionPrefs,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: Theme::Dark, studio_mode: true, safe_scene: BTreeMap::new() }
+        Prefs {
+            theme: Theme::Dark,
+            studio_mode: true,
+            safe_scene: BTreeMap::new(),
+            director: DirectorPrefs::default(),
+            captions: CaptionPrefs::default(),
+        }
+    }
+}
+
+/// The AI Director's choices: whether the person turned it on, the level it goes to when on (kept while it is off: what
+/// turning Manual mode off asks for) and what it may deal with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectorPrefs {
+    pub on: bool,
+    /// Never Manual (that is `on: false`).
+    pub level: crate::director::Autonomy,
+    pub marks: bool,
+    pub clips: bool,
+    pub scenes: bool,
+    pub mutes: bool,
+}
+
+impl Default for DirectorPrefs {
+    /// As drawn: off, "Proposes" beside the switch; marks and clips allowed, scenes and mutes not.
+    fn default() -> Self {
+        DirectorPrefs { on: false, level: crate::director::Autonomy::Proposes, marks: true, clips: true, scenes: false, mutes: false }
+    }
+}
+
+/// The live captions' choices: whether the person turned them on (they come on alone at the start only with an «Always»
+/// permission for the microphone: [`crate::captions::may_start_alone`]), the language spoken, the ones translated into,
+/// and the outputs that are not the scenes' (the .vtt beside the recording, the live's track).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptionPrefs {
+    pub on: bool,
+    pub language: String,
+    pub translations: Vec<String>,
+    pub vtt: bool,
+    pub live_track: bool,
+}
+
+impl Default for CaptionPrefs {
+    fn default() -> Self {
+        CaptionPrefs { on: false, language: String::from("pt"), translations: Vec::new(), vtt: true, live_track: true }
+    }
+}
+
+impl DirectorPrefs {
+    fn from_json(v: &Value) -> DirectorPrefs {
+        let d = DirectorPrefs::default();
+        let flag = |k: &str, d: bool| v[k].as_bool().unwrap_or(d);
+        DirectorPrefs {
+            on: flag("on", d.on),
+            level: v["level"].as_str().and_then(crate::director::level_of).unwrap_or(d.level),
+            marks: flag("marks", d.marks),
+            clips: flag("clips", d.clips),
+            scenes: flag("scenes", d.scenes),
+            mutes: flag("mutes", d.mutes),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({"on": self.on, "level": crate::director::level_key(self.level), "marks": self.marks, "clips": self.clips,
+               "scenes": self.scenes, "mutes": self.mutes})
+    }
+}
+
+impl CaptionPrefs {
+    fn from_json(v: &Value) -> CaptionPrefs {
+        let d = CaptionPrefs::default();
+        let language = v["language"].as_str().filter(|l| crate::captions::SPOKEN_LANGUAGES.contains(l)).map_or(d.language.clone(), str::to_string);
+        // only languages the page has, each once, never the one spoken
+        let mut translations: Vec<String> = Vec::new();
+        for l in v["translations"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if crate::captions::TRANSLATION_LANGUAGES.iter().any(|(c, _)| *c == l) && l != language && !translations.iter().any(|t| t == l) {
+                translations.push(l.to_string());
+            }
+        }
+        CaptionPrefs {
+            on: v["on"].as_bool().unwrap_or(d.on),
+            language,
+            translations,
+            vtt: v["vtt"].as_bool().unwrap_or(d.vtt),
+            live_track: v["live_track"].as_bool().unwrap_or(d.live_track),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({"on": self.on, "language": self.language, "translations": self.translations, "vtt": self.vtt, "live_track": self.live_track})
     }
 }
 
@@ -93,11 +186,14 @@ impl Prefs {
             theme: v["theme"].as_str().and_then(Theme::from_key).unwrap_or(d.theme),
             studio_mode: v["studio_mode"].as_bool().unwrap_or(d.studio_mode),
             safe_scene,
+            director: DirectorPrefs::from_json(&v["director"]),
+            captions: CaptionPrefs::from_json(&v["captions"]),
         }
     }
 
     pub fn to_json(&self) -> Value {
-        json!({"theme": self.theme.key(), "studio_mode": self.studio_mode, "safe_scene": self.safe_scene})
+        json!({"theme": self.theme.key(), "studio_mode": self.studio_mode, "safe_scene": self.safe_scene,
+               "director": self.director.to_json(), "captions": self.captions.to_json()})
     }
 
     /// The safe scene of `profile`, by name.
@@ -107,6 +203,7 @@ impl Prefs {
 }
 
 /// `$XDG_CONFIG_HOME/kalango/cast/ajustes.json`.
+#[cfg_attr(test, allow(dead_code))]
 pub fn store_path() -> PathBuf {
     glib::user_config_dir().join("kalango").join("cast").join("ajustes.json")
 }
@@ -152,9 +249,13 @@ type Sheet = Rc<dyn Fn(bool) -> String>;
 /// Who wants to know when a choice changes.
 type Watcher = Rc<dyn Fn(&Prefs)>;
 
-/// Where the choices are kept.
+/// Where the choices are kept (in the tests, a file of the test process's own until one says where: never the person's).
 fn store() -> PathBuf {
-    STORE.with(|s| s.borrow().clone()).unwrap_or_else(store_path)
+    #[cfg(test)]
+    let person = || cast_core::testing::path("ajustes.json");
+    #[cfg(not(test))]
+    let person = store_path;
+    STORE.with(|s| s.borrow().clone()).unwrap_or_else(person)
 }
 
 /// The tests keep the choices in a file of their own (never the person's), read again from it.
@@ -676,6 +777,43 @@ mod tests {
         assert!(is_light(Theme::Light, Some(false)));
         assert!(is_light(Theme::System, Some(true)) && !is_light(Theme::System, Some(false)));
         assert!(!is_light(Theme::System, None), "a system that says nothing: dark, the KalangoOS default");
+    }
+
+    /// The Director's and the captions' choices are kept and come back as they were; what is not theirs (an unknown
+    /// level or language, a translation into the language spoken, the same one twice, a value of the wrong kind) is the
+    /// default, each value on its own.
+    #[test]
+    fn the_director_and_captions_choices_come_back_as_they_were_left() {
+        use crate::director::Autonomy;
+        let d = Prefs::default();
+        assert_eq!(
+            (d.director.on, d.director.level, d.director.marks, d.director.clips, d.director.scenes, d.director.mutes),
+            (false, Autonomy::Proposes, true, true, false, false)
+        );
+        assert_eq!(
+            (d.captions.on, d.captions.language.as_str(), d.captions.translations.len(), d.captions.vtt, d.captions.live_track),
+            (false, "pt", 0, true, true)
+        );
+        for level in [Autonomy::Watches, Autonomy::Proposes, Autonomy::Acts] {
+            let mut p = Prefs::default();
+            p.director = DirectorPrefs { on: true, level, marks: false, clips: false, scenes: true, mutes: true };
+            p.captions =
+                CaptionPrefs { on: true, language: "es".into(), translations: vec!["de".into(), "en".into()], vtt: false, live_track: false };
+            let back = Prefs::from_json(&serde_json::from_str(&p.to_json().to_string()).unwrap());
+            assert_eq!(back, p, "{level:?}");
+        }
+        let odd = json!({
+            "director": {"on": "yes", "level": "manual", "marks": 0, "scenes": true},
+            "captions": {"on": true, "language": "en", "translations": ["en", "fr", "fr", "xx", 3, "it"], "vtt": "no", "live_track": false},
+        });
+        let p = Prefs::from_json(&odd);
+        assert_eq!(p.director, DirectorPrefs { scenes: true, ..DirectorPrefs::default() }, "Manual is no level; the rest is the default");
+        assert_eq!(
+            p.captions,
+            CaptionPrefs { on: true, language: "en".into(), translations: vec!["fr".into(), "it".into()], vtt: true, live_track: false }
+        );
+        let p = Prefs::from_json(&json!({"captions": {"language": "xx"}, "director": {"level": "acts"}}));
+        assert_eq!((p.captions.language.as_str(), p.director.level, p.director.on), ("pt", Autonomy::Acts, false));
     }
 
     #[test]

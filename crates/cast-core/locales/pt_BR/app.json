@@ -1339,5 +1339,6 @@
   "The sound levels' request expired without an answer.": "O pedido dos níveis de som expirou sem resposta.",
   "The meters read the sound only with your permission.": "Os medidores só leem o som com a sua permissão.",
   "Show levels": "Mostrar níveis",
-  "The meters were not allowed.": "Os medidores não foram permitidos."
+  "The meters were not allowed.": "Os medidores não foram permitidos.",
+  "The captions were on when the app closed. They come on alone only when recordings with the microphone are allowed \"Always for this app\": turn them on to read it again.": "As legendas estavam ligadas quando o app fechou. Elas só ligam sozinhas quando as gravações com o microfone estão permitidas \"Sempre para este app\": ligue-as para ler o microfone de novo."
 }
