@@ -1103,6 +1103,13 @@ impl Model {
         })
     }
 
+    /// Whether the window must tell the model the time ([`Msg::Tick`]): a request waits for the person (the window's
+    /// own, of any kind, or another program's) or one of the window's asks waits for its request, so that one that
+    /// expires leaves the screen and the ask it was for ends.
+    pub fn wants_ticks(&self) -> bool {
+        !self.requests.is_empty() || Asked::ALL.into_iter().any(|k| self.waiting(k) != Waiting::No)
+    }
+
     /// Which of the window's own asks the request `id` is: the one held for the person under that id (None: another
     /// program's, or one no ask waits for).
     pub fn own_kind(&self, id: &str) -> Option<Asked> {
@@ -3007,6 +3014,45 @@ mod tests {
         assert_eq!(m.preview, PreviewPhase::On);
         assert_eq!(m.levels_allowed(), (false, false), "a preview is no permission for the sounds");
         assert_eq!(m.update(Msg::LevelsWanted { mic: true, sound: true }), vec![Effect::AskLevels { mic: true, sound: true, ask: false }]);
+    }
+
+    /// A request that expires leaves the screen and ends the ask it was for, whatever its kind (the window told the model
+    /// the time only while its own recording waited: the preview's, the meters' and another program's dialog stayed up
+    /// with "Expires in 0 s" and their asks never ended), and the window is told to tick while one waits.
+    #[test]
+    fn an_expired_request_leaves_the_screen_whatever_its_kind() {
+        let t0 = Instant::now();
+        let mut cases: Vec<(String, Model)> = Vec::new();
+        for kind in Asked::ALL {
+            let mut m = ready();
+            assert!(!m.wants_ticks(), "nothing waits");
+            let (ask, _) = ask_for(kind);
+            m.update(ask);
+            assert!(m.wants_ticks(), "{kind:?}: on its way");
+            m.update(held_for(kind, "mine"));
+            let mut r = req("mine", "t-mine", t0);
+            r.facts = Some(RequestFacts { window: true, ..RequestFacts::default() });
+            m.update(Msg::ConsentRequested(r));
+            assert!(m.consent_dialog().is_some_and(|(r, own)| r.request_id == "mine" && own), "{kind:?}");
+            assert!(m.wants_ticks(), "{kind:?}: shown");
+            cases.push((format!("{kind:?}"), m));
+        }
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("other", "t-other", t0)));
+        assert!(m.wants_ticks(), "another program's request waits");
+        cases.push(("another program's".into(), m));
+        for (what, mut m) in cases {
+            for s in 0..=300 {
+                if !m.wants_ticks() {
+                    break;
+                }
+                m.update(Msg::Tick(t0 + Duration::from_secs(s)));
+            }
+            assert!(m.consent_dialog().is_none(), "{what}: still on the screen");
+            assert!(!m.wants_ticks(), "{what}: still waits");
+            assert!(m.phase != Phase::AwaitingConsent && m.preview != PreviewPhase::AwaitingConsent, "{what}");
+            assert!(m.levels != LevelsPhase::AwaitingConsent, "{what}");
+        }
     }
 
     /// Each of the window's own requests is known as what it asks (the dialog says nothing is recorded for a preview or

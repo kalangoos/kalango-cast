@@ -1456,11 +1456,13 @@ impl App {
         if self.lifecycle.borrow_mut().restart_due(now, own_alive) {
             self.start_service();
         }
-        let (shown, awaiting) = {
+        // the time, while any request waits (the window's own of any kind, or another program's): one that expires leaves
+        // the screen and ends its ask
+        let (shown, ticks) = {
             let m = self.model.borrow();
-            (m.indicator().1, m.phase == Phase::AwaitingConsent)
+            (m.indicator().1, m.wants_ticks())
         };
-        if awaiting {
+        if ticks {
             self.dispatch(Msg::Tick(now));
         }
         // the timer runs for whatever the indicator shows (also a recording only the service told us about); the banner
