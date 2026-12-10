@@ -385,6 +385,55 @@ fn the_terminal_flow_never_puts_the_request_id_on_a_command_line() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The person denies while `kalango-cast rpc record.start` waits (critic r1: the terminal said "it was answered, replaced
+/// or has expired"): the command says it was denied, in its own words, and ends with an error; its answer says so too.
+#[test]
+fn a_denied_request_is_said_denied_on_the_terminal() {
+    let dir = scratch("cli-deny");
+    let (daemon, _) = castd(&dir, None);
+    wait_for_socket(&dir);
+    let params = record_params(&dir, "a.mp4").to_string();
+    let mut cli = Reaped(
+        ours(&mut Command::new(CLI))
+            .args(["rpc", "record.start", &params, "--socket"])
+            .arg(socket(&dir))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let end = Instant::now() + Duration::from_secs(10);
+    let code = loop {
+        if let Some(c) = std::fs::read_to_string(dir.join("castd.log")).ok().as_deref().and_then(code_in) {
+            break c;
+        }
+        assert!(Instant::now() < end, "no code on the daemon's terminal");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(call(&dir, "consent.deny", json!({"token": code}))["result"]["denied"], true);
+    let end = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(s) = cli.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < end, "the program did not end after the denial");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut out = String::new();
+    cli.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    let mut err = String::new();
+    cli.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let reply: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!(reply["error"]["code"], cast_engine::rpc::DENIED, "{reply}");
+    assert_eq!(reply["error"]["data"]["ended"], "denied", "{reply}");
+    assert!(err.contains(cast_core::tr("Denied: the person did not allow this recording. Nothing was recorded.")), "{err}");
+    assert!(!err.contains(cast_core::tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again")), "{err}");
+    assert_eq!(status.code(), Some(1), "a denial is not a success: {err}");
+    stop(daemon);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A daemon the app started is owned by it: when the app is gone (here its end of the pair closes, as when it crashes or
 /// is killed), the daemon stops by itself within a bounded time, takes its socket with it, refuses nothing silently on
 /// the way, and the next app starts its own daemon on the same path at once.

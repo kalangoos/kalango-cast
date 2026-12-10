@@ -24,5 +24,9 @@
   "Finished: {path} · {dur} s playable": "Terminado: {path} · {dur} s que tocam",
   " · sound only: no picture reached the disk": " · só som: nenhuma imagem chegou ao disco",
   " · its torn end ({bytes} bytes) kept in {kept}": " · o fim rasgado ({bytes} bytes) guardado em {kept}",
-  "Nothing was recorded in {path} (it stopped before its first piece): moved to {kept}": "Nada foi gravado em {path} (parou antes do primeiro pedaço): movido para {kept}"
+  "Nothing was recorded in {path} (it stopped before its first piece): moved to {kept}": "Nada foi gravado em {path} (parou antes do primeiro pedaço): movido para {kept}",
+  "Denied: the person did not allow this recording. Nothing was recorded.": "Negado: a pessoa não permitiu esta gravação. Nada foi gravado.",
+  "Expired: the person did not answer in time. Nothing was recorded.": "Expirou: a pessoa não respondeu a tempo. Nada foi gravado.",
+  "Replaced: another request took this one's place before the person answered. Nothing was recorded.": "Trocado: outro pedido entrou no lugar deste antes de a pessoa responder. Nada foi gravado.",
+  "Withdrawn: the request was taken back before the person answered. Nothing was recorded.": "Retirado: o pedido foi retirado antes de a pessoa responder. Nada foi gravado."
 }

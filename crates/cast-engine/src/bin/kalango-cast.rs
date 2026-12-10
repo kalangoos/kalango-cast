@@ -695,6 +695,20 @@ fn wait_for_approval(socket: &std::path::Path, mut params: serde_json::Value, mu
     reply
 }
 
+/// What the terminal says of a start the person did not allow, from the service's last answer (None: it was not that):
+/// denied, expired, replaced or withdrawn, each in its own words; still held when this process stopped waiting is
+/// expired too.
+fn not_allowed(reply: &serde_json::Value) -> Option<&'static str> {
+    use cast_engine::rpc::{CONSENT_REQUIRED, DENIED, EXPIRED, REPLACED, WITHDRAWN};
+    Some(match reply["error"]["code"].as_i64()? {
+        DENIED => tr("Denied: the person did not allow this recording. Nothing was recorded."),
+        EXPIRED | CONSENT_REQUIRED => tr("Expired: the person did not answer in time. Nothing was recorded."),
+        REPLACED => tr("Replaced: another request took this one's place before the person answered. Nothing was recorded."),
+        WITHDRAWN => tr("Withdrawn: the request was taken back before the person answered. Nothing was recorded."),
+        _ => return None,
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else { usage() };
@@ -772,7 +786,11 @@ fn main() {
             match cast_engine::rpc::request(&socket, method, params.clone()) {
                 Ok(v) => {
                     let v = if method == "record.start" { wait_for_approval(&socket, params, v) } else { v };
-                    put!("{}", serde_json::to_string_pretty(&v).unwrap_or_default())
+                    put!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                    // a start the person did not allow: said in words (each case its own), and not a success
+                    if let Some(why) = (method == "record.start").then(|| not_allowed(&v)).flatten() {
+                        fail(why);
+                    }
                 }
                 Err(e) => fail(format!("{}: {e}", socket.display())),
             }

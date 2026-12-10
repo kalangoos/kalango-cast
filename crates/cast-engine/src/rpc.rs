@@ -93,6 +93,10 @@ const ID_MARK: char = '\u{0}';
 /// error's `data` (so a later `replay_failed` of it is known to whoever asked).
 const CLIP_MARK: char = '\u{1}';
 
+/// Separates the message and how a request ended ([`Ended`]) inside an error until `handle_from` moves it into the
+/// error's `data`.
+const ENDED_MARK: char = '\u{2}';
+
 /// Where this daemon's ids begin: a number of its own, random, 33 bits wide, in the bits above the first 20 (its ids
 /// counted there: a million per life), and which daemon of the process it is. A window that keeps what an earlier daemon
 /// said of its clips practically never takes this one's for them: two daemons begin at the same number about once in
@@ -1844,6 +1848,9 @@ pub struct Daemon {
     /// File-system checks of programs other than the window waiting now.
     fs_checks: Arc<AtomicU64>,
     pending: Mutex<Option<Pending>>,
+    /// How the last requests ended without starting (denied, expired, replaced, withdrawn), by their ids: the program
+    /// that waits for one is told which, never a guess (critic r1: a denial read "answered, replaced or expired").
+    ended: Mutex<std::collections::VecDeque<(String, Ended, Instant)>>,
     pub dbus_address: Option<String>,
     pub consent: Consent,
     limits: Limits,
@@ -2152,6 +2159,7 @@ impl Daemon {
     ///   that changes its mind withdraws its question (`consent.cancel`: the dialog closes) and asks again later; the new
     ///   question is a new dialog.
     fn verdict(&self, held: Option<&Pending>, fingerprint: &str, requester: Option<(u32, u64)>, shown_id: Option<&str>) -> Verdict {
+        let held_or_expired = held;
         let held = held.filter(|p| p.created.elapsed() <= self.limits.ttl);
         // the request is the one held when it comes from who asked, or shows the id only who asked was given (an unknown
         // process, pid 0 from another namespace or none, is never "the same" as another unknown one)
@@ -2160,11 +2168,8 @@ impl Daemon {
         if held.is_some_and(|p| p.fingerprint == fingerprint && theirs(p)) {
             return Verdict::Held;
         }
-        if shown_id.is_some() {
-            return Verdict::Refused((
-                -32000,
-                tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again").to_string(),
-            ));
+        if let Some(id) = shown_id {
+            return Verdict::Refused(self.ended_error(id, held_or_expired));
         }
         let Some(p) = held else { return Verdict::New };
         if p.approved && !theirs(p) {
@@ -2183,6 +2188,31 @@ impl Daemon {
             return Verdict::Refused((BUSY, tr("Another recording request is waiting for the person's answer: try again in a moment").to_string()));
         }
         Verdict::New
+    }
+
+    /// What a program that asks again for request `id` (which only it was given) is told when that request is not held
+    /// any more: how it ended — denied, expired, replaced or withdrawn — when that is known; the old catch-all otherwise
+    /// (used already, dropped after too many wrong codes).
+    fn ended_error(&self, id: &str, held: Option<&Pending>) -> RpcError {
+        if held.is_some_and(|p| p.created.elapsed() > self.limits.ttl && ct_eq(id.as_bytes(), p.id.as_bytes())) {
+            return Ended::Expired.error();
+        }
+        let ended = lock(&self.ended);
+        match ended.iter().rev().find(|(i, _, at)| at.elapsed() < ENDED_FOR && ct_eq(id.as_bytes(), i.as_bytes())) {
+            Some((_, how, _)) => how.error(),
+            None => (-32000, tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again").to_string()),
+        }
+    }
+
+    /// Remembers how request `id` ended without being used (the oldest is forgotten past [`ENDED_KEPT`], any after
+    /// [`ENDED_FOR`]).
+    fn remember_end(&self, id: &str, how: Ended) {
+        let mut ended = lock(&self.ended);
+        ended.retain(|(_, _, at)| at.elapsed() < ENDED_FOR);
+        while ended.len() >= ENDED_KEPT {
+            ended.pop_front();
+        }
+        ended.push_back((id.to_string(), how, Instant::now()));
     }
 
     /// Refuses at once, before anything costly (the compositor is not asked), what [`Daemon::verdict`] refuses, and a new
@@ -2539,6 +2569,51 @@ pub const TOO_MANY: i64 = -32005;
 
 /// The error code of a request refused because another one waits (for the person, or approved for its program).
 pub const BUSY: i64 = -32006;
+
+/// The error code of a request asked again (by its `request_id`) that the person denied.
+pub const DENIED: i64 = -32010;
+/// The error code of a request asked again that expired without an answer.
+pub const EXPIRED: i64 = -32011;
+/// The error code of a request asked again that another one replaced before the person answered.
+pub const REPLACED: i64 = -32012;
+/// The error code of a request asked again that its program withdrew (`consent.cancel`).
+pub const WITHDRAWN: i64 = -32013;
+
+/// How a held request ended without being used: what the program that asks again by its id is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    Denied,
+    Expired,
+    Replaced,
+    Withdrawn,
+}
+
+impl Ended {
+    /// Its word in the error's data (`ended`).
+    pub fn word(self) -> &'static str {
+        match self {
+            Ended::Denied => "denied",
+            Ended::Expired => "expired",
+            Ended::Replaced => "replaced",
+            Ended::Withdrawn => "withdrawn",
+        }
+    }
+
+    /// The error a program gets when it asks again for a request that ended so.
+    fn error(self) -> RpcError {
+        let (code, text) = match self {
+            Ended::Denied => (DENIED, tr("The person denied this request: nothing was recorded")),
+            Ended::Expired => (EXPIRED, tr("This request expired before the person answered: nothing was recorded. Ask again")),
+            Ended::Replaced => (REPLACED, tr("Another request replaced this one before the person answered: nothing was recorded. Ask again")),
+            Ended::Withdrawn => (WITHDRAWN, tr("This request was withdrawn by the program that made it: nothing was recorded")),
+        };
+        (code, format!("{text}{ENDED_MARK}{}", self.word()))
+    }
+}
+
+/// How many ended requests are remembered, and for how long (a program asks again every second or so).
+const ENDED_KEPT: usize = 32;
+const ENDED_FOR: Duration = Duration::from_secs(600);
 
 /// What becomes of a request (see [`Daemon::verdict`]).
 enum Verdict {
@@ -3442,6 +3517,11 @@ impl Daemon {
                 let data = json!({"id": clip.parse::<u64>().ok()});
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": data}})
             }
+            // how a request asked again ended, said in words and in the data
+            Err((code, msg)) if msg.contains(ENDED_MARK) => {
+                let (message, how) = msg.split_once(ENDED_MARK).unwrap_or_default();
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": {"ended": how}}})
+            }
             Err((code, msg)) => error(&id, code, msg),
         };
         plainly(&mut reply);
@@ -3719,6 +3799,7 @@ impl Daemon {
             let mut events = Vec::new();
             if let Some(p) = slot.as_ref() {
                 if p.created.elapsed() > self.limits.ttl {
+                    self.remember_end(&p.id, Ended::Expired);
                     *slot = None;
                 }
             }
@@ -3759,6 +3840,7 @@ impl Daemon {
                     // answer must not tell that program what is held) replaces the held one, when [`Daemon::verdict`]
                     // lets it; never silently: the handler is told which one died
                     if let Some(old) = slot.as_ref() {
+                        self.remember_end(&old.id, Ended::Replaced);
                         events.push(Event::ConsentSuperseded { request_id: old.id.clone() });
                     }
                     let token = new_token()?;
@@ -3964,6 +4046,7 @@ impl Daemon {
         let mut slot = lock(&self.pending);
         let p = slot.as_mut().ok_or_else(invalid)?;
         if p.created.elapsed() > self.limits.ttl {
+            self.remember_end(&p.id, Ended::Expired);
             *slot = None;
             return Err(invalid());
         }
@@ -4010,6 +4093,7 @@ impl Daemon {
         let p = slot.as_ref().filter(|p| p.created.elapsed() <= self.limits.ttl && ct_eq(id.as_bytes(), p.id.as_bytes())).ok_or_else(gone)?;
         let (asker, read_until) = (p.requester, p.created + self.limits.read_time);
         let request_id = p.id.clone();
+        self.remember_end(&request_id, Ended::Withdrawn);
         *slot = None;
         drop(slot);
         if !self.is_window(asker) {
@@ -4039,6 +4123,7 @@ impl Daemon {
             // only the code of the request held now: a stale one (of a request this one replaced) denies nothing
             Some(p) if ct_eq(p.token.as_bytes(), token.as_bytes()) && p.created.elapsed() <= self.limits.ttl => {
                 let (key, window) = (ProgramKey::of(p.exe.as_ref(), p.requester), self.is_window(p.requester));
+                self.remember_end(&p.id, Ended::Denied);
                 *slot = None;
                 drop(slot);
                 if !window {
@@ -10004,6 +10089,62 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1, "the compositor was asked once, for the one question");
         assert_eq!(log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count(), 1);
         assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program that asks again for its request (by its id, as `kalango-cast rpc record.start` does while it waits) is
+    /// told how it ended, each case in its own words and code (critic r1: a denial read "answered, replaced or expired"):
+    /// denied, expired, replaced by another program's, withdrawn; an id never given stays the old catch-all.
+    #[test]
+    fn asking_again_says_how_the_request_ended() {
+        let dir = scratch("ended");
+        let ttl = Duration::from_millis(400);
+        let ask_again = |d: &Daemon, who: &ConnCtx, id: &str, name: &str| {
+            let mut p = start_params(&dir.join(name));
+            p["request_id"] = json!(id);
+            call_from(d, who, "record.start", p)
+        };
+        let held = |d: &Daemon, who: &ConnCtx, name: &str| {
+            let r = call_from(d, who, "record.start", start_params(&dir.join(name)));
+            assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+            r["error"]["data"]["request_id"].as_str().unwrap().to_string()
+        };
+        let quick = Limits { ttl, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, deny_backoff: Duration::ZERO, ..Limits::default() };
+        // denied
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_limits(quick);
+        let (asker, _a) = conn(1, my_uid());
+        let id = held(&d, &asker, "a.mp4");
+        assert_eq!(call(&d, "consent.deny", json!({"token": token_of(&log)}))["result"]["denied"], true);
+        let r = ask_again(&d, &asker, &id, "a.mp4");
+        assert_eq!((r["error"]["code"].clone(), r["error"]["data"]["ended"].clone()), (json!(DENIED), json!("denied")), "{r}");
+        assert_eq!(r["error"]["message"], tr("The person denied this request: nothing was recorded"));
+        // expired (nobody touched it meanwhile)
+        let (d, _log) = daemon(Consent::Ask);
+        let d = d.with_limits(quick);
+        let id = held(&d, &asker, "b.mp4");
+        std::thread::sleep(ttl + Duration::from_millis(100));
+        let r = ask_again(&d, &asker, &id, "b.mp4");
+        assert_eq!((r["error"]["code"].clone(), r["error"]["data"]["ended"].clone()), (json!(EXPIRED), json!("expired")), "{r}");
+        // replaced by another program's question
+        let (d, _log) = daemon(Consent::Ask);
+        let d = d.with_limits(quick);
+        let id = held(&d, &asker, "c.mp4");
+        let (other, _o) = conn(2, my_uid());
+        let _theirs = held(&d, &other, "d.mp4");
+        let r = ask_again(&d, &asker, &id, "c.mp4");
+        assert_eq!((r["error"]["code"].clone(), r["error"]["data"]["ended"].clone()), (json!(REPLACED), json!("replaced")), "{r}");
+        // withdrawn by its program
+        let (d, _log) = daemon(Consent::Ask);
+        let d = d.with_limits(quick);
+        let id = held(&d, &asker, "e.mp4");
+        assert_eq!(call_from(&d, &asker, "consent.cancel", json!({"request_id": id}))["result"]["cancelled"], true);
+        let r = ask_again(&d, &asker, &id, "e.mp4");
+        assert_eq!((r["error"]["code"].clone(), r["error"]["data"]["ended"].clone()), (json!(WITHDRAWN), json!("withdrawn")), "{r}");
+        // an id that was never given: the catch-all, no "ended"
+        let r = ask_again(&d, &asker, "0123456789abcdef", "e.mp4");
+        assert_eq!(r["error"]["code"], -32000, "{r}");
+        assert!(r["error"]["data"]["ended"].is_null(), "{r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
