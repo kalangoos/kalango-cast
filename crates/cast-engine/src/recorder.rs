@@ -799,6 +799,45 @@ fn unfinished_at_its_name(why: &str, f: &std::fs::File, path: &std::path::Path) 
         )
     })
 }
+/// What a recording whose writer gave up (`why`) says when its file (`f`: the recorder's own hold on it, the recording
+/// lock with it) is still at its name `path`: finished in place ([`finished_in_place`]) when it can be, else how to
+/// finish it ([`unfinished_at_its_name`]); None when what is at the name is another file. The hold goes first: finishing
+/// takes the lock (held, it waited 2 s and left the file unfinished, F7 in the lab).
+fn finish_after_failure(why: &str, f: std::fs::File, path: &std::path::Path) -> Option<String> {
+    let said = unfinished_at_its_name(why, &f, path)?;
+    drop(f);
+    Some(finished_in_place(why, path).unwrap_or(said))
+}
+
+/// The recording at `path`, which its writer gave up on (`why`), finished in place as `kalango-cast recover` does (its
+/// torn end kept in `.recuperação` beside it): what is said then. None when it cannot be (no room even for that, or its
+/// writer's last write still holds it): then [`unfinished_at_its_name`] says how to finish it. F7: a file size limit
+/// (`ulimit -f`) killed the service without a word; told now, the file stops where the limit is and opens.
+fn finished_in_place(why: &str, path: &std::path::Path) -> Option<String> {
+    let keep = path.parent()?.join(".recuperação");
+    // (the writer's last write, given up, may hold the file a moment longer)
+    for _ in 0..20 {
+        match cast_mux::recover::finish_interrupted(path, &keep) {
+            Ok(r) => {
+                return Some(trf(
+                    "{why}: the recording stopped there; what was recorded ({seconds} s) is finished and opens: {path}",
+                    &[
+                        ("why", why.to_string()),
+                        ("seconds", format!("{:.1}", r.duration_s)),
+                        ("path", cast_core::text::escape_unsafe(&path.display().to_string())),
+                    ],
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => {
+                eprintln!("{}: {}", tr("The recording could not be finished in place"), cast_core::text::humane(&e.to_string()));
+                return None;
+            }
+        }
+    }
+    None
+}
+
 /// Where the mux thread hands the live its frames.
 struct LiveTap {
     tx: SyncSender<crate::live::LiveIn>,
@@ -1079,6 +1118,75 @@ fn watch_lost(capture: std::sync::Weak<Capture>, lost: crate::scene::LostSources
     });
     if let Err(e) = spawned {
         eprintln!("{}: {e}", tr("A lost source will come back only when asked"));
+    }
+}
+
+/// While the recording runs, once a second: a source on the air that stopped sending pictures (or never sent one) is
+/// said in the service's log when it starts and when it ends ([`View::stalled`]; the status says it all along, F11: a
+/// 30 min recording kept 4 s of picture and the log said nothing). The thread holds the recording only while it looks,
+/// and ends with it.
+fn watch_stalls(view: Arc<std::sync::OnceLock<std::sync::Weak<View>>>) {
+    let spawned = std::thread::Builder::new().name("cast-stalls".into()).spawn(move || {
+        let mut said: Vec<Source> = Vec::new();
+        let mut mic_said = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            // (not published yet: the start is still under way)
+            let Some(weak) = view.get() else { continue };
+            let Some(v) = weak.upgrade() else { return };
+            if v.capture.halted.load(Ordering::Acquire) {
+                return;
+            }
+            let now = v.stalled();
+            // the microphone that gives nothing (unplugged, gone): said when it starts and when it ends (F26: the log
+            // said nothing, the rest of the recording silent); muted or paused is the person's doing: nothing is said,
+            // neither that it is gone nor that it is back
+            let c = &v.counters;
+            let taken = v.captures.1 && !v.pauses.is_paused() && !v.options.mutes.now().1;
+            let mic_nothing = taken.then(|| {
+                MicSignal::at(
+                    monotonic_ns(),
+                    c.started_ns.load(Ordering::Relaxed),
+                    c.mic_any_ns.load(Ordering::Relaxed),
+                    c.mic_sound_ns.load(Ordering::Relaxed),
+                ) == MicSignal::Nothing
+            });
+            drop(v);
+            if let Some(mic_nothing) = mic_nothing.filter(|n| *n != mic_said) {
+                mic_said = mic_nothing;
+                eprintln!(
+                    "{}",
+                    if mic_nothing {
+                        tr("The microphone gives nothing (unplugged, or gone): the recording goes on without the voice until it is back")
+                    } else {
+                        tr("The microphone is back: what it captures comes again")
+                    }
+                );
+            }
+            for s in now.iter().filter(|s| !said.contains(&s.source)) {
+                eprintln!("{}", cast_core::text::humane(&stalled_line(s)));
+            }
+            for s in said.iter().filter(|s| !now.iter().any(|n| n.source == **s)) {
+                eprintln!("{} {s:?}", tr("A source of the recording sends pictures again:"));
+            }
+            said = now.into_iter().map(|s| s.source).collect();
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("{}: {e}", tr("A source that stops sending pictures is said only in the status"));
+    }
+}
+
+/// The service log's line for a source that sends nothing.
+fn stalled_line(s: &stats::StalledSource) -> String {
+    let what = format!("{:?}", s.source);
+    if s.never {
+        trf("A source of the recording has sent no picture since its capture started: {source}", &[("source", what)])
+    } else {
+        trf(
+            "A source of the recording has sent nothing for {seconds} s (the recording keeps its last picture): {source}",
+            &[("seconds", s.still_s.to_string()), ("source", what)],
+        )
     }
 }
 
@@ -1545,6 +1653,9 @@ struct VideoState {
 /// How often a still screen's cover is looked at (it sends no frame, and the file would go on showing its last one).
 const COVER_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Media time with no picture at all from the one source recorded after which a black one goes in ([`VideoState::tick`]).
+const NO_PICTURE_BLACK_NS: i64 = 1_000_000_000;
+
 impl Drop for VideoState {
     fn drop(&mut self) {
         // the live's own encoder first: its context shares this thread's (the main encoder's), which must outlive it
@@ -1682,7 +1793,8 @@ impl VideoState {
             return Some((pts, forced));
         }
         let mut sample = self.pool.get();
-        let key = avc::annexb_to_sample(self.codec, &self.out.data, &mut sample) || self.out.keyframe;
+        // (the encoder's parameter sets are the track's description: the main encoder is never reconfigured)
+        let key = avc::annexb_to_sample_described(self.codec, &self.out.data, enc.parameter_sets(), &mut sample) || self.out.keyframe;
         if key {
             self.last_key_pts = Some(pts);
         }
@@ -1722,7 +1834,7 @@ impl VideoState {
                 continue;
             }
             let mut sample = self.pool.get();
-            let k_key = avc::annexb_to_sample(self.codec, &e.out.data, &mut sample) || e.out.keyframe;
+            let k_key = avc::annexb_to_sample_described(self.codec, &e.out.data, enc.parameter_sets(), &mut sample) || e.out.keyframe;
             if k_key {
                 e.last_key_pts = Some(pts);
             }
@@ -1944,6 +2056,9 @@ impl VideoSink for VideoState {
     }
 
     fn frame(&mut self, frame: &VideoFrame, received_ns: u64) -> Option<u64> {
+        // the source gives (said while it does not: StalledSource)
+        self.counters.source_seen_ns.fetch_max(received_ns, Ordering::Relaxed);
+        self.counters.source_pictures.fetch_add(1, Ordering::Relaxed);
         // the recording's rate (one source: a scene's compositor draws at it): a source sending more frames (a 30 fps
         // one for a 10 fps recording) has the extra ones left out by their times, so the file has the rate it says
         // (round 30: 299 frames in 10.5 s at "10 fps"); an early one is held back (its buffer kept) and handed again at
@@ -1974,15 +2089,25 @@ impl VideoSink for VideoState {
         self.source.as_ref().map(|_| COVER_EVERY)
     }
 
-    /// Covered with no frame coming: the cover goes in all the same, once.
+    /// Covered with no frame coming: the cover goes in all the same, once. And nothing at all from the source a moment
+    /// into the recording: a black picture goes in, once, so the file has a picture that opens (F1: a video track without
+    /// any frame made a file no player opens, "0 frames" and "Done"); the source's own first picture follows it.
     fn tick(&mut self, now_ns: u64) {
-        if self.encoder.is_some() && !self.covered && self.is_covered() {
+        if self.encoder.is_none() || self.counters.failed.load(Ordering::Acquire) {
+            return;
+        }
+        let no_picture_yet = || {
+            self.counters.frames.load(Ordering::Relaxed) == 0 && self.pauses.media_ns(&self.clock, now_ns).is_some_and(|m| m >= NO_PICTURE_BLACK_NS)
+        };
+        if !self.covered && (self.is_covered() || no_picture_yet()) {
             self.encode_cover(now_ns);
         }
     }
 
     fn skipped(&mut self) {
         self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        // an empty buffer (a cursor that moved over a still screen): the source is there
+        self.counters.source_seen_ns.fetch_max(monotonic_ns(), Ordering::Relaxed);
     }
 
     fn failed(&mut self, why: &str) {
@@ -2465,6 +2590,9 @@ struct MuxExtras {
     /// The media time now (None while paused): when nothing comes for a moment the writer is told the time goes on
     /// ([`Writer::tick`]: a still screen without sound still reaches the disk).
     media_now: Option<MediaNow>,
+    /// The media time the recording stands at while paused (None while it runs): at each pause the writers close their
+    /// fragment, so a crash during a long pause loses nothing of before it ([`Writer::close_fragment`], F21).
+    paused_at: Option<MediaNow>,
     /// Set when the recording stops: its writers (the file, the ISO files) are told, so that from then on, held in a
     /// sync by their disk while the file is finished, they count in that disk's limit (`cast_mux::Writer::released_by`).
     released: Option<Arc<AtomicBool>>,
@@ -2573,6 +2701,11 @@ fn recording_media_now(clock: MediaClock, pauses: Arc<Pauses>) -> MediaNow {
     Arc::new(move || pauses.media_ns(&clock, monotonic_ns()).and_then(|n| u64::try_from(n).ok()))
 }
 
+/// The media time a recording stands at while paused (None while it runs): when the mux closes its fragments.
+fn recording_paused_at(clock: MediaClock, pauses: Arc<Pauses>) -> MediaNow {
+    Arc::new(move || pauses.is_paused().then(|| pauses.media_now(&clock).max(0) as u64))
+}
+
 /// What a recording's mux is given besides its file and channels.
 fn recording_extras(
     replay: Option<SharedReplay>,
@@ -2592,6 +2725,8 @@ fn recording_extras(
         markers: Some(markers),
         placeable: Some(placeable),
         media_now: Some(media_now),
+        // (set by the caller, which has the pauses)
+        paused_at: None,
         released: Some(released),
         #[cfg(test)]
         on_iso: None,
@@ -2622,7 +2757,9 @@ fn mux_thread(
     let (fail_after_packets, mut packets_in) = (extras.fail_after_packets, 0u32);
     #[cfg(test)]
     let on_iso = extras.on_iso.clone();
-    let MuxExtras { replay, iso_paths, iso_from, formats, mut swap, markers, placeable, media_now, released, .. } = extras;
+    let MuxExtras { replay, iso_paths, iso_from, formats, mut swap, markers, placeable, media_now, paused_at, released, .. } = extras;
+    // the pause whose fragments were closed (its media time): each pause closes them once
+    let mut closed_at: Option<u64> = None;
     let release = |w: &Writer| {
         if let Some(r) = &released {
             w.released_by(r.clone());
@@ -2675,6 +2812,26 @@ fn mux_thread(
                 if let (Some(w), Some(now), None) = (writer.as_mut(), media_now.as_ref().and_then(|f| f()), failure.as_ref()) {
                     if let Err(e) = w.tick(now) {
                         fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify);
+                    }
+                }
+                // paused: what came before the pause goes to disk now, in every file (the pause may last long)
+                if let Some(at) = paused_at.as_ref().and_then(|f| f()).filter(|at| closed_at != Some(*at)) {
+                    closed_at = Some(at);
+                    if let (Some(w), None) = (writer.as_mut(), failure.as_ref()) {
+                        if let Err(e) = w.close_fragment(at) {
+                            fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify);
+                        }
+                    }
+                    for o in outs.iter_mut() {
+                        if let Some(Err(e)) = o.writer.as_mut().map(|w| w.close_fragment(at)) {
+                            o.fail(e.to_string());
+                        }
+                    }
+                    for slot in iso.iter_mut() {
+                        if let Some(Err(e)) = slot.as_mut().map(|w| w.close_fragment(at)) {
+                            note_iso_error(&error, &counters, e.to_string());
+                            *slot = None;
+                        }
                     }
                 }
                 // (fragments are published off this thread: the first one with video may have reached the disk since)
@@ -3318,10 +3475,8 @@ impl Recorder {
         let t0 = std::time::Instant::now();
         let caps = cast_encode::probe();
         timing("start: encoders probed", t0);
-        let kind = cast_encode::choose(&caps, options.encoder, options.codec).ok_or_else(|| {
-            let why: Vec<String> = caps.iter().filter_map(|c| c.reason.as_ref().map(|r| format!("{}: {r}", c.kind.name()))).collect();
-            format!("{} ({})", tr("No encoder available for this codec"), why.join("; "))
-        })?;
+        let kind =
+            cast_encode::choose(&caps, options.encoder, options.codec).ok_or_else(|| cast_encode::why_none(&caps, options.encoder, options.codec))?;
         let cursor = if options.cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         // a scene opens a stream per layer (its compositor's job); one source opens its own here
         let stream = match (&options.scene, &options.source) {
@@ -3398,6 +3553,7 @@ impl Recorder {
         let vpreview = options.preview.clone();
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let media_now = recording_media_now(clock, pauses.clone());
+        let paused_at = recording_paused_at(clock, pauses.clone());
         let placeable = closed_gate();
         let p2 = placeable.clone();
         let released = Arc::new(AtomicBool::new(false));
@@ -3416,7 +3572,11 @@ impl Recorder {
                         c2,
                         e2,
                         n3.clone(),
-                        MuxExtras { formats: mux_formats, ..recording_extras(ring, iso_paths, swap, mux_markers, p2, media_now, r2) },
+                        MuxExtras {
+                            formats: mux_formats,
+                            paused_at: Some(paused_at),
+                            ..recording_extras(ring, iso_paths, swap, mux_markers, p2, media_now, r2)
+                        },
                     )
                 }))
                 .unwrap_or_else(|p| {
@@ -3574,6 +3734,8 @@ impl Recorder {
         if options.scene.is_some() {
             watch_lost(Arc::downgrade(&capture), lost.clone());
         }
+        let watch_view: Arc<std::sync::OnceLock<std::sync::Weak<View>>> = Arc::default();
+        watch_stalls(watch_view.clone());
         let iso_video_error = options.video_isos().1;
         let view = Arc::new(View {
             speech,
@@ -3604,6 +3766,7 @@ impl Recorder {
             iso_video_error,
             live_mux: mux_tx.clone(),
         });
+        let _ = watch_view.set(Arc::downgrade(&view));
         // muted (the panic key too; also while this was still starting): what was said goes off the air
         {
             let muted = Arc::downgrade(&view);
@@ -3685,14 +3848,16 @@ impl Recorder {
                     cast_mux::remove_if_ours_and_unrecorded(f, path);
                 }
             }
-            if let Some(f) = &self.output {
+            if let Some(f) = self.output.take() {
                 if let Some(tmp) = &self.replacement {
-                    cast_mux::remove_if_ours_and_unrecorded(f, tmp);
+                    cast_mux::remove_if_ours_and_unrecorded(&f, tmp);
                 }
-                cast_mux::remove_if_ours_and_unrecorded(f, &self.view.options.path);
+                cast_mux::remove_if_ours_and_unrecorded(&f, &self.view.options.path);
                 // what was recorded is at its name but not finished (a full disk after it took its place): said so
+                // finished here when it can be (a file size limit, a disk full with a little room left): it opens at once
+                // (F7); else said with what finishes it
                 if let Err(why) = &summary {
-                    if let Some(said) = unfinished_at_its_name(why, f, &self.view.options.path) {
+                    if let Some(said) = finish_after_failure(why, f, &self.view.options.path) {
                         return Err(said);
                     }
                 }
@@ -3899,6 +4064,20 @@ impl View {
         }
     }
 
+    /// The sources on the air that send nothing now ([`stats::StalledSource`]): the one recorded, or a scene's.
+    pub fn stalled(&self) -> Vec<stats::StalledSource> {
+        let (c, now) = (&self.counters, monotonic_ns());
+        if self.options.scene.is_none() {
+            let (since, seen, pictures) =
+                (c.started_ns.load(Ordering::Relaxed), c.source_seen_ns.load(Ordering::Relaxed), c.source_pictures.load(Ordering::Relaxed));
+            return stats::StalledSource::at(&self.options.source, now, since, seen, pictures).into_iter().collect();
+        }
+        match lock(&self.capture.video).as_ref() {
+            Some(VideoInput::Scene(s)) => s.stalled(now),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn status(&self) -> Status {
         let c = &self.counters;
         let frames = c.frames.load(Ordering::Relaxed);
@@ -3963,6 +4142,7 @@ impl View {
             iso_error: lock(&self.counters.iso_error).clone(),
             warning: lock(&self.counters.replace_warning).clone(),
             lost_sources: self.lost.now(),
+            stalled_sources: self.stalled(),
             background_blur: match lock(&self.capture.video).as_ref() {
                 Some(VideoInput::Scene(s)) => s.blur_status(),
                 _ => Vec::new(),
@@ -4161,6 +4341,41 @@ mod tests {
             Ok(())
         }
         fn force_keyframe(&mut self) {}
+    }
+
+    /// A source recorded alone that sends no picture at all: a black one goes in a second into the recording, once, a
+    /// keyframe, so the file has a picture and opens (F1: "0 frames", a file no player opened); its own pictures follow
+    /// it. One that sent pictures gets none (its last picture lasts); the status says both ([`View::stalled`]).
+    #[test]
+    fn a_source_with_no_picture_gets_a_black_one() {
+        const S: u64 = 1_000_000_000;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let info = EncoderInfo { kind: EncoderKind::Openh264, codec: VideoCodec::H264, device: String::new(), hardware: false, zero_copy: false };
+        let (mut st, _rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(|_| {}));
+        st.encoder = Some(Box::new(Looking(info.clone(), seen.clone())));
+        st.source = Some(Source::Monitor { connector: "Virtual-1".into() });
+        st.tick(S + 900_000_000);
+        assert!(lock(&seen).is_empty(), "its first picture may still come");
+        st.tick(S + 1_000_000_000);
+        st.tick(S + 1_050_000_000);
+        st.tick(S + 5_000_000_000);
+        assert_eq!(*lock(&seen), [(64, 0, None)], "one black picture, as big as the recording");
+        assert_eq!(st.counters.frames.load(Ordering::Relaxed), 1);
+        assert_eq!(st.counters.source_pictures.load(Ordering::Relaxed), 0, "not the source's");
+        // its own picture comes: it follows
+        let px = vec![200u8; 64 * 32 * 4];
+        let frame = VideoFrame::Shm(cast_core::ShmFrame { data: &px, width: 64, height: 32, stride: 256, fourcc: fourcc::XRGB8888 });
+        st.frame(&frame, S + 5_100_000_000);
+        assert_eq!(lock(&seen).last(), Some(&(64, 200, None)));
+        assert_eq!(st.counters.source_pictures.load(Ordering::Relaxed), 1);
+        assert_eq!(st.counters.source_seen_ns.load(Ordering::Relaxed), S + 5_100_000_000);
+        // a source that sent pictures and stopped: nothing more goes in (its last picture lasts)
+        let n = lock(&seen).len();
+        st.tick(S + 30_000_000_000);
+        assert_eq!(lock(&seen).len(), n);
+        // a cursor that moved over a still screen (an empty buffer): the source is there
+        st.skipped();
+        assert!(st.counters.source_seen_ns.load(Ordering::Relaxed) > S + 5_100_000_000);
     }
 
     /// A screen recorded alone, covered: the cover goes in every frame's place (nothing of the screen, none of its crop),
@@ -5038,6 +5253,58 @@ mod tests {
         assert!(on_disk.fragments >= 1 && video_end >= 90_000, "the still picture on disk: {on_disk:?}");
         tx.send(MuxMsg::Finish).unwrap();
         assert!(mux.join().unwrap().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pause puts what came before it on disk at once, in a fragment (F21: a crash during a pause lost 1.3 s of before
+    /// it, the pause never closing the fragment it was in); after the pause the file goes on, the picture before the pause
+    /// lasting until the next one.
+    #[test]
+    fn a_pause_puts_what_came_before_it_on_disk() {
+        let dir = cast_core::testing::path("cast-mux-pause-close");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("paused.mp4");
+        let p2 = path.clone();
+        let open: Opener = Box::new(move |config| Writer::create(&p2, config, false));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
+        let (clock, pauses) = (MediaClock::starting_now(), Arc::new(Pauses::default()));
+        let extras = MuxExtras {
+            media_now: Some(recording_media_now(clock, pauses.clone())),
+            paused_at: Some(recording_paused_at(clock, pauses.clone())),
+            ..MuxExtras::default()
+        };
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        // 0.6 s of frames at their own times (less than a fragment: nothing cuts one), then the pause
+        let mut sent = 0u64;
+        while clock.now() < 600_000_000 {
+            tx.send(video(clock.now().max(0) as u64 / 1_000_000, sent == 0)).unwrap();
+            sent += 1;
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        assert!(pauses.pause(monotonic_ns()));
+        let paused_at = pauses.media_now(&clock) as u64;
+        let on_disk = || cast_mux::inspect::inspect_file(&path).ok().and_then(|i| i.video().map(|v| (v.samples, v.end_ticks)));
+        assert!(soon(|| on_disk().is_some_and(|(n, _)| n == sent)), "every frame before the pause on disk: {:?} of {sent}", on_disk());
+        let (_, end) = on_disk().unwrap();
+        assert!(end + 9_000 >= paused_at * 90 / 1_000_000, "the last picture lasts until the pause: {end} ticks, paused at {paused_at} ns");
+        // the pause goes on: nothing more is written for it
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(on_disk().map(|(n, _)| n), Some(sent));
+        // resumed: the file goes on from a keyframe at the pause's media time
+        assert!(pauses.resume(monotonic_ns()));
+        for k in 0..5u64 {
+            tx.send(video(paused_at / 1_000_000 + k * 33, k == 0)).unwrap();
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let i = cast_mux::inspect::inspect_file(&path).unwrap();
+        assert_eq!(i.video().map(|v| v.samples), Some(sent + 5), "{i:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6749,6 +7016,8 @@ mod tests {
         }
         let path = dir.join("a.mp4");
         let file = cast_mux::open_output(&path, false).unwrap();
+        // (the recorder's own hold on the file, as `Recorder::output`: the recording lock stays with it)
+        let held = file.try_clone().unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(1024);
         let (rv, _) = mpsc::sync_channel(1);
         let (ra, _) = mpsc::sync_channel(1);
@@ -6762,10 +7031,10 @@ mod tests {
             })
         };
         tx.send(MuxMsg::Start(track())).unwrap();
-        // 2 KiB frames, a keyframe (a fragment) every 2 s: the first fragment alone passes the limit
+        // 256 B frames, a keyframe (a fragment) every 2 s: two fragments fit (15 kB each), the third passes the limit
         for i in 0..600u64 {
             let frame = MuxMsg::Video {
-                data: vec![if i % 60 == 0 { 0x65 } else { 0x41 }; 2048],
+                data: vec![if i % 60 == 0 { 0x65 } else { 0x41 }; 256],
                 pts_ns: i * 33_333_333,
                 key: i % 60 == 0,
                 arrived_ns: monotonic_ns(),
@@ -6786,6 +7055,15 @@ mod tests {
         assert!(mux.join().unwrap().is_err(), "the writer's end is the failure");
         assert!(std::fs::metadata(&path).unwrap().len() <= LIMIT, "what was written stays");
         println!("TOLD: {}", told[0]);
+        // finished in place, under the same limit, as the recorder's stop does with its hold on the file (F7): it opens,
+        // its torn end kept apart
+        let said = finish_after_failure(&told[0], held, &path).expect("at its name");
+        assert!(said.contains(&told[0]) && said.contains(&path.display().to_string()), "{said}");
+        assert!(cast_mux::recover::ends_finished(&std::fs::File::open(&path).unwrap()), "finished");
+        assert!(std::fs::metadata(&path).unwrap().len() <= LIMIT);
+        let i = cast_mux::inspect::inspect_file(&path).unwrap();
+        assert!(i.video().is_some_and(|v| v.samples >= 60), "the first fragment's frames play: {i:?}");
+        assert!(dir.join(".recuperação").is_dir(), "the torn end is kept beside it");
     }
 
     /// Not published: neither the sound (a still screen) nor the end puts a replacement in the old one's place; ended

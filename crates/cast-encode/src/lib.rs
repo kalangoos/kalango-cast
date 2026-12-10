@@ -171,6 +171,23 @@ pub fn choose(caps: &[Capability], wanted: Option<EncoderKind>, codec: VideoCode
     }
 }
 
+/// Why [`choose`] found none, in words: with an encoder asked for, only that one's reason (F5: `--encoder openh264` also
+/// listed VA-API's); else every encoder's.
+pub fn why_none(caps: &[Capability], wanted: Option<EncoderKind>, codec: VideoCodec) -> String {
+    let why = |c: &Capability| match &c.reason {
+        Some(r) => format!("{}: {r}", c.kind.name()),
+        None if !c.codecs.contains(&codec) => {
+            cast_core::trf("{encoder}: does not encode {codec}", &[("encoder", c.kind.name().into()), ("codec", format!("{codec:?}"))])
+        }
+        None => c.kind.name().to_string(),
+    };
+    let listed: Vec<String> = match wanted {
+        Some(k) => caps.iter().filter(|c| c.kind == k).map(why).collect(),
+        None => caps.iter().filter(|c| c.reason.is_some()).map(why).collect(),
+    };
+    format!("{} ({})", cast_core::tr("No encoder available for this codec"), listed.join("; "))
+}
+
 /// Opens an encoder session. `gl` is the capture thread's GL context (required by NVENC; used by OpenH264 to read
 /// DMA-BUF frames back).
 pub fn open(kind: EncoderKind, settings: &Settings, gl: Option<GlContext>) -> Result<Box<dyn VideoEncoder>, EncodeError> {
@@ -208,5 +225,29 @@ mod tests {
         assert_eq!(choose(&caps, Some(EncoderKind::Openh264), VideoCodec::H264), Some(EncoderKind::Openh264));
         assert_eq!(choose(&caps, Some(EncoderKind::Vaapi), VideoCodec::H264), None);
         assert_eq!(choose(&caps, None, VideoCodec::Hevc), None, "nobody listed HEVC");
+    }
+
+    /// The encoder asked for is the one whose reason is said; with none asked, every one that has a reason (F5).
+    #[test]
+    fn why_none_names_the_asked_encoder_only() {
+        let cap = |kind, reason: Option<&str>| Capability {
+            kind,
+            available: reason.is_none(),
+            hardware: false,
+            codecs: vec![VideoCodec::H264],
+            device: String::new(),
+            reason: reason.map(str::to_string),
+        };
+        let caps =
+            vec![cap(EncoderKind::Nvenc, Some("no GPU")), cap(EncoderKind::Vaapi, Some("no driver")), cap(EncoderKind::Openh264, Some("wrong file"))];
+        let asked = why_none(&caps, Some(EncoderKind::Openh264), VideoCodec::H264);
+        assert!(asked.contains("openh264: wrong file") && !asked.contains("vaapi") && !asked.contains("nvenc"), "{asked}");
+        let any = why_none(&caps, None, VideoCodec::H264);
+        assert!(any.contains("nvenc: no GPU") && any.contains("vaapi: no driver") && any.contains("openh264: wrong file"), "{any}");
+        let h264_only = vec![cap(EncoderKind::Openh264, None)];
+        // (in the language of the system, as it is said)
+        let not_hevc = cast_core::trf("{encoder}: does not encode {codec}", &[("encoder", "openh264".into()), ("codec", "Hevc".into())]);
+        let said = why_none(&h264_only, Some(EncoderKind::Openh264), VideoCodec::Hevc);
+        assert!(said.contains(&not_hevc), "{said}");
     }
 }

@@ -860,6 +860,17 @@ impl Writer {
         self.time_goes_on(ns_to_ticks(now_ns, VIDEO_TIMESCALE))
     }
 
+    /// The recording is paused at `now_ns` (media time, which stands still until it resumes): what it wrote so far goes
+    /// to disk now as a fragment, the picture on screen lasting until the pause. A pause may last long, and nothing else
+    /// closes a fragment meanwhile: a crash during it lost what came after the last one (F21: 1.3 s of before the
+    /// pause). The first frame after the pause sets that picture's length for good ([`Writer::write_video`]). Called
+    /// again at the same pause, it writes nothing.
+    pub fn close_fragment(&mut self, now_ns: u64) -> io::Result<()> {
+        // (push_held_video ends the picture 200 ms before what it is given)
+        self.push_held_video(now_ns.saturating_add(200_000_000));
+        self.flush()
+    }
+
     /// [`Writer::tick`] with "now" in the picture's ticks.
     fn time_goes_on(&mut self, now: u64) -> io::Result<()> {
         let Some(vi) = self.video_index() else { return Ok(()) };

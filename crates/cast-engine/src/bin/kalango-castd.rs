@@ -92,6 +92,9 @@ fn main() {
     // our memory or environment through /proc or ptrace
     // SAFETY: prctl with PR_SET_DUMPABLE and a plain integer argument.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    // a file size limit (`ulimit -f`) makes a write past it fail with EFBIG, which stops the recording with what to do,
+    // instead of SIGXFSZ killing the service without a word (F7)
+    cast_core::no_death_by_file_size();
     // (for the tests: a teardown of ours, which the end must never run, as it must never run the libraries': round 38,
     // the end without `_exit` crashed now and then, and no test could tell it every time; this one says it by its code)
     if std::env::var_os("KALANGO_CASTD_TEARDOWN_PROBE").is_some() {

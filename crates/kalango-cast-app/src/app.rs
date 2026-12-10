@@ -240,7 +240,15 @@ struct UiState {
     /// The scenes' names as the recording started with them, in the order of `scene_index`.
     scene_names: Vec<String>,
     scene_index: Vec<Result<usize, String>>,
+    /// What the scene rows show now: they are made again only when it changes (F12: made again at every status, once a
+    /// second while recording, each time a few hundred kB more).
+    scene_rows: Option<SceneRows>,
 }
+
+/// What the scene rows show: the names, the layers of the thumbnails, why each is left out, which is on the air and
+/// next, the one selected, the safe one, whether scenes are recorded, and the profile.
+type SceneRows =
+    (Vec<String>, Vec<Vec<crate::scenes::SceneLayer>>, Vec<Option<String>>, Option<usize>, Option<usize>, usize, Option<String>, bool, Profile);
 
 struct App {
     model: RefCell<Model>,
@@ -492,6 +500,7 @@ fn build(application: &gtk::Application) {
             recording_no: 0,
             scene_names: Vec::new(),
             scene_index: Vec::new(),
+            scene_rows: None,
         }),
         anim: RefCell::new(Anim {
             dot: Spring::new(0.0, motion::ELASTIC),
@@ -2389,106 +2398,12 @@ impl App {
         };
         // the panic key's safe scene (a shield on its row; the row's menu, a right click, sets it)
         let safe = crate::settings::prefs().safe_scene_of(profile).map(str::to_string);
-        // the rows
-        while let Some(c) = self.w.scene_list.first_child() {
-            self.w.scene_list.remove(&c);
-        }
-        let mut first: Option<gtk::ToggleButton> = None;
-        for (i, name) in names.iter().enumerate() {
-            let row = hbox(10);
-            let thumb = gtk::DrawingArea::builder().content_width(64).content_height(36).valign(gtk::Align::Center).build();
-            thumb.add_css_class("scene-thumb");
-            let layers = layers_of.get(i).cloned().unwrap_or_default();
-            thumb.set_draw_func(move |_, cr, w, h| crate::scene_editor::draw_layers(cr, f64::from(w), f64::from(h), &layers, None, None));
-            row.append(&thumb);
-            let texts = vbox(2);
-            texts.set_valign(gtk::Align::Center);
-            let t = label(name, &["t12", "medium"]);
-            t.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            t.set_max_width_chars(1);
-            t.set_hexpand(true);
-            texts.append(&t);
-            let why_out = left_out.get(i).cloned().flatten();
-            let sub = if scenes_on && on_air == Some(i) {
-                label(tr("On air"), &["scene-air"])
-            } else if let Some(why) = &why_out {
-                // the scene Record would take cannot be recorded at all; another one is only left out
-                let text = if scenes_on {
-                    tr("Not in this recording")
-                } else if i == selected {
-                    tr("Cannot be recorded now")
-                } else {
-                    tr("Left out if recorded now")
-                };
-                let l = label(text, &["t11", "scene-out"]);
-                l.set_wrap(true);
-                l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-                l.set_lines(2);
-                l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                l.set_max_width_chars(1);
-                l.set_tooltip_text(Some(why));
-                l
-            } else if i < 9 {
-                label(&trf("Shortcut Alt+{n}", &[("n", (i + 1).to_string())]), &["t11", "muted"])
-            } else {
-                label("", &["t11", "muted"])
-            };
-            texts.append(&sub);
-            row.append(&texts);
-            let is_safe = safe.as_deref() == Some(name.as_str());
-            if is_safe {
-                let shield = crate::ui::widgets::icon("shield", 14, &["muted-fg"]);
-                shield.set_valign(gtk::Align::Center);
-                shield.set_tooltip_text(Some(tr("The safe scene: Ctrl+Shift+P puts it on the air and mutes the sound")));
-                row.append(&shield);
-            }
-            let b = gtk::ToggleButton::builder().child(&row).css_classes(["scene"]).build();
-            {
-                // a right click: make it the safe scene (or no longer)
-                let menu = gtk::GestureClick::builder().button(gtk::gdk::BUTTON_SECONDARY).build();
-                let (name, b2) = (name.clone(), b.clone());
-                menu.connect_pressed(move |g, _, _, _| {
-                    g.set_state(gtk::EventSequenceState::Claimed);
-                    let pop = gtk::Popover::new();
-                    pop.set_parent(&b2);
-                    pop.add_css_class("app-menu");
-                    let text = if is_safe { tr("No longer the safe scene") } else { tr("Use as the safe scene (panic key)") };
-                    let item = gtk::Button::builder().label(text).css_classes(["flat", "app-menu-item"]).build();
-                    let (pop2, name) = (pop.clone(), name.clone());
-                    item.connect_clicked(move |_| {
-                        pop2.popdown();
-                        let key = crate::scenes::profile_key(profile).to_string();
-                        crate::settings::change(|p| {
-                            if is_safe {
-                                p.safe_scene.remove(&key);
-                            } else {
-                                p.safe_scene.insert(key, name.clone());
-                            }
-                        });
-                    });
-                    pop.set_child(Some(&item));
-                    // gone with its row (the column is drawn again)
-                    pop.connect_closed(|p| p.unparent());
-                    pop.popup();
-                });
-                b.add_controller(menu);
-            }
-            b.set_tooltip_text(why_out.as_deref());
-            if let Some(f) = &first {
-                b.set_group(Some(f));
-            } else {
-                first = Some(b.clone());
-            }
-            // the scene on the air before recording; the one picked to go next while recording scenes
-            let on = if scenes_on { next.or(on_air) == Some(i) } else { selected == i };
-            b.set_active(on);
-            let app = self.clone();
-            b.connect_clicked(move |b| {
-                if b.is_active() {
-                    app.on_scene_clicked(i);
-                }
-            });
-            self.w.scene_list.append(&b);
+        // the rows, made again only when what they show changed
+        let rows: SceneRows = (names.clone(), layers_of.clone(), left_out.clone(), on_air, next, selected, safe.clone(), scenes_on, profile);
+        let unchanged = self.st.borrow().scene_rows.as_ref() == Some(&rows);
+        if !unchanged {
+            self.st.borrow_mut().scene_rows = Some(rows);
+            self.make_scene_rows(&names, &layers_of, &left_out, (on_air, next, selected), safe.as_deref(), scenes_on, profile);
         }
         self.render_scene_chips(&names, &left_out, scenes_on, on_air, next, selected);
         // the choices shown as they are
@@ -2582,6 +2497,123 @@ impl App {
         }
         // what the output says it records follows the scene on the air
         self.render_output();
+    }
+
+    /// The scene rows made again (one toggle per scene: its thumbnail, name, what it is, its menu).
+    #[allow(clippy::too_many_arguments)]
+    fn make_scene_rows(
+        self: &Rc<Self>,
+        names: &[String],
+        layers_of: &[Vec<crate::scenes::SceneLayer>],
+        left_out: &[Option<String>],
+        (on_air, next, selected): (Option<usize>, Option<usize>, usize),
+        safe: Option<&str>,
+        scenes_on: bool,
+        profile: Profile,
+    ) {
+        while let Some(c) = self.w.scene_list.first_child() {
+            self.w.scene_list.remove(&c);
+        }
+        let mut first: Option<gtk::ToggleButton> = None;
+        for (i, name) in names.iter().enumerate() {
+            let row = hbox(10);
+            let thumb = gtk::DrawingArea::builder().content_width(64).content_height(36).valign(gtk::Align::Center).build();
+            thumb.add_css_class("scene-thumb");
+            let layers = layers_of.get(i).cloned().unwrap_or_default();
+            thumb.set_draw_func(move |_, cr, w, h| crate::scene_editor::draw_layers(cr, f64::from(w), f64::from(h), &layers, None, None));
+            row.append(&thumb);
+            let texts = vbox(2);
+            texts.set_valign(gtk::Align::Center);
+            let t = label(name, &["t12", "medium"]);
+            t.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            t.set_max_width_chars(1);
+            t.set_hexpand(true);
+            texts.append(&t);
+            let why_out = left_out.get(i).cloned().flatten();
+            let sub = if scenes_on && on_air == Some(i) {
+                label(tr("On air"), &["scene-air"])
+            } else if let Some(why) = &why_out {
+                // the scene Record would take cannot be recorded at all; another one is only left out
+                let text = if scenes_on {
+                    tr("Not in this recording")
+                } else if i == selected {
+                    tr("Cannot be recorded now")
+                } else {
+                    tr("Left out if recorded now")
+                };
+                let l = label(text, &["t11", "scene-out"]);
+                l.set_wrap(true);
+                l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                l.set_lines(2);
+                l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                l.set_max_width_chars(1);
+                l.set_tooltip_text(Some(why));
+                l
+            } else if i < 9 {
+                label(&trf("Shortcut Alt+{n}", &[("n", (i + 1).to_string())]), &["t11", "muted"])
+            } else {
+                label("", &["t11", "muted"])
+            };
+            texts.append(&sub);
+            row.append(&texts);
+            let is_safe = safe == Some(name.as_str());
+            if is_safe {
+                let shield = crate::ui::widgets::icon("shield", 14, &["muted-fg"]);
+                shield.set_valign(gtk::Align::Center);
+                shield.set_tooltip_text(Some(tr("The safe scene: Ctrl+Shift+P puts it on the air and mutes the sound")));
+                row.append(&shield);
+            }
+            let b = gtk::ToggleButton::builder().child(&row).css_classes(["scene"]).build();
+            {
+                // a right click: make it the safe scene (or no longer)
+                let menu = gtk::GestureClick::builder().button(gtk::gdk::BUTTON_SECONDARY).build();
+                // (the button weakly: its own gesture holding it would keep it, and its row, alive for ever once the rows
+                // are made again: F12)
+                let (name, b2) = (name.to_string(), b.downgrade());
+                menu.connect_pressed(move |g, _, _, _| {
+                    let Some(b2) = b2.upgrade() else { return };
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    let pop = gtk::Popover::new();
+                    pop.set_parent(&b2);
+                    pop.add_css_class("app-menu");
+                    let text = if is_safe { tr("No longer the safe scene") } else { tr("Use as the safe scene (panic key)") };
+                    let item = gtk::Button::builder().label(text).css_classes(["flat", "app-menu-item"]).build();
+                    let (pop2, name) = (pop.clone(), name.clone());
+                    item.connect_clicked(move |_| {
+                        pop2.popdown();
+                        let key = crate::scenes::profile_key(profile).to_string();
+                        crate::settings::change(|p| {
+                            if is_safe {
+                                p.safe_scene.remove(&key);
+                            } else {
+                                p.safe_scene.insert(key, name.clone());
+                            }
+                        });
+                    });
+                    pop.set_child(Some(&item));
+                    // gone with its row (the column is drawn again)
+                    pop.connect_closed(|p| p.unparent());
+                    pop.popup();
+                });
+                b.add_controller(menu);
+            }
+            b.set_tooltip_text(why_out.as_deref());
+            if let Some(f) = &first {
+                b.set_group(Some(f));
+            } else {
+                first = Some(b.clone());
+            }
+            // the scene on the air before recording; the one picked to go next while recording scenes
+            let on = if scenes_on { next.or(on_air) == Some(i) } else { selected == i };
+            b.set_active(on);
+            let app = self.clone();
+            b.connect_clicked(move |b| {
+                if b.is_active() {
+                    app.on_scene_clicked(i);
+                }
+            });
+            self.w.scene_list.append(&b);
+        }
     }
 
     /// The scenes as chips in the narrow window's strip: the one on the air (a red dot), the next one (or, before
@@ -2906,6 +2938,8 @@ impl App {
         let silence = m.silence_text(now);
         let offer = m.offers_kill(now);
         let lost = m.lost_text();
+        // (a picture that stopped: found out now, not afterwards)
+        let stalled = m.stalled_text();
         // (a recording without the person's voice is an error, found out now, not afterwards)
         let mic = m.mic_text();
         // every banner there now, the first one first (the others under it: one never hides another)
@@ -2916,6 +2950,9 @@ impl App {
             all.push(Banner { text: why.clone(), error: true, done: false, close: None });
         }
         if let Some(t) = &lost {
+            all.push(Banner { text: t.clone(), error: false, done: false, close: None });
+        }
+        if let Some(t) = &stalled {
             all.push(Banner { text: t.clone(), error: false, done: false, close: None });
         }
         if let Some(t) = &mic {

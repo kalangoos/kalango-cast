@@ -48,6 +48,11 @@ pub struct Counters {
     pub fps_window: Mutex<(u64, u64, f64)>,
     /// When the last frame came (CLOCK_MONOTONIC ns; 0: none yet).
     pub last_frame_ns: AtomicU64,
+    /// The one source recorded (not a scene): when its capture last gave anything, a picture or an empty buffer (a
+    /// cursor that moved), and how many pictures it gave (CLOCK_MONOTONIC ns; 0: nothing yet). Never written by a
+    /// cover or a black picture of ours: what the source itself does ([`StalledSource`]).
+    pub source_seen_ns: AtomicU64,
+    pub source_pictures: AtomicU64,
 }
 
 impl Counters {
@@ -218,6 +223,9 @@ pub struct Status {
     /// A scene recording's sources whose capture ended (a window closed, a camera unplugged) and that were not captured
     /// again: the recording goes on without them (their layers are not drawn). Empty otherwise.
     pub lost_sources: Vec<crate::scene::LostSource>,
+    /// The sources on the air (the one recorded, or a scene's) that send nothing now: the recording keeps their last
+    /// picture. Empty otherwise.
+    pub stalled_sources: Vec<StalledSource>,
     /// A scene recording's sources whose background a layer on the air blurs, and how their person masks go (how many,
     /// how long one takes, how many a second). Empty otherwise.
     pub background_blur: Vec<crate::scene::BlurStatus>,
@@ -262,6 +270,44 @@ impl MicSignal {
     }
 }
 
+/// A source of the picture that sends nothing while the recording goes on (F1, F11: a screen turned off or locked, a
+/// window minimised, a capture the system stopped feeding; a 30 min recording kept 4 s of picture and nothing said it).
+/// The file keeps its last picture (or a black one when none came), and this is said at once, until pictures come again.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StalledSource {
+    pub source: cast_core::Source,
+    /// Seconds without anything from it (since its capture started, when nothing came at all).
+    pub still_s: u64,
+    /// It gave no picture at all since its capture started.
+    #[serde(skip_serializing_if = "is_false")]
+    pub never: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl StalledSource {
+    /// No picture at all this long after its capture started is said (a capture's first picture comes within a fraction
+    /// of a second).
+    pub const NEVER_NS: u64 = 3_000_000_000;
+    /// Nothing this long from a source that gave pictures is said. A screen that does not change sends nothing either (a
+    /// moved cursor does), so what is said leaves it open: only the person knows whether something should be moving.
+    pub const STILL_NS: u64 = 10_000_000_000;
+
+    /// At `now`, for `source`, captured since `since`, which last gave anything at `seen` (0: never) and gave
+    /// `pictures` pictures: None while it gives.
+    pub fn at(source: &cast_core::Source, now: u64, since: u64, seen: u64, pictures: u64) -> Option<StalledSource> {
+        let never = pictures == 0;
+        let still = now.saturating_sub(seen.max(since));
+        (still >= if never { Self::NEVER_NS } else { Self::STILL_NS }).then(|| StalledSource {
+            source: source.clone(),
+            still_s: still / 1_000_000_000,
+            never,
+        })
+    }
+}
+
 /// This process's CPU time (user + system), ns.
 pub fn cpu_time_ns() -> u64 {
     let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else { return 0 };
@@ -292,6 +338,26 @@ pub fn now_s(since_ns: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source with no picture at all is said after 3 s; one whose pictures stopped, after 10 s (a still screen sends
+    /// nothing either: shorter would be said of every pause in a talk); anything from it, even an empty buffer, counts.
+    #[test]
+    fn a_source_that_sends_nothing_is_said() {
+        let src = cast_core::Source::Monitor { connector: "DP-1".into() };
+        let s = 1_000_000_000_000u64;
+        assert_eq!(StalledSource::at(&src, s + 2_900_000_000, s, 0, 0), None, "its first picture may still come");
+        let never = StalledSource::at(&src, s + 3_500_000_000, s, 0, 0).unwrap();
+        assert!(never.never && never.still_s == 3, "{never:?}");
+        assert_eq!(StalledSource::at(&src, s + 9_000_000_000, s, s + 500_000_000, 40), None);
+        let still = StalledSource::at(&src, s + 30_500_000_000, s, s + 4_000_000_000, 120).unwrap();
+        assert!(!still.never && still.still_s == 26, "{still:?}");
+        // a cursor moved over a still screen a moment ago (an empty buffer): it is there
+        assert_eq!(StalledSource::at(&src, s + 30_500_000_000, s, s + 29_000_000_000, 120), None);
+        // said as the status says it
+        let json = serde_json::to_value(&never).unwrap();
+        assert_eq!(json["never"], true);
+        assert!(serde_json::to_value(&still).unwrap().get("never").is_none());
+    }
 
     #[test]
     fn a_poisoned_lock_still_gives_the_error() {

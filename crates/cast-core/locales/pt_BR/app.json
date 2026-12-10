@@ -1429,5 +1429,12 @@
   "{file} has no such sound track.": "{file} não tem essa faixa de som.",
   "Could not copy the sound {name} of {file}: {why}": "Não foi possível copiar o som {name} de {file}: {why}",
   "{w}×{h} · {encoder} · picture only, in its own ISO file": "{w}×{h} · {encoder} · só a imagem, no próprio arquivo ISO",
-  "On air · slow network": "No ar · rede lenta"
+  "On air · slow network": "No ar · rede lenta",
+  "{source} has sent no picture since the recording started, so it is not in the video. Check that it is still there: a screen on and unlocked, a window not minimised, a camera connected": "{source} não mandou nenhuma imagem desde o início da gravação, então não aparece no vídeo. Veja se continua lá: tela ligada e desbloqueada, janela não minimizada, câmera conectada",
+  "{sources} have sent no picture since the recording started, so they are not in the video. Check that they are still there: a screen on and unlocked, a window not minimised, a camera connected": "{sources} não mandaram nenhuma imagem desde o início da gravação, então não aparecem no vídeo. Veja se continuam lá: tela ligada e desbloqueada, janela não minimizada, câmera conectada",
+  "{source} has sent no new picture for {seconds} s: the recording keeps showing its last one. If something on it should be moving, its capture stopped (a screen turned off or locked, a window minimised): stop and record again": "{source} não manda imagem nova há {seconds} s: a gravação continua mostrando a última. Se algo nela devia estar se mexendo, a captura parou (tela desligada ou bloqueada, janela minimizada): pare e grave de novo",
+  "{sources} have sent no new picture for a while: the recording keeps showing their last ones. If something on them should be moving, their capture stopped (a screen turned off or locked, a window minimised): stop and record again": "{sources} não mandam imagem nova há algum tempo: a gravação continua mostrando as últimas. Se algo nelas devia estar se mexendo, a captura parou (tela desligada ou bloqueada, janela minimizada): pare e grave de novo",
+  "{source} sends pictures again": "{source} voltou a mandar imagens",
+  "{sources} send pictures again": "{sources} voltaram a mandar imagens",
+  "The microphone is back: what it captures is recorded again": "O microfone voltou: o que ele capta volta a ser gravado"
 }

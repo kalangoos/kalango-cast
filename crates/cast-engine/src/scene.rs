@@ -610,6 +610,9 @@ pub(crate) struct LayerShared {
     released: [Option<Fence>; 3],
     /// Frames its capture handed (a picture counts as one: it is there once read).
     frames: u64,
+    /// When its capture last gave anything, a picture or an empty buffer (a cursor that moved), or (nothing yet) when
+    /// it started (CLOCK_MONOTONIC ns): a source on the air that sends nothing is said ([`SceneCapture::stalled`]).
+    seen_ns: u64,
     /// A picture's pixels, until the compositor uploads them (into `bufs[0]`, then its `front` for good).
     picture: Option<cast_core::picture::Picture>,
     /// The captions' picture's words with it, until the compositor uploads it: the box of its pixels that are not clear
@@ -919,7 +922,7 @@ impl VideoSink for LayerSink {
         self.gl.forget_imports();
     }
 
-    fn frame(&mut self, frame: &VideoFrame, _received_ns: u64) -> Option<u64> {
+    fn frame(&mut self, frame: &VideoFrame, received_ns: u64) -> Option<u64> {
         let (src, w, h) = match self.gl.frame_texture(frame) {
             Ok(t) => t,
             Err(e) => {
@@ -960,6 +963,7 @@ impl VideoSink for LayerSink {
             s.bufs[idx] = Some(buf);
             s.front = Some(idx);
             s.frames += 1;
+            s.seen_ns = s.seen_ns.max(received_ns);
             s.ready.replace(fence)
         };
         // a frame the compositor never drew: its fence goes unwaited
@@ -974,6 +978,13 @@ impl VideoSink for LayerSink {
     /// on without this layer.
     fn failed(&mut self, why: &str) {
         lose_layer(&self.shared, &self.lost, &self.source, why);
+    }
+
+    /// An empty buffer (a cursor that moved over a still screen): the capture is alive.
+    fn skipped(&mut self) {
+        let now = monotonic_ns();
+        let mut s = lock(&self.shared);
+        s.seen_ns = s.seen_ns.max(now);
     }
 }
 
@@ -1544,6 +1555,29 @@ impl SceneCapture {
         }
     }
 
+    /// The sources a layer on the air shows that send nothing now (the compositor keeps drawing their last picture): a
+    /// screen, a window or a camera captured, never a picture or a media file, nor one lost (said apart).
+    pub fn stalled(&self, now_ns: u64) -> Vec<crate::stats::StalledSource> {
+        let program = lock(&self.program).clone();
+        let shared = lock(&self.shared).clone();
+        let mut out: Vec<crate::stats::StalledSource> = Vec::new();
+        let on_air = program.current.iter().chain(program.next.iter().flat_map(|(d, ..)| d.iter())).map(|(_, i)| *i);
+        for i in on_air {
+            let (Some(slot), Some(sh)) = (self.slots.get(i), shared.get(i)) else { continue };
+            if !matches!(slot.feed, Some(Feed::Capture(..))) || out.iter().any(|s| s.source == slot.source) {
+                continue;
+            }
+            let (seen, frames, gone) = {
+                let l = lock(sh);
+                (l.seen_ns, l.frames, l.lost || l.retired)
+            };
+            if let Some(s) = (!gone).then(|| crate::stats::StalledSource::at(&slot.source, now_ns, 0, seen, frames)).flatten() {
+                out.push(s);
+            }
+        }
+        out
+    }
+
     /// How the background blur of each source a layer on the air blurs goes.
     pub fn blur_status(&self) -> Vec<BlurStatus> {
         self.blurring
@@ -1746,6 +1780,8 @@ impl SceneCapture {
         }
         let (root, node, dmabuf, sink_shared) = (self.root, self.node.clone(), self.dmabuf.clone(), sh.clone());
         let (source, lost, covers) = (captured.clone(), self.lost.clone(), self.covers.clone());
+        // (its first picture is waited for from now)
+        lock(sh).seen_ns = monotonic_ns();
         let make_sink = move || {
             let gl = GlContext::new_shared(root, node).map_err(|e| e.0)?;
             let mut modifiers = gl.dmabuf_modifiers(fourcc::XRGB8888);

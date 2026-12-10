@@ -286,7 +286,8 @@
   "the secure connection with the server failed": "a conexão segura com o servidor falhou",
   "too many kept tails with this name": "pedaços guardados demais com este nome",
   "the file changed while it was set aside": "o arquivo mudou enquanto era posto de lado",
-  "no room on the disk to keep the torn end": "sem espaço no disco para guardar o fim rasgado",
+  "kalango-castd closed the connection without answering: it stopped (its log may say why)": "o kalango-castd fechou a conexão sem responder: ele parou (o log dele pode dizer por quê)",
+  "no room on the disk to keep the torn end: it needs {need} and {free} are free; free {missing} more and try again": "sem espaço no disco para guardar o fim rasgado: ele precisa de {need} e há {free} livres; libere mais {missing} e tente de novo",
   "the recording is still being written": "a gravação ainda está sendo escrita",
   "the recording is already finished": "a gravação já está terminada",
   "not an unfinished Kalango Cast recording": "não é uma gravação do Kalango Cast interrompida",
@@ -310,7 +311,7 @@
   "a part of the path is not a folder": "uma parte do caminho não é uma pasta",
   "it is a folder, not a file": "é uma pasta, não um arquivo",
   "the name is too long": "o nome é longo demais",
-  "the file is too large for this disk": "o arquivo é grande demais para este disco",
+  "the file reached the largest size allowed here (a limit of the disk, or one set for this program)": "o arquivo chegou ao maior tamanho permitido aqui (um limite do disco, ou um imposto a este programa)",
   "too many files are open": "há arquivos abertos demais",
   "there is not enough memory": "não há memória suficiente",
   "it took too long and was given up": "demorou demais e foi abandonado",
@@ -395,5 +396,13 @@
   "the connection to the server dropped": "a conexão com o servidor caiu",
   "the server closed the connection before taking the stream (a wrong stream key?)": "o servidor fechou a conexão antes de aceitar a transmissão (chave de transmissão errada?)",
   "{path} is a folder": "{path} é uma pasta",
-  "{path} is not a folder": "{path} não é uma pasta"
+  "{path} is not a folder": "{path} não é uma pasta",
+  "A source of the recording has sent no picture since its capture started: {source}": "Uma fonte da gravação não mandou nenhuma imagem desde que a captura dela começou: {source}",
+  "A source of the recording has sent nothing for {seconds} s (the recording keeps its last picture): {source}": "Uma fonte da gravação não manda nada há {seconds} s (a gravação mantém a última imagem dela): {source}",
+  "A source of the recording sends pictures again:": "Uma fonte da gravação voltou a mandar imagens:",
+  "A source that stops sending pictures is said only in the status": "Uma fonte que parar de mandar imagens só aparece no estado da gravação",
+  "{why}: the recording stopped there; what was recorded ({seconds} s) is finished and opens: {path}": "{why}: a gravação parou aí; o que foi gravado ({seconds} s) está finalizado e abre: {path}",
+  "The recording could not be finished in place": "Não deu para finalizar a gravação no lugar",
+  "The microphone gives nothing (unplugged, or gone): the recording goes on without the voice until it is back": "O microfone não dá nada (desconectado, ou sumiu): a gravação segue sem a voz até ele voltar",
+  "The microphone is back: what it captures comes again": "O microfone voltou: o que ele capta chega de novo"
 }

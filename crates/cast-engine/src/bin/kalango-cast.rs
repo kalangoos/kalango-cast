@@ -585,6 +585,8 @@ fn not_allowed(reply: &serde_json::Value) -> Option<&'static str> {
 }
 
 fn main() {
+    // (`recover` and the replay's clips write files: past a `ulimit -f`, told, not killed: F7)
+    cast_core::no_death_by_file_size();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
         say!("{}", help());
@@ -922,6 +924,14 @@ fn record<S: Service>(args: &[String], service: impl FnOnce(Option<PathBuf>) -> 
                     ("cpu", format!("{:.1}", num(&s["cpu_percent"]))),
                 ],
             ));
+            // a source that sends no picture: said at once, every status while it lasts (F1, F11)
+            for line in stalled_lines(&s["stalled_sources"], true) {
+                con.say(line);
+            }
+            // a microphone that gives nothing (unplugged, gone; not muted, not paused): F26
+            if s["captures_mic"] == true && s["mic_signal"] == "nothing" && s["muted_mic"] != true && s["paused"] != true {
+                con.say(tr("WARNING: the microphone gives nothing (unplugged, or gone): the recording has no voice until it is back"));
+            }
         }
     }
     let reply = bounded(&svc, "record.stop", json!({}), STOP_WAIT);
@@ -953,6 +963,33 @@ fn fragments_text(n: f64) -> String {
     } else {
         trf("{n} fragments", &[("n", n.to_string())])
     }
+}
+
+/// What the terminal says of each source on the air that sends no picture (`list`: the status's `stalled_sources`; those
+/// that never sent one only with `never_too`).
+fn stalled_lines(list: &Value, never_too: bool) -> Vec<String> {
+    let source = |v: &Value| match (v["kind"].as_str(), v["connector"].as_str(), v["id"].as_u64(), v["node"].as_str()) {
+        (Some("window"), _, Some(id), _) => trf("window {id}", &[("id", id.to_string())]),
+        (Some("camera"), _, _, Some(node)) => trf("camera {name}", &[("name", cast_core::text::escape_unsafe(node))]),
+        (_, Some(c), _, _) => trf("screen {name}", &[("name", cast_core::text::escape_unsafe(c))]),
+        _ => tr("a source").to_string(),
+    };
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| never_too || l["never"] != true)
+        .map(|l| {
+            let what = source(&l["source"]);
+            if l["never"] == true {
+                trf("WARNING: {source} has sent no picture since the recording started: it is not in the video", &[("source", what)])
+            } else {
+                trf(
+                    "WARNING: {source} has sent nothing for {seconds} s: the recording keeps its last picture (a screen off or locked, a window minimised, a capture that stopped)",
+                    &[("source", what), ("seconds", l["still_s"].as_u64().unwrap_or(0).to_string())],
+                )
+            }
+        })
+        .collect()
 }
 
 /// The recording ended under this process (`s`, the service's status): a failure is said with where what was
@@ -1020,7 +1057,7 @@ fn finish<S: Service>(con: &mut Console, svc: &Arc<S>, a: &RecordArgs, out: &Pat
             "audio": audio,
             "status": st,
         }));
-        return 0;
+        return no_picture_at_all(con, st);
     }
     con.say(trf(
         "Done: {path} · {dur} s · {frames} · {dropped} · {mb} MB · {frags} · encode {enc} ms (max {encmax}) · latency {lat} ms (max {latmax}) · CPU {cpu} % · RSS {rss} MB",
@@ -1044,7 +1081,20 @@ fn finish<S: Service>(con: &mut Console, svc: &Arc<S>, a: &RecordArgs, out: &Pat
             con.say(format_args!("  {} · {} × 20 ms · {:.2}–{:.2} s", a.name, a.samples, a.start_s(), a.end_s()));
         }
     }
-    0
+    // a picture that stopped before the end: said with the summary
+    for line in stalled_lines(&st["stalled_sources"], false) {
+        con.say(line);
+    }
+    no_picture_at_all(con, st)
+}
+
+/// The source recorded never sent a picture (`st`, the final status): the file opens, but black; the recording failed
+/// at what it was for, and says so with exit code 1 (F1: "Done … 0 frames", exit code 0, a file no player opened).
+fn no_picture_at_all(con: &mut Console, st: &Value) -> i32 {
+    match st["stalled_sources"].as_array().and_then(|l| l.iter().find(|s| s["never"] == true)) {
+        Some(_) => con.failed(tr("The source sent no picture during the whole recording: the video is black (only the sound, if any, is in it)")),
+        None => 0,
+    }
 }
 
 #[cfg(test)]

@@ -259,6 +259,105 @@ struct MicGraph {
     sources: Vec<u32>,
     /// The links: (its id, the node it comes from, the node it goes to).
     links: Vec<(u32, u32, u32)>,
+    /// The microphones the person named, each followed so it comes back by itself ([`NamedMic`]).
+    named: Vec<NamedMic>,
+    /// The microphones' nodes, each with its order of coming (`seq`: the last one's), the devices and the clients: what
+    /// tells a named microphone back from a program's node in its name ([`mic_back`]).
+    mic_nodes: Vec<(u64, MicNode)>,
+    seq: u64,
+    cards: Vec<CardFacts>,
+    clients: Vec<ClientFacts>,
+}
+
+/// A microphone the person named. Its capture names that very node (`target.object`, never moved to another one), so
+/// once it is unplugged nothing comes, and plugged back it is a new node the session manager never links to it (F26:
+/// the rest of the recording silent, the microphone back all along). A node that is that microphone back
+/// ([`mic_back`]: decided only on what no program can forge) is linked to the capture here, by us; and again each time
+/// it comes back. One that cannot be told apart from a program's node is never linked: the warning stays.
+struct NamedMic {
+    /// Its capture's index, and what the capture names (a serial, or a node's name).
+    index: usize,
+    target: String,
+    /// The node it named (seen once, to know it again).
+    was: Option<WasMic>,
+    /// The node it named left the graph: only nodes that came after (their order, in `MicGraph::seq`) can be it back.
+    gone: Option<u64>,
+    /// The node it came back as (ours to link), and the links we made from it.
+    back: Option<u32>,
+    links: Vec<(u32, u32, pw::link::Link)>,
+    /// Nodes in its name that were not taken for it (said once each).
+    refused: Vec<u32>,
+}
+
+/// The node a named microphone named: the node, and the card it is on (once known; only for a sound card's node, see
+/// [`card_of`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasMic {
+    pub node: MicNode,
+    pub card: Option<String>,
+}
+
+/// A microphone's node (a source): its id, its name, and what the server says of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MicNode {
+    pub id: u32,
+    pub name: String,
+    pub facts: NodeFacts,
+}
+
+/// A sound device of the registry and the card it is: its `device.name` (or, with none, its `api.alsa.path`), as the
+/// one that made it set it (asked only of a device of the session manager's: [`card_of`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardFacts {
+    pub device: DeviceFacts,
+    pub card: Option<String>,
+}
+
+/// The card a node is on, only when the node is a sound card's ([`device_backed`]: it and its device made by the session
+/// manager, `trusted`); none for any other node (a program's, a virtual one), whatever it says of itself.
+pub fn card_of<'a>(node: NodeFacts, cards: &'a [CardFacts], trusted: &[u32]) -> Option<&'a str> {
+    let c = cards.iter().find(|c| Some(c.device.id) == node.device_id)?;
+    device_backed(node, std::slice::from_ref(&c.device), trusted).then_some(c.card.as_deref()).flatten()
+}
+
+/// Whether `node`, come after the node a named microphone named left (see `MicGraph::settle`), is it back (`was`):
+/// another node with its name, a sound card's ([`card_of`]: made by the session manager, as its device) and on the very card it was on. Nothing
+/// a program sets decides it: a program can make a node with the name, and say any device is behind it, but not be the
+/// session manager nor make the card's device. A microphone that was not a sound card's (a virtual one, a program's) is
+/// never known again.
+pub fn mic_back(was: &WasMic, node: &MicNode, cards: &[CardFacts], trusted: &[u32]) -> bool {
+    let Some(card) = was.card.as_deref() else { return false };
+    node.id != was.node.id && node.name == was.node.name && card_of(node.facts, cards, trusted) == Some(card)
+}
+
+impl NamedMic {
+    fn new(index: usize, target: String) -> NamedMic {
+        NamedMic { index, target, was: None, gone: None, back: None, links: Vec::new(), refused: Vec::new() }
+    }
+
+    /// Links the node it came back as to the capture (`capture`: its stream's node), by channel; what is linked already
+    /// stays as it is.
+    fn link(&mut self, capture: u32, ports: &[PortFacts], core: &pw::core::CoreRc) {
+        let Some(from) = self.back else { return };
+        let ins: Vec<(u32, String)> = ports.iter().filter(|p| p.node == capture && !p.output).map(|p| (p.id, p.channel.clone())).collect();
+        let outs: Vec<(u32, String)> = ports.iter().filter(|p| p.node == from && p.output).map(|p| (p.id, p.channel.clone())).collect();
+        for (out, inp) in port_pairs(&outs, &ins) {
+            if self.links.iter().any(|(o, i, _)| *o == out && *i == inp) {
+                continue;
+            }
+            let props = pw::properties::properties! {
+                "link.output.node" => from.to_string(),
+                "link.output.port" => out.to_string(),
+                "link.input.node" => capture.to_string(),
+                "link.input.port" => inp.to_string(),
+                "object.linger" => "false",
+            };
+            match core.create_object::<pw::link::Link>("link-factory", &props) {
+                Ok(l) => self.links.push((out, inp, l)),
+                Err(e) => eprintln!("kalango-cast: {}: {e}", cast_core::tr("The microphone that came back could not be linked")),
+            }
+        }
+    }
 }
 
 impl MicGraph {
@@ -277,10 +376,100 @@ impl MicGraph {
         }
     }
 
+    /// A node of `media.class` `class` came, its serial `serial`: a microphone's (a source) is kept, and the one a named
+    /// microphone names is known as it.
+    fn mic_node(&mut self, class: &str, node: MicNode, serial: Option<&str>) {
+        if device_kind(class) != Some(false) {
+            return;
+        }
+        for m in self.named.iter_mut().filter(|m| m.was.is_none()) {
+            if serial == Some(m.target.as_str()) || node.name == m.target {
+                m.was = Some(WasMic { node: node.clone(), card: None });
+            }
+        }
+        self.seq += 1;
+        self.mic_nodes.push((self.seq, node));
+    }
+
+    /// A device came (`card`: what it calls itself).
+    fn device(&mut self, device: CardFacts) {
+        self.cards.push(device);
+    }
+
+    /// A client came.
+    fn client(&mut self, client: ClientFacts) {
+        self.clients.push(client);
+    }
+
     /// Something left the graph.
     fn removed(&mut self, id: u32) {
         self.sources.retain(|n| *n != id);
         self.links.retain(|(l, _, _)| *l != id);
+        self.mic_nodes.retain(|(_, n)| n.id != id);
+        self.cards.retain(|c| c.device.id != id);
+        self.clients.retain(|c| c.id != id);
+        for m in &mut self.named {
+            if m.back == Some(id) {
+                m.back = None;
+                m.links.clear();
+            }
+            if m.gone.is_none() && m.was.as_ref().is_some_and(|w| w.node.id == id) {
+                m.gone = Some(self.seq);
+            }
+        }
+    }
+
+    /// Learns the card of each named microphone's node while it is there, and takes a node that is one gone back
+    /// ([`mic_back`]); `is_manager`: whether a process is the session manager ([`session_manager`]). Whether one was
+    /// taken now (its ports are to be linked).
+    fn settle(&mut self, is_manager: impl Fn(u32) -> bool) -> bool {
+        let learning = |m: &NamedMic| m.gone.is_none() && m.was.as_ref().is_some_and(|w| w.card.is_none());
+        let looking = |m: &NamedMic| m.gone.is_some() && m.back.is_none() && m.was.is_some();
+        if !self.named.iter().any(|m| learning(m) || looking(m)) {
+            return false;
+        }
+        let devices: Vec<DeviceFacts> = self.cards.iter().map(|c| c.device).collect();
+        let trusted = session_manager(&self.clients, &devices, is_manager);
+        let mut taken = false;
+        for m in &mut self.named {
+            let Some(was) = &mut m.was else { continue };
+            let Some(gone) = m.gone else {
+                if was.card.is_none() {
+                    was.card = card_of(was.node.facts, &self.cards, &trusted).map(str::to_string);
+                }
+                continue;
+            };
+            if m.back.is_some() {
+                continue;
+            }
+            for (_, node) in self.mic_nodes.iter().filter(|(seq, n)| *seq > gone && n.name == was.node.name) {
+                if mic_back(was, node, &self.cards, &trusted) {
+                    eprintln!("kalango-cast: {} {}", cast_core::tr("The microphone is back, it goes on being recorded:"), node.name);
+                    m.back = Some(node.id);
+                    taken = true;
+                    break;
+                }
+                if !m.refused.contains(&node.id) {
+                    m.refused.push(node.id);
+                    eprintln!(
+                        "kalango-cast: {} {}",
+                        cast_core::tr("A microphone in its name came, but nothing says it is the same card's (a program could make one): not recorded, the warning stays:"),
+                        node.name
+                    );
+                }
+            }
+        }
+        taken
+    }
+
+    /// Links each named microphone that came back to its capture (as their ports come).
+    fn link_back(&mut self, ports: &[PortFacts], core: &pw::core::CoreRc) {
+        let captures = self.captures.clone();
+        for m in &mut self.named {
+            if let Some(node) = captures.iter().find(|(i, _)| *i == m.index).and_then(|(_, n)| *n) {
+                m.link(node, ports, core);
+            }
+        }
     }
 }
 
@@ -639,7 +828,11 @@ fn run(
         let (name, target_name, capture_sink) = match &target {
             AudioTarget::Desktop { sink } => ("kalango-cast-desktop", sink.clone(), true),
             AudioTarget::Mic { source } => {
-                mics.borrow_mut().captures.push((index, None));
+                let mut m = mics.borrow_mut();
+                m.captures.push((index, None));
+                if let Some(target) = source {
+                    m.named.push(NamedMic::new(index, target.clone()));
+                }
                 ("kalango-cast-mic", source.clone(), false)
             }
             AudioTarget::App { app } => {
@@ -735,15 +928,39 @@ fn run(
             .add_listener_local()
             .global(move |g| {
                 let Some(props) = g.props else { return };
+                let id_of = |k: &str| props.get(k).and_then(|v| v.parse::<u32>().ok());
+                let named = !mics.borrow().named.is_empty();
                 match (&g.type_, props.get("media.class")) {
-                    (pw::types::ObjectType::Node, Some(class)) => mics.borrow_mut().node(g.id, class),
+                    (pw::types::ObjectType::Node, Some(class)) => {
+                        let mut m = mics.borrow_mut();
+                        m.node(g.id, class);
+                        if let (true, Some(name)) = (named, props.get("node.name")) {
+                            let facts = NodeFacts { device_id: id_of("device.id"), client_id: id_of("client.id") };
+                            m.mic_node(class, MicNode { id: g.id, name: name.to_string(), facts }, props.get("object.serial"));
+                        }
+                    }
                     (pw::types::ObjectType::Link, _) => {
                         let node = |k| props.get(k).and_then(|n| n.parse().ok());
                         if let (Some(from), Some(to)) = (node("link.output.node"), node("link.input.node")) {
                             mics.borrow_mut().links.push((g.id, from, to));
                         }
                     }
+                    // (what tells a named microphone back from a program's node in its name, as in `list_devices`)
+                    (pw::types::ObjectType::Device, class) if named => {
+                        let sound = class == Some("Audio/Device") && matches!(props.get("device.api"), Some("alsa" | "bluez5"));
+                        let card = props.get("device.name").or_else(|| props.get("api.alsa.path")).map(str::to_string);
+                        mics.borrow_mut().device(CardFacts { device: DeviceFacts { id: g.id, client_id: id_of("client.id"), sound }, card });
+                    }
+                    (pw::types::ObjectType::Client, _) if named => mics.borrow_mut().client(ClientFacts {
+                        id: g.id,
+                        pid: id_of("pipewire.sec.pid"),
+                        unrestricted: props.get("pipewire.access") == Some("unrestricted"),
+                    }),
                     _ => {}
+                }
+                let changes = matches!(g.type_, pw::types::ObjectType::Node | pw::types::ObjectType::Device | pw::types::ObjectType::Client);
+                if named && changes && mics.borrow_mut().settle(system_manager) {
+                    mics.borrow_mut().link_back(&graph.borrow().ports, &core);
                 }
                 let mut gr = graph.borrow_mut();
                 match g.type_ {
@@ -761,6 +978,8 @@ fn run(
                         };
                         let channel = props.get("audio.channel").unwrap_or_default().to_string();
                         gr.ports.push(PortFacts { id: g.id, node, output: dir == "out", channel });
+                        // (a named microphone back: its ports linked to its capture as they come)
+                        mics.borrow_mut().link_back(&gr.ports, &core);
                     }
                     _ => return,
                 }
@@ -971,6 +1190,129 @@ mod tests {
 
     /// A named device is that device only: the session manager is told not to move the stream to another one (the
     /// default) when it is missing; the defaults name none.
+    /// A named microphone unplugged and plugged back is a new node: taken for it (and linked to its capture: F26) only
+    /// when the node it named is gone and the new one is the session manager's, on a device of the session manager's on
+    /// the very same card. A node a program forges (the name, a device it says is behind it, a device it made itself on
+    /// the card's name, another card's) is never taken, nor any node while the first is there, nor anything for a
+    /// microphone that was no sound card's.
+    #[test]
+    fn a_named_microphone_back_is_only_its_own_card_s() {
+        const WP: u32 = 100;
+        const NAME: &str = "alsa_input.usb-Headset-00.mono-fallback";
+        const USB: &str = "alsa_card.usb-Headset-00";
+        let is_manager = |pid: u32| pid == WP;
+        let client = |id, pid, unrestricted| ClientFacts { id, pid: Some(pid), unrestricted };
+        let card =
+            |id, client: u32, name: &str| CardFacts { device: DeviceFacts { id, client_id: Some(client), sound: true }, card: Some(name.into()) };
+        let node = |id, name: &str, device: Option<u32>, client: u32| MicNode {
+            id,
+            name: name.into(),
+            facts: NodeFacts { device_id: device, client_id: Some(client) },
+        };
+        // the session manager (client 3), a program of the person's (7, unsandboxed), a sandboxed one (8); the
+        // microphone named by its serial "77": node 50 on the headset's card (device 10)
+        let start = |original: MicNode| {
+            let mut g = MicGraph::default();
+            g.named.push(NamedMic::new(0, "77".into()));
+            g.client(client(3, WP, true));
+            g.client(client(7, 200, true));
+            g.client(client(8, 300, false));
+            g.device(card(10, 3, USB));
+            g.mic_node("Audio/Source", original, Some("77"));
+            assert!(!g.settle(is_manager));
+            g
+        };
+        let unplugged = |g: &mut MicGraph| {
+            g.removed(50);
+            g.removed(10);
+            assert!(!g.settle(is_manager));
+        };
+        let back = |g: &MicGraph| g.named[0].back;
+        let usb = node(50, NAME, Some(10), 3);
+
+        let mut g = start(usb.clone());
+        assert_eq!(g.named[0].was.as_ref().and_then(|w| w.card.as_deref()), Some(USB), "its card, learnt while it is there");
+        // the same card's node while the first is still there: not it back
+        g.device(card(12, 3, USB));
+        g.mic_node("Audio/Source", node(60, NAME, Some(12), 3), None);
+        assert!(!g.settle(is_manager));
+        // nor once the first left: it came before
+        unplugged(&mut g);
+        assert_eq!(back(&g), None);
+
+        // forged, each after the microphone left: never taken
+        let forged: [(&str, Vec<CardFacts>, MicNode); 6] = [
+            ("the name, the gone device said behind it", vec![], node(61, NAME, Some(10), 7)),
+            ("the name, no device", vec![], node(61, NAME, None, 7)),
+            ("the name, the card's device of the session manager said behind it", vec![card(12, 3, USB)], node(61, NAME, Some(12), 7)),
+            ("the name, from a sandboxed program", vec![card(12, 3, USB)], node(61, NAME, Some(12), 8)),
+            ("a device of its own on the card's name", vec![card(12, 7, USB)], node(61, NAME, Some(12), 7)),
+            ("the session manager's, on another card", vec![card(12, 3, "alsa_card.pci-0000_00_1f.3")], node(61, NAME, Some(12), 3)),
+        ];
+        for (what, cards, forged) in forged {
+            let mut g = start(usb.clone());
+            unplugged(&mut g);
+            for c in cards {
+                g.device(c);
+            }
+            g.mic_node("Audio/Source", forged, None);
+            assert!(!g.settle(is_manager), "{what}");
+            assert_eq!(back(&g), None, "{what}");
+            assert_eq!(g.named[0].refused, [61], "said: {what}");
+        }
+        // with a program making sound cards, nothing is told apart: not even the true one is taken
+        let mut g = start(usb.clone());
+        unplugged(&mut g);
+        g.device(card(13, 7, "alsa_card.usb-Other"));
+        g.device(card(12, 3, USB));
+        g.mic_node("Audio/Source", node(61, NAME, Some(12), 3), None);
+        assert_eq!(back(&g), None);
+        // another name on the card, a sink in its name: not looked at
+        let mut g = start(usb.clone());
+        unplugged(&mut g);
+        g.device(card(12, 3, USB));
+        g.mic_node("Audio/Source", node(61, "alsa_input.usb-Headset-00.analog-stereo", Some(12), 3), None);
+        g.mic_node("Audio/Sink", node(62, NAME, Some(12), 3), None);
+        assert!(!g.settle(is_manager));
+        assert!(g.named[0].refused.is_empty());
+
+        // the microphone back: its card again, the session manager's node in its name: taken; and each time again
+        let mut g = start(usb.clone());
+        unplugged(&mut g);
+        g.device(card(12, 3, USB));
+        g.mic_node("Audio/Source", node(61, NAME, Some(12), 3), None);
+        assert!(g.settle(is_manager));
+        assert_eq!(back(&g), Some(61));
+        assert!(!g.settle(is_manager), "taken once");
+        g.removed(61);
+        g.removed(12);
+        assert_eq!(back(&g), None);
+        g.device(card(14, 3, USB));
+        g.mic_node("Audio/Source", node(63, NAME, Some(14), 3), None);
+        assert!(g.settle(is_manager));
+        assert_eq!(back(&g), Some(63));
+
+        // the device came after the node it named (the registry's order): its card is learnt all the same
+        let mut g = MicGraph::default();
+        g.named.push(NamedMic::new(0, "77".into()));
+        g.mic_node("Audio/Source", usb.clone(), Some("77"));
+        g.client(client(3, WP, true));
+        assert!(!g.settle(is_manager));
+        g.device(card(10, 3, USB));
+        assert!(!g.settle(is_manager));
+        assert_eq!(g.named[0].was.as_ref().and_then(|w| w.card.as_deref()), Some(USB));
+
+        // a microphone that was no sound card's (a virtual one, a program's): never known again, the same node or not
+        let mut g = start(node(50, "lab-vmic", None, 7));
+        unplugged(&mut g);
+        g.mic_node("Audio/Source/Virtual", node(61, "lab-vmic", None, 7), None);
+        g.device(card(12, 3, USB));
+        g.mic_node("Audio/Source", node(62, "lab-vmic", Some(12), 3), None);
+        assert!(!g.settle(is_manager));
+        assert_eq!(back(&g), None);
+        assert_eq!(g.named[0].refused, [61, 62]);
+    }
+
     #[test]
     fn a_named_device_never_falls_back_to_another() {
         assert!(target_props(None).is_empty());
