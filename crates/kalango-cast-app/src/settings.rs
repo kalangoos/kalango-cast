@@ -706,7 +706,7 @@ pub fn page(d: PageDeps) -> gtk::Box {
         let window = d.window.clone();
         folder.connect_clicked(move |_| {
             let dir = glib::user_config_dir().join("kalango");
-            gtk::FileLauncher::new(Some(&gio::File::for_path(&dir))).launch(Some(&window), gio::Cancellable::NONE, |_| {});
+            crate::dialogs::reveal(window.upcast_ref(), crate::dialogs::Reveal::Folder(dir));
         });
         links.append(&row(
             tr("Who may record without asking"),

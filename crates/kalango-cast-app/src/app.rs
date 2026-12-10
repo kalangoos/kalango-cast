@@ -764,7 +764,7 @@ impl App {
             Act::Hide(on) => crate::privacy::hide_now(*on).map(|()| String::new()),
             Act::Folder => {
                 let dir = w.out_folder.borrow().clone();
-                gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(&dir))).launch(Some(&w.window), gtk::gio::Cancellable::NONE, |_| {});
+                crate::dialogs::reveal(w.window.upcast_ref(), crate::dialogs::Reveal::Folder(dir));
                 Ok(String::new())
             }
         }

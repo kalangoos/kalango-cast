@@ -240,9 +240,296 @@ pub fn about(parent: &gtk::Window) {
     show(&w, &root);
 }
 
+/// What showing a folder is asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reveal {
+    /// The folder itself.
+    Folder(std::path::PathBuf),
+    /// The folder a file is in (the file picked out where the file manager can).
+    FileIn(std::path::PathBuf),
+}
+
+impl Reveal {
+    /// The folder that is shown.
+    fn folder(&self) -> std::path::PathBuf {
+        match self {
+            Reveal::Folder(p) => p.clone(),
+            Reveal::FileIn(p) => p.parent().map_or_else(|| p.clone(), std::path::Path::to_path_buf),
+        }
+    }
+}
+
+/// A program tried after the desktop's portal: its name (looked for on the PATH) and what goes before the folder.
+#[derive(Clone, Copy, Debug)]
+struct Opener {
+    program: &'static str,
+    before: &'static [&'static str],
+}
+
+/// After the portal, in order: `gio open`, then `xdg-open`.
+const OPENERS: [Opener; 2] = [Opener { program: "gio", before: &["open"] }, Opener { program: "xdg-open", before: &[] }];
+
+/// How long an opener is waited for: one still running by then is showing the folder (some stay until it is closed).
+const OPENER_WAIT: Duration = Duration::from_secs(8);
+
+/// Shows `what` in the person's file manager: by the desktop's portal (GTK's file launcher); else `gio open`, else
+/// `xdg-open` (off the GTK thread); when none could, a message over `parent` says where it is, with "Copy path". Never
+/// silent; the person dismissing the portal's own choice is their answer (nothing else is tried).
+pub fn reveal(parent: &gtk::Window, what: Reveal) {
+    let file = gio::File::for_path(match &what {
+        Reveal::Folder(p) | Reveal::FileIn(p) => p,
+    });
+    let launcher = gtk::FileLauncher::new(Some(&file));
+    let weak = parent.downgrade();
+    let asked = what.clone();
+    let done = move |r: Result<(), glib::Error>| {
+        let Err(e) = r else { return };
+        if e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled) || e.matches(gio::IOErrorEnum::Cancelled) {
+            return;
+        }
+        let portal = e.message().to_string();
+        let folder = asked.folder();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(open_with(&OPENERS, std::ffi::OsStr::new(""), &folder, OPENER_WAIT));
+        });
+        let (weak, asked) = (weak.clone(), asked.clone());
+        glib::spawn_future_local(async move {
+            if let Ok(Err(tried)) = rx.recv().await {
+                if let Some(parent) = weak.upgrade() {
+                    could_not_open(&parent, &asked, &format!("{portal}; {tried}"));
+                }
+            }
+        });
+    };
+    match what {
+        Reveal::FileIn(_) => launcher.open_containing_folder(Some(parent), gio::Cancellable::NONE, done),
+        Reveal::Folder(_) => launcher.launch(Some(parent), gio::Cancellable::NONE, done),
+    }
+}
+
+/// Runs each of `openers` on `folder` until one does (`dir`, when not empty, is where they are looked for instead of the
+/// PATH: the tests' own): one that ends well, or is still running after `wait`, did. Otherwise what each said.
+fn open_with(openers: &[Opener], dir: &std::ffi::OsStr, folder: &std::path::Path, wait: Duration) -> Result<(), String> {
+    use std::process::Stdio;
+    let mut said = Vec::new();
+    for o in openers {
+        let program = if dir.is_empty() { std::path::PathBuf::from(o.program) } else { std::path::Path::new(dir).join(o.program) };
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(o.before).arg(folder).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = match cast_core::fork::spawn(crate::captions::closing_inherited(&mut cmd)) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                said.push(format!("{}: {}", o.program, tr("not installed")));
+                continue;
+            }
+            Err(e) => {
+                said.push(format!("{}: {e}", o.program));
+                continue;
+            }
+        };
+        let end = std::time::Instant::now() + wait;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) if st.success() => return Ok(()),
+                Ok(Some(st)) => {
+                    said.push(format!("{}: {st}", o.program));
+                    break;
+                }
+                Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+                // still running: it is showing the folder (it is reaped when it ends)
+                Ok(None) => {
+                    std::thread::spawn(move || child.wait());
+                    return Ok(());
+                }
+                Err(e) => {
+                    said.push(format!("{}: {e}", o.program));
+                    break;
+                }
+            }
+        }
+    }
+    Err(said.join("; "))
+}
+
+/// Says over `parent` that nothing could show `what` (`why`), where it is, and offers to copy its path.
+fn could_not_open(parent: &gtk::Window, what: &Reveal, why: &str) {
+    let path = match what {
+        Reveal::Folder(p) | Reveal::FileIn(p) => p.display().to_string(),
+    };
+    let w = window(Some(parent), tr("The folder could not be opened"), 520, -1);
+    w.set_widget_name("reveal-failed");
+    let root = vbox(0);
+    root.append(&header(tr("The folder could not be opened"), Some(&close_button(&w))));
+    root.append(&line());
+    let body = vbox(10);
+    body.add_css_class("approve-body");
+    let text = label(
+        &cast_core::trf(
+            "Nothing here could open it (the desktop's portal, gio and xdg-open were tried: {why}). It is here:",
+            &[("why", cast_core::text::escape_unsafe(why))],
+        ),
+        &["t12", "text2"],
+    );
+    text.set_wrap(true);
+    text.set_xalign(0.0);
+    body.append(&text);
+    let place = label(&path, &["t12", "medium", "mono"]);
+    place.set_widget_name("reveal-path");
+    place.set_selectable(true);
+    place.set_wrap(true);
+    place.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    place.set_xalign(0.0);
+    body.append(&place);
+    let actions = hbox(8);
+    actions.set_halign(gtk::Align::End);
+    let copy = gtk::Button::builder().label(tr("Copy path")).css_classes(["after-btn", "primary"]).name("reveal-copy").build();
+    {
+        let path = path.clone();
+        copy.connect_clicked(move |b| {
+            b.clipboard().set_text(&path);
+            b.set_label(tr("Path copied"));
+        });
+    }
+    let close_b = gtk::Button::builder().label(tr("Close")).css_classes(["after-btn"]).build();
+    {
+        let w = w.downgrade();
+        close_b.connect_clicked(move |_| {
+            if let Some(w) = w.upgrade() {
+                w.close();
+            }
+        });
+    }
+    actions.append(&close_b);
+    actions.append(&copy);
+    body.append(&actions);
+    root.append(&body);
+    let closed = Rc::new(Cell::new(false));
+    w.connect_close_request(move |w| {
+        if !closed.replace(true) {
+            close(w);
+        }
+        glib::Propagation::Stop
+    });
+    show(&w, &root);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Showing a folder falls back in order (gio, then xdg-open) and says what each did: one that is not there, or ends
+    /// badly, is passed over; one that ends well, or keeps running (it shows the folder), stops it there; none of them
+    /// is an error with every reason.
+    #[test]
+    fn showing_a_folder_tries_each_way_in_turn_and_says_why_none_did() {
+        let dir = cast_core::testing::path("reveal-openers");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let script = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n{body}\n", log.display())).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let folder = std::path::Path::new("/some/where");
+        let tried = |o: &[Opener]| {
+            let _ = std::fs::remove_file(&log);
+            let r = open_with(o, dir.as_os_str(), folder, Duration::from_millis(300));
+            (r, std::fs::read_to_string(&log).unwrap_or_default())
+        };
+        let gio = Opener { program: "gio", before: &["open"] };
+        let xdg = Opener { program: "xdg-open", before: &[] };
+        // none installed: both said
+        let (r, ran) = tried(&[gio, xdg]);
+        let why = r.unwrap_err();
+        assert!(why.contains("gio") && why.contains("xdg-open") && ran.is_empty(), "{why}");
+        // gio fails, xdg-open shows it
+        script("gio", "exit 4");
+        script("xdg-open", "exit 0");
+        let (r, ran) = tried(&[gio, xdg]);
+        assert_eq!(r, Ok(()));
+        assert_eq!(ran, "gio open /some/where\nxdg-open /some/where\n");
+        // gio shows it: xdg-open is never run
+        script("gio", "exit 0");
+        let (r, ran) = tried(&[gio, xdg]);
+        assert_eq!((r, ran.as_str()), (Ok(()), "gio open /some/where\n"));
+        // one that stays (the file manager itself): shown
+        script("gio", "sleep 2");
+        let (r, ran) = tried(&[gio, xdg]);
+        assert_eq!((r, ran.as_str()), (Ok(()), "gio open /some/where\n"));
+        // both fail: each reason
+        script("gio", "exit 4");
+        script("xdg-open", "exit 3");
+        let why = tried(&[gio, xdg]).0.unwrap_err();
+        assert!(why.contains("gio: ") && why.contains('4') && why.contains("xdg-open: ") && why.contains('3'), "{why}");
+        assert_eq!(Reveal::FileIn("/a/b/c.mp4".into()).folder(), std::path::PathBuf::from("/a/b"));
+        assert_eq!(Reveal::Folder("/a/b".into()).folder(), std::path::PathBuf::from("/a/b"));
+    }
+
+    /// Every place that shows a folder goes through [`reveal`] (its fallbacks and its message): GTK's launcher is used
+    /// nowhere else, so none fails without a word.
+    #[test]
+    fn every_folder_is_shown_through_reveal() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stray = Vec::new();
+        for e in std::fs::read_dir(&src).unwrap().flatten() {
+            let p = e.path();
+            if p.extension().is_none_or(|x| x != "rs") || p.file_name().is_some_and(|n| n == "dialogs.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            for (i, l) in text.lines().enumerate() {
+                if l.contains("FileLauncher") || l.contains("launch_default_for_uri") || l.contains("open_containing_folder") {
+                    stray.push(format!("{}:{}", p.display(), i + 1));
+                }
+            }
+        }
+        assert!(stray.is_empty(), "{stray:?}");
+    }
+
+    /// [`nothing_could_open_it_says_where_it_is`] on every run of the tests, on a private display.
+    #[test]
+    fn nothing_could_open_it_on_a_private_display() {
+        crate::on_private_display("dialogs::tests::nothing_could_open_it_says_where_it_is");
+    }
+
+    /// When nothing could show the folder, the message says where it is and copies its path.
+    #[test]
+    #[ignore = "needs a display (Xvfb)"]
+    fn nothing_could_open_it_says_where_it_is() {
+        crate::on_gtk(|| {
+            let parent = gtk::Window::new();
+            could_not_open(&parent, &Reveal::FileIn("/videos/aula 1.mp4".into()), "gio: not installed");
+            let w = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                .find(|w| w.widget_name() == "reveal-failed")
+                .unwrap();
+            let mut all = vec![w.child().unwrap()];
+            let (mut place, mut copy) = (None, None);
+            while let Some(x) = all.pop() {
+                match x.widget_name().as_str() {
+                    "reveal-path" => place = x.downcast_ref::<gtk::Label>().cloned(),
+                    "reveal-copy" => copy = x.downcast_ref::<gtk::Button>().cloned(),
+                    _ => {}
+                }
+                let mut c = x.first_child();
+                while let Some(x) = c {
+                    c = x.next_sibling();
+                    all.push(x);
+                }
+            }
+            assert_eq!(place.unwrap().label(), "/videos/aula 1.mp4");
+            let copy = copy.unwrap();
+            copy.emit_clicked();
+            let p = copy.clone();
+            let text = glib::MainContext::default().block_on(async move { p.clipboard().read_text_future().await });
+            assert_eq!(text.ok().flatten().as_deref(), Some("/videos/aula 1.mp4"));
+            close(&w);
+        });
+    }
 
     fn spin(ms: u64) {
         let end = std::time::Instant::now() + Duration::from_millis(ms);

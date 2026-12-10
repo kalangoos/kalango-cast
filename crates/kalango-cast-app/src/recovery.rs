@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use cast_core::{tr, trf};
 use cast_mux::recover::{self, Recovered};
+use gtk::glib;
 use gtk::prelude::*;
-use gtk::{gio, glib};
 use serde_json::json;
 
 use crate::ui::widgets::{hbox, icon, label, line_height, vbox};
@@ -1080,7 +1080,7 @@ fn idle(
                     let (win, first) = (win.clone(), found.first().map(|f| f.path.clone()));
                     show.connect_clicked(move |_| {
                         if let Some(p) = &first {
-                            gtk::FileLauncher::new(Some(&gio::File::for_path(p))).open_containing_folder(Some(&win), gio::Cancellable::NONE, |_| {});
+                            crate::dialogs::reveal(&win, crate::dialogs::Reveal::FileIn(p.clone()));
                         }
                     });
                 }

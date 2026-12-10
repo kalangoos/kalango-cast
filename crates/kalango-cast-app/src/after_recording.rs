@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use cast_core::{tr, trf};
+use gtk::glib;
 use gtk::prelude::*;
-use gtk::{gio, glib};
 
 use crate::after_director;
 use crate::project_export::{self, Auto, Kind};
@@ -160,8 +160,7 @@ fn open_in(bin: &str, file: &Path) {
 }
 
 fn show_in_folder(window: &gtk::Window, file: &Path) {
-    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(file)));
-    launcher.open_containing_folder(Some(window), gio::Cancellable::NONE, |_| {});
+    crate::dialogs::reveal(window, crate::dialogs::Reveal::FileIn(file.to_path_buf()));
 }
 
 fn panel() -> gtk::Box {

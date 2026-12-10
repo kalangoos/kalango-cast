@@ -271,7 +271,7 @@ fn menu_popover(
             MenuItem::Shortcuts => go(Section::Control),
             MenuItem::Folder => {
                 let dir = folder.borrow().clone();
-                gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(&dir))).launch(Some(&window), gtk::gio::Cancellable::NONE, |_| {});
+                crate::dialogs::reveal(window.upcast_ref(), crate::dialogs::Reveal::Folder(dir));
             }
             MenuItem::About => crate::dialogs::about(window.upcast_ref()),
             MenuItem::Quit => window.close(),

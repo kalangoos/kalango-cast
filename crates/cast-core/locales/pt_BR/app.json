@@ -1340,5 +1340,10 @@
   "The meters read the sound only with your permission.": "Os medidores só leem o som com a sua permissão.",
   "Show levels": "Mostrar níveis",
   "The meters were not allowed.": "Os medidores não foram permitidos.",
-  "The captions were on when the app closed. They come on alone only when recordings with the microphone are allowed \"Always for this app\": turn them on to read it again.": "As legendas estavam ligadas quando o app fechou. Elas só ligam sozinhas quando as gravações com o microfone estão permitidas \"Sempre para este app\": ligue-as para ler o microfone de novo."
+  "The captions were on when the app closed. They come on alone only when recordings with the microphone are allowed \"Always for this app\": turn them on to read it again.": "As legendas estavam ligadas quando o app fechou. Elas só ligam sozinhas quando as gravações com o microfone estão permitidas \"Sempre para este app\": ligue-as para ler o microfone de novo.",
+  "The folder could not be opened": "Não foi possível abrir a pasta",
+  "Nothing here could open it (the desktop's portal, gio and xdg-open were tried: {why}). It is here:": "Nada aqui conseguiu abri-la (foram tentados o portal da área de trabalho, o gio e o xdg-open: {why}). Ela fica aqui:",
+  "Copy path": "Copiar caminho",
+  "Path copied": "Caminho copiado",
+  "not installed": "não instalado"
 }
