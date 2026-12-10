@@ -5379,6 +5379,10 @@ mod tests {
     #[ignore = "needs a display (headless: xvfb-run -a)"]
     fn the_page_never_asks_for_more_than_the_window_now() {
         use gtk::prelude::*;
+        // in Portuguese, the longer texts (this test runs alone in its own process: `on_private_display`, which starts it
+        // in English; set before the first text is looked up)
+        // SAFETY: no other thread reads the environment meanwhile
+        unsafe { std::env::set_var("LANGUAGE", "pt_BR") };
         crate::gtk_thread::on_gtk(|| {
             let _t = crate::gtk_thread::PageTest::new("captions-width");
             let ctx = gtk::glib::MainContext::default();
@@ -5403,19 +5407,20 @@ mod tests {
                 None
             }
             let page = super::page(&gtk::Switch::new());
+            // (in a window, with no size of its own: the page is given each width below)
             let window = gtk::Window::new();
+            window.set_child(Some(&page));
             let mut rows_of_styles = Vec::new();
             for width in [560, 640, 800, 999, 1000, 1100, 1300, 1499, 1500, 1700, 1920] {
                 crate::ui::widgets::set_window_width(width);
                 let room = width - 64;
                 let (min_w, _, _, _) = page.measure(gtk::Orientation::Horizontal, -1);
                 assert!(min_w <= room, "a {width} px window: the page asks for {min_w} px of the {room} beside the rail");
-                // laid out in that room: the four styles on as many lines as it takes
-                window.set_child(None::<&gtk::Widget>);
-                window.set_default_size(room, 900);
-                window.set_child(Some(&page));
-                window.present();
-                spin(0.4);
+                // laid out in that room (given to it: the private display's screen is narrower than the widest
+                // windows): the four styles on as many lines as it takes
+                let (min_h, _, _, _) = page.measure(gtk::Orientation::Vertical, room);
+                page.size_allocate(&gtk::Allocation::new(0, 0, room, min_h), -1);
+                spin(0.05);
                 assert!(page.width() <= room, "{width}: laid out {} px wide in {room}", page.width());
                 let tops: std::collections::BTreeSet<i32> = ["cap-style-band", "cap-style-outline", "cap-style-word", "cap-style-top"]
                     .iter()

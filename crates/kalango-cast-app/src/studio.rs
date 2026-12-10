@@ -2195,13 +2195,18 @@ mod tests {
     /// Every page fits beside the rail at every window width from 860 px to the design's (1920 px): its columns go
     /// under one another where the window is narrow, it never scrolls sideways. (Narrower, the design's fixed sizes,
     /// the scene editor's 760 px stage, which the snapping is measured on, the Audio page's 176 px strips or the 720 px
-    /// card of a recording to finish, may make it scroll.) Measured with the window's style sheet and Kalango Audio's
-    /// buttons shown, as on a computer that has it. (The Audio, Recording, Director and scene editor pages kept their
+    /// card of a recording to finish, may make it scroll.) Measured with the window's style sheet, the Portuguese texts
+    /// and Kalango Audio's buttons shown, as on a computer that has it. (Not the Performance page: built, it probes the
+    /// machine's encoders, the GPU's included; its breakpoint was measured in the app on a private display.) (The Audio, Recording, Director and scene editor pages kept their
     /// columns side by side down to 1300 px windows, counting the window's width as theirs, and scrolled sideways up to
     /// about 1730 px; Performance between 1100 and 1150 px; Captions down to 1000 px.)
     #[test]
     #[ignore = "needs a display (headless: xvfb-run -a)"]
     fn no_page_asks_for_more_than_the_window_now() {
+        // in Portuguese, the longer texts (this test runs alone in its own process: `on_private_display`, which starts it
+        // in English; set before the first text is looked up)
+        // SAFETY: no other thread reads the environment meanwhile
+        unsafe { std::env::set_var("LANGUAGE", "pt_BR") };
         crate::on_gtk(|| {
             let t = crate::gtk_thread::PageTest::new("pages-width");
             // Kalango Audio there, as on a computer that has it: its buttons take their room on the pages
@@ -2262,7 +2267,6 @@ mod tests {
                 ("director", crate::director::page().upcast()),
                 ("captions", crate::captions::page(&gtk::Switch::new()).upcast()),
                 ("after recording", crate::after_recording::page(&window, folder.clone()).upcast()),
-                ("performance", crate::performance::page(gtk::CheckButton::new(), scenes.clone(), Vec::new()).upcast()),
             ];
             // with the window's own style sheet, in a window as the app's (its paddings and fonts take their room)
             let provider = gtk::CssProvider::new();
