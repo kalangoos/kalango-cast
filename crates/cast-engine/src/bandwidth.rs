@@ -179,7 +179,7 @@ pub fn test_one(d: &Destination, opts: Options, stop: &Arc<AtomicBool>) -> DestR
     let watch: Mutex<Option<TcpStream>> = Mutex::new(None);
     let mut p = match Publisher::connect_stoppable(&target, &key, Duration::from_secs(5), tls, Some(&watch), Some(&**stop)) {
         Ok(p) => p,
-        Err(e) => return fail(e.to_string(), test_mode),
+        Err(e) => return fail(rtmp::said(&e), test_mode),
     };
     let Some(sock) = lock(&watch).as_ref().and_then(|s| s.try_clone().ok()) else {
         return fail(tr("the connection was lost").into(), test_mode);
@@ -287,7 +287,7 @@ fn send_test_picture(p: &mut Publisher, opts: &Options, done: &AtomicBool, stop:
             Ok(()) => {}
             // the measure cut a send still blocked at the end: that is the end, not a failure
             Err(_) if done.load(Ordering::Acquire) => break,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(rtmp::said(&e)),
         }
         sent_bits += body.len() as u64 * 8;
         n = n.wrapping_add(1);

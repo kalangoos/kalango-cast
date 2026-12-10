@@ -280,6 +280,32 @@ fn bad(m: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.to_string())
 }
 
+/// What went wrong with a destination's connection, in plain words: never the TLS library's or the system's English
+/// (a Twitch with a wrong key showed "peer closed connection without sending TLS close_notify: https://docs.rs/…").
+/// Our own messages ([`bad`]) and anything not known here go as they are (the system's errors said plainly).
+pub fn said(e: &io::Error) -> String {
+    use io::ErrorKind as K;
+    let text = e.to_string();
+    let tls = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>());
+    let words = match (e.kind(), tls) {
+        (_, Some(rustls::Error::InvalidCertificate(_))) => {
+            cast_core::tr("the server's certificate is not valid (a wrong address, or a clock out of time)")
+        }
+        (_, Some(_)) => cast_core::tr("the secure connection with the server failed"),
+        (K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe, _) => {
+            cast_core::tr("the server closed the connection (a wrong stream key, or a server that refuses this stream)")
+        }
+        (K::ConnectionRefused, _) => cast_core::tr("the server refused the connection (a wrong address or port)"),
+        (K::TimedOut | K::WouldBlock, _) => cast_core::tr("the server did not answer in time"),
+        (K::HostUnreachable | K::NetworkUnreachable | K::NetworkDown, _) => cast_core::tr("there is no network to the server"),
+        _ if text.contains("failed to lookup address") || text.contains("Name or service not known") => {
+            cast_core::tr("the server's name was not found (no internet, or a wrong address)")
+        }
+        _ => return cast_core::text::humane(&text),
+    };
+    words.to_string()
+}
+
 impl Publisher {
     /// Connects, shakes hands and publishes `key` (blocking: for the live thread). `rtmps://` trusts the system's
     /// certificates.
@@ -584,6 +610,24 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A destination's connection error is said plainly: never the TLS library's English with its link.
+    #[test]
+    fn a_connections_error_is_said_plainly() {
+        let theirs = io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/");
+        let s = said(&theirs);
+        assert!(!s.contains("close_notify") && !s.contains("https://"), "{s}");
+        assert_eq!(s, cast_core::tr("the server closed the connection (a wrong stream key, or a server that refuses this stream)"));
+        let cert = io::Error::new(io::ErrorKind::InvalidData, rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer));
+        assert_eq!(said(&cert), cast_core::tr("the server's certificate is not valid (a wrong address, or a clock out of time)"));
+        assert_eq!(
+            said(&io::Error::from(io::ErrorKind::ConnectionRefused)),
+            cast_core::tr("the server refused the connection (a wrong address or port)")
+        );
+        assert_eq!(said(&io::Error::from(io::ErrorKind::TimedOut)), cast_core::tr("the server did not answer in time"));
+        // ours go as they are
+        assert_eq!(said(&bad("rtmps:// needs TLS")), "rtmps:// needs TLS");
+    }
 
     /// A message's chunks go into a reused buffer: once it grew, a frame costs no allocation; the chunks are right (a
     /// basic header between each 4096 bytes, the extended time when it is past 24 bits).

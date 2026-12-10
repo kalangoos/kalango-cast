@@ -414,6 +414,8 @@
   "Don't record": "Não gravar",
   "Done": "Pronto",
   "Done alone (allowed) · with undo": "Feito sozinho (permitido) · com desfazer",
+  "Done at {when} · one destination": "Feito às {when} · um destino",
+  "Done at {when} · {n} destinations at the same time": "Feito às {when} · {n} destinos ao mesmo tempo",
   "Drag to reorder · Ctrl ↑/↓ moves a layer": "Arraste para reordenar · Ctrl ↑/↓ move uma camada",
   "Dragging: the source follows the pointer 1:1 and snaps when it comes near a guide (Snapping on).": "Arrastar: a fonte segue o cursor 1:1 e encaixa ao chegar perto de uma guia (Encaixe ligado).",
   "Dropped frames": "Quadros perdidos",

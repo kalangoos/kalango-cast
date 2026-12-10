@@ -551,10 +551,12 @@ impl Side {
         let n = report["destinations"].as_array().map_or(0, Vec::len);
         let secs = report["seconds"].as_f64().unwrap_or(0.0).round() as u64;
         let args = [("when", when), ("s", secs.to_string()), ("n", n.to_string())];
-        self.sub.set_label(&if n == 1 {
-            trf("Done at {when} · {s} s · one destination", &args)
-        } else {
-            trf("Done at {when} · {s} s · {n} destinations at the same time", &args)
+        // a test that ended at the connection (0 s) says no time
+        self.sub.set_label(&match (n == 1, secs > 0) {
+            (true, true) => trf("Done at {when} · {s} s · one destination", &args),
+            (false, true) => trf("Done at {when} · {s} s · {n} destinations at the same time", &args),
+            (true, false) => trf("Done at {when} · one destination", &args),
+            (false, false) => trf("Done at {when} · {n} destinations at the same time", &args),
         });
     }
 }

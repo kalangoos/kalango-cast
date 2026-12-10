@@ -921,7 +921,7 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                set("reconnecting", Some(redact(&e.to_string(), &key)), None);
+                set("reconnecting", Some(redact(&crate::rtmp::said(&e), &key)), None);
                 backoff = next_backoff(backoff, Duration::ZERO);
                 s.reconnects.fetch_add(1, Ordering::Relaxed);
                 if !wait_draining(&rx, &mut header, backoff, &stop) {
@@ -1036,7 +1036,7 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
             }
             Err(e) => {
                 *lock(&s.sock) = None;
-                set("reconnecting", Some(redact(&e.to_string(), &key)), None);
+                set("reconnecting", Some(redact(&crate::rtmp::said(&e), &key)), None);
                 s.reconnects.fetch_add(1, Ordering::Relaxed);
                 backoff = next_backoff(backoff, up.elapsed());
                 if !wait_draining(&rx, &mut header, backoff, &stop) {
