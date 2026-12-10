@@ -251,6 +251,9 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
     more.append(&wrap(tr("Other sounds (a call, a song, a browser tab, chat alerts) are channels of Kalango Audio; the recording takes the computer's sound, which includes them."), &["t11", "muted"]));
     channels.append(&more);
     left.append(&channels);
+    // "Show levels" while the person has not allowed the meters to read the sounds
+    let levels_place = hbox(0);
+    left.append(&levels_place);
 
     // routes
     let routes = vbox(0);
@@ -376,7 +379,7 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
         });
     }
     // meters while the page is open, only for the sounds the Studio takes
-    crate::levels::watch(root.upcast_ref(), &mic, &desktop, (mic_meter, mic_db), (desk_meter, desk_db));
+    crate::levels::watch(root.upcast_ref(), &mic, &desktop, (mic_meter, mic_db), (desk_meter, desk_db), &levels_place);
     root
 }
 

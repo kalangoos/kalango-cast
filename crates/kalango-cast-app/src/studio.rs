@@ -1339,6 +1339,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         channel_meters.push((meter, db));
     }
     let mute_now: [gtk::ToggleButton; 2] = [mute_now[0].clone(), mute_now[1].clone()];
+    // "Show levels" while the person has not allowed the meters to read the sounds
+    let levels_place = hbox(0);
+    levels_place.set_margin_top(4);
+    mixer_body.append(&levels_place);
     // the programs' sounds the recordings take (the App fills it from the collection)
     let app_sounds_box = vbox(4);
     app_sounds_box.set_margin_top(4);
@@ -1347,7 +1351,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     {
         let mut it = channel_meters.into_iter();
         if let (Some(desk), Some(mic_out)) = (it.next(), it.next()) {
-            crate::levels::watch(mixer.upcast_ref(), &mic_switch, &desktop_switch, mic_out, desk);
+            crate::levels::watch(mixer.upcast_ref(), &mic_switch, &desktop_switch, mic_out, desk, &levels_place);
         }
     }
 

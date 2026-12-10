@@ -438,6 +438,8 @@ fn build(application: &gtk::Application) {
     // with none, talks to nobody)
     client::install(&secret);
     let link = client::spawn_events(socket.clone(), tx.clone(), secret.clone());
+    // the sound meters ask through the window's messages
+    crate::levels::connect(tx.clone());
     let w = crate::studio::build_widgets(application);
     let app = Rc::new(App {
         model: RefCell::new(Model { profile: crate::first_use::saved_profile().unwrap_or(Profile::Work), ..Model::default() }),
@@ -1171,6 +1173,11 @@ impl App {
         if registered {
             crate::privacy::connected();
         }
+        // what lets the meters read the sounds, now (they start or stop at once); the service there again: looked for
+        crate::levels::set_allowed(self.model.borrow().levels_allowed());
+        if registered {
+            crate::levels::recheck();
+        }
         self.follow_panic();
         // what the Director proposed of a recording's scenes goes with it
         let recording = {
@@ -1254,6 +1261,25 @@ impl App {
                         }
                         // another program at the socket: its answer (a request it made, labelled ours) is never read
                         Err(CallError::Impostor(m)) => Msg::Impostor(m),
+                    };
+                    let _ = tx.send_blocking(msg);
+                });
+            }
+            Effect::AskLevels { mic, sound, ask } => {
+                // the secret goes with it, only to the daemon it belongs to
+                let cred = self.secret.clone();
+                let _ = std::thread::Builder::new().name("cast-levels".into()).spawn(move || {
+                    let params = json!({"mic": mic, "sound": sound, "ask": ask});
+                    let answer = client::call_with(&socket, "levels.allow", params, &cred, Duration::from_secs(20));
+                    let msg = match (answer, ask) {
+                        (Ok(v), false) => Msg::LevelsChecked { mic, sound, allowed: v["allowed"] == true },
+                        (Err(_), false) => Msg::LevelsChecked { mic, sound, allowed: false },
+                        (Ok(v), true) if v["allowed"] == true => Msg::LevelsAllowed { scope: v["scope"].as_str().unwrap_or("once").to_string() },
+                        (Ok(_), true) => {
+                            Msg::LevelsFailed { code: -32000, message: tr("The meters were not allowed.").to_string(), request_id: None }
+                        }
+                        (Err(CallError::Rpc { code, message, request_id, .. }), true) => Msg::LevelsFailed { code, message, request_id },
+                        (Err(e), true) => Msg::LevelsFailed { code: -32000, message: e.message(), request_id: None },
                     };
                     let _ = tx.send_blocking(msg);
                 });
@@ -3988,6 +4014,7 @@ mod tests {
                 key: "always:window".into(),
                 scope: "always".into(),
                 window: true,
+                levels: false,
                 pid: None,
                 path: String::new(),
                 mic: true,
@@ -3998,6 +4025,7 @@ mod tests {
                 key: "session:process:7:9".into(),
                 scope: "session".into(),
                 window: false,
+                levels: false,
                 pid: Some(7),
                 path: "/usr/bin/obs".into(),
                 mic: false,

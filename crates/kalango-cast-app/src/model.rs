@@ -148,6 +148,8 @@ pub struct GrantRow {
     pub scope: String,
     /// Kalango Cast's own window.
     pub window: bool,
+    /// Kalango Cast's sound meters (they show the levels; nothing is recorded).
+    pub levels: bool,
     /// The program's process (none for the window).
     pub pid: Option<u32>,
     /// The program's executable (empty for the window).
@@ -527,6 +529,34 @@ pub enum Msg {
         message: String,
         request_id: Option<String>,
     },
+    /// A page with sound meters is on screen, for these sounds (the microphone, the computer's): whether a grant lets
+    /// them be read is asked of the service (nobody else is asked).
+    LevelsWanted {
+        mic: bool,
+        sound: bool,
+    },
+    /// The service's word on [`Msg::LevelsWanted`]: whether a grant lets the meters read these sounds.
+    LevelsChecked {
+        mic: bool,
+        sound: bool,
+        allowed: bool,
+    },
+    /// The person pressed "Show levels": the service asks them, in the same dialog as a recording's.
+    LevelsClicked {
+        mic: bool,
+        sound: bool,
+    },
+    /// The meters may read the sounds asked for, for this long ("once", "session", "always").
+    LevelsAllowed {
+        scope: String,
+    },
+    LevelsFailed {
+        code: i64,
+        message: String,
+        request_id: Option<String>,
+    },
+    /// The meters' page left the screen: what was allowed "only now" ends with it.
+    LevelsHidden,
 
     /// The daemon pushed a consent request to us, its registered handler.
     ConsentRequested(ConsentRequest),
@@ -650,6 +680,12 @@ pub type ClipEnd = (Option<u64>, String, Result<Option<f64>, String>);
 pub enum Effect {
     StartRecording,
     StartPreview,
+    /// `levels.allow`, the person asked (`ask`: they pressed "Show levels") or not (a grant is looked for only).
+    AskLevels {
+        mic: bool,
+        sound: bool,
+        ask: bool,
+    },
     /// The same, for a start the person made by hand in this window (a real click or key on Record, or its shortcut):
     /// the service is told so, and only such a start may use this window's "always". Carried by this start alone.
     StartRecordingByHand,
@@ -798,6 +834,18 @@ pub struct Model {
     pub held: Vec<String>,
     /// When we started waiting for an answer to the preview's request.
     pub preview_since: Option<Instant>,
+    /// The sound meters' own permission (the person's answer to "Show levels").
+    pub levels: LevelsPhase,
+    /// The sounds it was asked for (the microphone, the computer's).
+    pub levels_sounds: (bool, bool),
+    /// For how long the person allowed them ("once" ends when their page leaves the screen).
+    pub levels_scope: Option<String>,
+    /// The id the daemon gave our own `levels.allow` when it held it for the person.
+    pub own_levels_request: Option<String>,
+    /// When we started waiting for the person's answer to it.
+    pub levels_since: Option<Instant>,
+    /// The sounds a grant lets the meters read (the meters' own, or one to record them), as the service said last.
+    pub levels_granted: (bool, bool),
     /// The sources of the scene recording that were lost and not captured again (the recording goes on without them):
     /// the engine's source and what the person reads for it. Emptied as the engine's list empties.
     pub lost: Vec<(Value, String)>,
@@ -816,10 +864,12 @@ pub struct Model {
 pub enum Asked {
     Recording,
     Preview,
+    /// The sound meters' levels ("Show levels").
+    Levels,
 }
 
 impl Asked {
-    pub const ALL: [Asked; 2] = [Asked::Recording, Asked::Preview];
+    pub const ALL: [Asked; 3] = [Asked::Recording, Asked::Preview, Asked::Levels];
 }
 
 /// Where the window's ask of one kind is.
@@ -831,6 +881,16 @@ enum Waiting<'a> {
     OnItsWay,
     /// Held for the person under this id (none: the reply did not say which).
     Held(Option<&'a str>),
+}
+
+/// The sound meters' permission: `Off → Asking → AwaitingConsent → Asking → On`; "only now" ends when their page
+/// leaves the screen, and any of it when the service goes (its grants go with it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LevelsPhase {
+    Off,
+    Asking,
+    AwaitingConsent,
+    On,
 }
 
 /// The preview before a recording: `Off → Asking → AwaitingConsent → Asking → On`; a recording ends it (it shows
@@ -872,6 +932,12 @@ impl Default for Model {
             own_preview_request: None,
             held: Vec::new(),
             preview_since: None,
+            levels: LevelsPhase::Off,
+            levels_sounds: (false, false),
+            levels_scope: None,
+            own_levels_request: None,
+            levels_since: None,
+            levels_granted: (false, false),
             lost: Vec::new(),
             lost_why: Vec::new(),
             relink_said: None,
@@ -1071,7 +1137,45 @@ impl Model {
                 PreviewPhase::AwaitingConsent => Waiting::Held(self.own_preview_request.as_deref()),
                 PreviewPhase::Off | PreviewPhase::On => Waiting::No,
             },
+            Asked::Levels => match self.levels {
+                LevelsPhase::Asking => Waiting::OnItsWay,
+                LevelsPhase::AwaitingConsent => Waiting::Held(self.own_levels_request.as_deref()),
+                LevelsPhase::Off | LevelsPhase::On => Waiting::No,
+            },
         }
+    }
+
+    /// The sounds the sound meters may read now (the microphone, the computer's): those a grant lets them read (their
+    /// own, or one to record them), those the person allowed with "Show levels", and, while a recording or a preview the
+    /// person allowed runs, both (it captures them already). Nothing else: a meter never opens a sound before.
+    pub fn levels_allowed(&self) -> (bool, bool) {
+        if matches!(self.phase, Phase::Recording | Phase::Stopping) || self.preview == PreviewPhase::On {
+            return (true, true);
+        }
+        let (mut mic, mut sound) = self.levels_granted;
+        if self.levels == LevelsPhase::On {
+            mic |= self.levels_sounds.0;
+            sound |= self.levels_sounds.1;
+        }
+        (mic, sound)
+    }
+
+    /// Whether the meters may read `mic` and `sound` (each one wanted).
+    fn levels_cover(&self, mic: bool, sound: bool) -> bool {
+        let (m, s) = self.levels_allowed();
+        (m || !mic) && (s || !sound)
+    }
+
+    fn levels_off(&mut self) {
+        self.levels = LevelsPhase::Off;
+        self.levels_scope = None;
+        self.own_levels_request = None;
+        self.levels_since = None;
+    }
+
+    /// Whether `id` is the request of our own "Show levels", still waiting.
+    fn is_own_levels(&self, id: &str) -> bool {
+        self.levels == LevelsPhase::AwaitingConsent && self.own_levels_request.as_deref() == Some(id)
     }
 
     /// Whether some ask of the window's waits for the request `id`: one on its way (its reply may name it), or one held
@@ -1324,6 +1428,9 @@ impl Model {
         // the service went away: what it said of its clips is of no use with the next one (its ids are its own: round 38)
         if matches!(msg, Msg::ServiceExited(_) | Msg::DaemonUnavailable(_)) {
             self.clips_ended.clear();
+            // and what it allowed the meters (its grants are its own; "always" is found again with the next one)
+            self.levels_off();
+            self.levels_granted = (false, false);
         }
         let effects = self.apply(msg);
         self.forget_hidden_dialog();
@@ -1548,6 +1655,50 @@ impl Model {
                     }
                 }
             }
+            Msg::LevelsWanted { mic, sound } => {
+                if (mic || sound) && !self.levels_cover(mic, sound) && self.daemon == DaemonState::Ready {
+                    return vec![Effect::AskLevels { mic, sound, ask: false }];
+                }
+            }
+            Msg::LevelsChecked { mic, sound, allowed } => {
+                self.levels_granted = if allowed { (mic, sound) } else { (false, false) };
+            }
+            Msg::LevelsClicked { mic, sound } => {
+                if (mic || sound) && self.levels != LevelsPhase::Asking && self.levels != LevelsPhase::AwaitingConsent {
+                    self.levels = LevelsPhase::Asking;
+                    self.levels_sounds = (mic, sound);
+                    self.levels_scope = None;
+                    self.own_levels_request = None;
+                    self.notice = None;
+                    return vec![Effect::AskLevels { mic, sound, ask: true }];
+                }
+            }
+            Msg::LevelsAllowed { scope } => {
+                // the reply: what came meanwhile and is not ours is another program's
+                self.held.clear();
+                if self.levels == LevelsPhase::Asking {
+                    self.levels = LevelsPhase::On;
+                    self.levels_scope = Some(scope);
+                }
+            }
+            Msg::LevelsFailed { code, message, request_id } => {
+                self.held.clear();
+                if self.levels == LevelsPhase::Asking {
+                    if code == CONSENT_REQUIRED {
+                        self.levels = LevelsPhase::AwaitingConsent;
+                        self.own_levels_request = request_id;
+                        self.levels_since = None;
+                    } else {
+                        self.levels_off();
+                        self.notice = Some(message);
+                    }
+                }
+            }
+            Msg::LevelsHidden => {
+                if self.levels == LevelsPhase::On && self.levels_scope.as_deref() == Some("once") {
+                    self.levels_off();
+                }
+            }
             Msg::StartClicked => return self.start(false),
             Msg::StartByHand => return self.start(true),
             Msg::Started { at, status } => {
@@ -1608,8 +1759,9 @@ impl Model {
                 // a recording is running: the daemon refuses a second one before it asks anyone
                 if !matches!(self.phase, Phase::Recording | Phase::Stopping) {
                     self.drop_request(&req.request_id);
-                    // our preview is being asked for: this may be its request (its reply says)
-                    if self.preview == PreviewPhase::Asking && !self.held.contains(&req.request_id) {
+                    // our preview (or the meters' levels) is being asked for: this may be its request (its reply says)
+                    let asking = self.preview == PreviewPhase::Asking || self.levels == LevelsPhase::Asking;
+                    if asking && !self.held.contains(&req.request_id) {
                         self.held.push(req.request_id.clone());
                     }
                     self.requests.push(req);
@@ -1630,6 +1782,10 @@ impl Model {
                 if self.is_own_preview(&request_id) {
                     self.preview_off();
                     self.notice = Some(tr("The preview's request was replaced by a different one: ask for the preview again.").to_string());
+                }
+                if self.is_own_levels(&request_id) {
+                    self.levels_off();
+                    self.notice = Some(tr("The sound levels' request was replaced by a different one: press Show levels again.").to_string());
                 }
                 self.drop_request(&request_id);
                 if self.phase == Phase::AwaitingConsent && self.own_request.as_deref() == Some(request_id.as_str()) {
@@ -1695,6 +1851,11 @@ impl Model {
             }
             Msg::RevokeGrant(key) => return vec![Effect::Revoke(key)],
             Msg::Revoked(answer) => {
+                // what was allowed for longer may be gone: the meters ask the service again when they are shown
+                self.levels_granted = (false, false);
+                if self.levels == LevelsPhase::On && self.levels_scope.as_deref() != Some("once") {
+                    self.levels_off();
+                }
                 if let Err(why) = answer {
                     self.grants_note = Some(why);
                     self.grants_version += 1;
@@ -1709,6 +1870,14 @@ impl Model {
             Msg::Approved => {
                 if let Some(req) = self.approving.take() {
                     self.drop_request(&req.request_id);
+                    // the meters: the same levels.allow is sent again now that the daemon holds the approval
+                    if self.is_own_levels(&req.request_id) {
+                        self.levels = LevelsPhase::Asking;
+                        self.own_levels_request = None;
+                        self.levels_since = None;
+                        let (mic, sound) = self.levels_sounds;
+                        return vec![Effect::AskLevels { mic, sound, ask: true }];
+                    }
                     // our preview: the same preview.start is sent again now that the daemon holds the approval
                     if self.is_own_preview(&req.request_id) {
                         self.preview = PreviewPhase::Asking;
@@ -1733,6 +1902,11 @@ impl Model {
                         self.notice = Some(why);
                         return Vec::new();
                     }
+                    if self.is_own_levels(&req.request_id) {
+                        self.levels_off();
+                        self.notice = Some(why);
+                        return Vec::new();
+                    }
                     if self.phase == Phase::AwaitingConsent && self.own_request.as_deref() == Some(req.request_id.as_str()) {
                         self.fail(why);
                     } else {
@@ -1749,6 +1923,11 @@ impl Model {
                     if self.is_own_preview(&req.request_id) {
                         self.preview_off();
                         self.notice = Some(tr("You did not allow the preview: nothing is shown.").to_string());
+                        return vec![Effect::Deny(req.token)];
+                    }
+                    if self.is_own_levels(&req.request_id) {
+                        self.levels_off();
+                        self.notice = Some(tr("You did not allow the sound levels: the meters stay off.").to_string());
                         return vec![Effect::Deny(req.token)];
                     }
                     if own {
@@ -1791,6 +1970,19 @@ impl Model {
                     if gone {
                         self.preview_off();
                         self.notice = Some(tr("The preview's request expired without an answer.").to_string());
+                    }
+                }
+                // the same for the meters' request
+                if self.levels == LevelsPhase::AwaitingConsent {
+                    let since = *self.levels_since.get_or_insert(now);
+                    let waited = now.saturating_duration_since(since);
+                    let gone = match &self.own_levels_request {
+                        Some(id) => waited >= Duration::from_secs(5) && !self.requests.iter().any(|r| &r.request_id == id),
+                        None => waited >= Duration::from_secs(130),
+                    };
+                    if gone {
+                        self.levels_off();
+                        self.notice = Some(tr("The sound levels' request expired without an answer.").to_string());
                     }
                 }
                 if self.phase == Phase::AwaitingConsent {
@@ -2731,6 +2923,7 @@ mod tests {
         match kind {
             Asked::Recording => (Msg::StartClicked, Effect::StartRecording),
             Asked::Preview => (Msg::PreviewClicked, Effect::StartPreview),
+            Asked::Levels => (Msg::LevelsClicked { mic: true, sound: true }, Effect::AskLevels { mic: true, sound: true, ask: true }),
         }
     }
 
@@ -2738,7 +2931,72 @@ mod tests {
         match kind {
             Asked::Recording => consent_failed(Some(id)),
             Asked::Preview => preview_held(id),
+            Asked::Levels => Msg::LevelsFailed { code: CONSENT_REQUIRED, message: "consent_required".into(), request_id: Some(id.into()) },
         }
+    }
+
+    /// The sound meters read nothing before the person allowed it (critic r1: they opened the microphone and the
+    /// computer's sound as soon as their page showed): only a grant the service has (looked for, nobody asked), the
+    /// person's yes to "Show levels" (only now: while their page shows; this session or always: by themselves), or a
+    /// recording or a preview the person allowed lets them; a no, a request replaced or expired leaves them off and says
+    /// why; the service going takes what it allowed with it.
+    #[test]
+    fn the_meters_read_nothing_before_the_person_allowed_it() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        assert_eq!(m.levels_allowed(), (false, false), "nothing before");
+        // shown: a grant is looked for, nobody asked; none
+        assert_eq!(m.update(Msg::LevelsWanted { mic: true, sound: false }), vec![Effect::AskLevels { mic: true, sound: false, ask: false }]);
+        m.update(Msg::LevelsChecked { mic: true, sound: false, allowed: false });
+        assert_eq!(m.levels_allowed(), (false, false));
+        // "Show levels", only now: allowed while the page shows
+        let (ask, again) = ask_for(Asked::Levels);
+        assert_eq!(m.update(ask), vec![again.clone()]);
+        assert_eq!(m.levels_allowed(), (false, false), "not before the answer");
+        m.update(held_for(Asked::Levels, "lv"));
+        let mut r = req("lv", "t-lv", t0);
+        r.facts = Some(RequestFacts { window: true, scopes: vec![Scope::Session, Scope::Always], ..RequestFacts::default() });
+        m.update(Msg::ConsentRequested(r));
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("t-lv".into())]);
+        assert_eq!(m.update(Msg::Approved), vec![again.clone()]);
+        assert_eq!(m.levels_allowed(), (false, false), "not before the service says so");
+        m.update(Msg::LevelsAllowed { scope: "once".into() });
+        assert_eq!(m.levels_allowed(), (true, true));
+        m.update(Msg::LevelsHidden);
+        assert_eq!(m.levels_allowed(), (false, false), "only now: gone with the page");
+        // denied: off, and said
+        m.update(Msg::LevelsClicked { mic: true, sound: true });
+        m.update(held_for(Asked::Levels, "lv2"));
+        m.update(Msg::ConsentRequested(req("lv2", "t-lv2", t0)));
+        assert_eq!(m.update(Msg::Deny("lv2".into())), vec![Effect::Deny("t-lv2".into())]);
+        assert_eq!((m.levels.clone(), m.levels_allowed()), (LevelsPhase::Off, (false, false)));
+        assert_eq!(m.notice.as_deref(), Some(tr("You did not allow the sound levels: the meters stay off.")));
+        // replaced before the answer: off, and said
+        m.update(Msg::LevelsClicked { mic: true, sound: true });
+        m.update(held_for(Asked::Levels, "lv3"));
+        m.update(Msg::ConsentSuperseded { request_id: "lv3".into(), at: t0 });
+        assert_eq!(m.levels, LevelsPhase::Off);
+        // this session: by themselves while the page comes and goes
+        m.update(Msg::LevelsClicked { mic: true, sound: true });
+        m.update(Msg::LevelsAllowed { scope: "session".into() });
+        m.update(Msg::LevelsHidden);
+        assert_eq!(m.levels_allowed(), (true, true), "this session stays");
+        assert!(m.update(Msg::LevelsWanted { mic: true, sound: true }).is_empty(), "allowed already: nothing asked");
+        // a grant removed in Control: asked again when shown
+        m.update(Msg::Revoked(Ok(())));
+        assert_eq!(m.levels_allowed(), (false, false));
+        // a grant the service has (the meters' own, or one to record): by themselves, for the sounds it covers
+        m.update(Msg::LevelsChecked { mic: true, sound: false, allowed: true });
+        assert_eq!(m.levels_allowed(), (true, false));
+        assert_eq!(m.update(Msg::LevelsWanted { mic: true, sound: true }), vec![Effect::AskLevels { mic: true, sound: true, ask: false }]);
+        // the service went: what it allowed went with it
+        m.update(Msg::DaemonUnavailable("gone".into()));
+        assert_eq!(m.levels_allowed(), (false, false));
+        // a preview the person allowed: while it shows
+        let mut m = ready();
+        m.update(Msg::PreviewClicked);
+        m.update(Msg::PreviewStarted { recording: false });
+        assert_eq!(m.levels_allowed(), (true, true));
     }
 
     /// Every kind of request the window makes, whatever the recording's phase (critic r1: the preview's own request came
@@ -3789,6 +4047,7 @@ mod tests {
             key: "always:window".into(),
             scope: "always".into(),
             window: true,
+            levels: false,
             pid: None,
             path: String::new(),
             mic: true,

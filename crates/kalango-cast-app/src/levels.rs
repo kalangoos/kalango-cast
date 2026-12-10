@@ -1,7 +1,7 @@
 //! Sound levels for the pages: Kalango Cast's own capture of the two sounds it records (the default output's monitor
 //! and the default input; PipeWire, 48 kHz stereo, left and right), read only while a page that shows them is on
-//! screen and only for the sounds the Studio takes, and the meters the design draws (the Audio page's tall strips,
-//! the Studio mixer's bars).
+//! screen, only for the sounds the Studio takes, and only once the person allowed it (see [`Gate`]); and the meters the
+//! design draws (the Audio page's tall strips, the Studio mixer's bars).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -11,7 +11,7 @@ use cast_core::tr;
 use gtk::glib;
 use gtk::prelude::*;
 
-use crate::ui::widgets::{hbox, vbox};
+use crate::ui::widgets::{hbox, label, vbox};
 
 /// The meters' floor, dBFS.
 pub(crate) const FLOOR_DB: f64 = -60.0;
@@ -211,50 +211,145 @@ pub(crate) fn db_text(db: f64) -> String {
     }
 }
 
+/// What lets the meters read the sounds: the window's word (the model's [`crate::model::Model::levels_allowed`]: a
+/// grant, the person's yes to "Show levels", or a recording or preview they allowed), and where the meters' asks go (the
+/// window's messages). A meter never opens a sound it does not allow.
+#[derive(Default)]
+struct Gate {
+    /// The sounds the meters may read now: the microphone, the computer's.
+    allowed: Cell<(bool, bool)>,
+    /// The window's messages.
+    tx: RefCell<Option<async_channel::Sender<crate::model::Msg>>>,
+    /// Each page's meters, told when that changes (or the service is back).
+    pages: RefCell<Vec<Rc<dyn Fn(bool)>>>,
+}
+
+thread_local! {
+    static GATE: Gate = Gate::default();
+}
+
+/// Where the meters' asks go: the window's messages.
+pub(crate) fn connect(tx: async_channel::Sender<crate::model::Msg>) {
+    GATE.with(|g| *g.tx.borrow_mut() = Some(tx));
+}
+
+/// The sounds the meters may read now (the window says it after every change).
+pub(crate) fn set_allowed(now: (bool, bool)) {
+    let changed = GATE.with(|g| g.allowed.replace(now) != now);
+    if changed {
+        for page in GATE.with(|g| g.pages.borrow().clone()) {
+            page(false);
+        }
+    }
+}
+
+/// The service is there (again): the meters on screen look again for what lets them read the sounds.
+pub(crate) fn recheck() {
+    for page in GATE.with(|g| g.pages.borrow().clone()) {
+        page(true);
+    }
+}
+
+fn allowed() -> (bool, bool) {
+    GATE.with(|g| g.allowed.get())
+}
+
+fn tell(msg: crate::model::Msg) {
+    if let Some(tx) = GATE.with(|g| g.tx.borrow().clone()) {
+        let _ = tx.try_send(msg);
+    }
+}
+
 /// Reads the levels of the sounds the Studio takes (its switches `mic` and `desktop`) while `page` is on screen, into
-/// their meters and dB labels. A sound switched off shows "off" and is not opened; the capture stops when the page
-/// leaves the screen.
+/// their meters and dB labels, once the person allowed it: until then the meters stay still and `place` shows "Show
+/// levels", which asks the person (the same dialog as a recording's). A grant lets them start by themselves (it is
+/// looked for when the page shows). A sound switched off shows "off" and is not opened; the capture stops when the page
+/// leaves the screen (and what was allowed "only now" with it).
 pub(crate) fn watch(
     page: &gtk::Widget,
     mic: &gtk::Switch,
     desktop: &gtk::Switch,
     mic_out: (Rc<Meter>, gtk::Label),
     desk_out: (Rc<Meter>, gtk::Label),
+    place: &gtk::Box,
 ) {
     let capture: Rc<RefCell<Option<cast_capture::audio::AudioCapture>>> = Rc::new(RefCell::new(None));
+    // the sounds the capture reads now (none: it does not run)
+    let reading: Rc<Cell<Option<(bool, bool)>>> = Rc::default();
     let stop_all = {
-        let capture = capture.clone();
+        let (capture, reading) = (capture.clone(), reading.clone());
         move || {
+            reading.set(None);
             if let Some(c) = capture.borrow_mut().take() {
                 c.stop();
             }
         }
     };
-    let start: Rc<dyn Fn()> = {
-        let (capture, stop_all) = (capture.clone(), stop_all.clone());
+    // "Show levels": the meters read nothing until the person allows it
+    let ask_row = hbox(8);
+    ask_row.set_widget_name("levels-ask");
+    ask_row.set_visible(false);
+    let why = label(tr("The meters read the sound only with your permission."), &["t11", "muted"]);
+    why.set_wrap(true);
+    why.set_xalign(0.0);
+    why.set_hexpand(true);
+    let show = gtk::Button::builder().label(tr("Show levels")).css_classes(["mix-btn"]).valign(gtk::Align::Center).build();
+    show.set_widget_name("levels-show");
+    ask_row.append(&why);
+    ask_row.append(&show);
+    place.append(&ask_row);
+    {
         let (mic, desktop) = (mic.clone(), desktop.clone());
-        Rc::new(move || {
+        show.connect_clicked(move |_| tell(crate::model::Msg::LevelsClicked { mic: mic.is_active(), sound: desktop.is_active() }));
+    }
+    let start: Rc<dyn Fn(bool)> = {
+        let (capture, stop_all, reading) = (capture.clone(), stop_all.clone(), reading.clone());
+        let (mic, desktop, page, ask_row) = (mic.clone(), desktop.clone(), page.clone(), ask_row.clone());
+        Rc::new(move |look: bool| {
+            if !page.is_mapped() {
+                return;
+            }
+            let wanted = (mic.is_active(), desktop.is_active());
+            let (m, d) = allowed();
+            let may = (m || !wanted.0) && (d || !wanted.1);
+            // (a grant is looked for when the page shows, the service comes back, or other sounds are wanted)
+            if look && !may {
+                tell(crate::model::Msg::LevelsWanted { mic: wanted.0, sound: wanted.1 });
+            }
+            ask_row.set_visible(!may);
+            if may && reading.get() == Some(wanted) {
+                return;
+            }
             stop_all();
             use cast_capture::audio::AudioTarget;
             let mut targets = Vec::new();
             let mut outs = Vec::new();
-            for (on, target, (meter, db)) in [
-                (mic.is_active(), AudioTarget::Mic { source: None }, mic_out.clone()),
-                (desktop.is_active(), AudioTarget::Desktop { sink: None }, desk_out.clone()),
-            ] {
+            for (on, target, (meter, db)) in
+                [(wanted.0, AudioTarget::Mic { source: None }, mic_out.clone()), (wanted.1, AudioTarget::Desktop { sink: None }, desk_out.clone())]
+            {
                 meter.set(FLOOR_DB, FLOOR_DB);
-                db.set_label(if on { "…" } else { tr("off") });
+                // still until the person allows it ("—"), "off" when the Studio does not take this sound
+                db.set_label(if !on {
+                    tr("off")
+                } else if may {
+                    "…"
+                } else {
+                    "—"
+                });
                 if on {
                     targets.push(target);
                     outs.push((meter, db));
                 }
             }
-            if targets.is_empty() {
+            if targets.is_empty() || !may {
                 return;
             }
             let (tx, rx) = async_channel::bounded::<(usize, f64, f64)>(16);
             match cast_capture::audio::AudioCapture::start(targets, Box::new(MeterSink { tx, peak: [[0.0; 2]; 2], frames: [0; 2] })) {
-                Ok(c) => *capture.borrow_mut() = Some(c),
+                Ok(c) => {
+                    *capture.borrow_mut() = Some(c);
+                    reading.set(Some(wanted));
+                }
                 Err(_) => {
                     for (_, db) in &outs {
                         db.set_label(tr("no meter"));
@@ -272,13 +367,17 @@ pub(crate) fn watch(
             });
         })
     };
+    GATE.with(|g| g.pages.borrow_mut().push(start.clone()));
     {
         let start = start.clone();
-        page.connect_map(move |_| start());
+        page.connect_map(move |_| start(true));
     }
     {
         let stop_all = stop_all.clone();
-        page.connect_unmap(move |_| stop_all());
+        page.connect_unmap(move |_| {
+            stop_all();
+            tell(crate::model::Msg::LevelsHidden);
+        });
     }
     for sw in [mic, desktop] {
         let (start, page) = (start.clone(), page.clone());
@@ -286,7 +385,7 @@ pub(crate) fn watch(
             if page.is_mapped() {
                 // a short pause so the old meter has gone before the new one opens the device
                 let start = start.clone();
-                glib::timeout_add_local_once(Duration::from_millis(50), move || start());
+                glib::timeout_add_local_once(Duration::from_millis(50), move || start(true));
             }
         });
     }

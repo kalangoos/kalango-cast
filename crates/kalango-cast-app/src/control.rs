@@ -324,6 +324,8 @@ impl GrantsPanel {
             text.set_hexpand(true);
             let who = if g.window {
                 tr("Kalango Cast (this window)").to_string()
+            } else if g.levels {
+                tr("Kalango Cast's sound meters").to_string()
             } else {
                 trf("{path} · process {pid}", &[("path", g.path.clone()), ("pid", g.pid.map(|p| p.to_string()).unwrap_or_default())])
             };
@@ -331,9 +333,11 @@ impl GrantsPanel {
             name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             name.set_xalign(0.0);
             text.append(&name);
-            let how = match (g.scope.as_str(), g.window) {
-                ("always", _) => tr("Always, for recordings started here by hand"),
-                (_, true) => tr("This session, for recordings started here by hand"),
+            let how = match (g.scope.as_str(), g.window, g.levels) {
+                ("always", _, true) => tr("Always, to show the sound levels (nothing is recorded)"),
+                (_, _, true) => tr("This session, to show the sound levels (nothing is recorded)"),
+                ("always", _, _) => tr("Always, for recordings started here by hand"),
+                (_, true, _) => tr("This session, for recordings started here by hand"),
                 _ => tr("This session, while that process runs"),
             };
             let what = match (g.mic, g.sound) {

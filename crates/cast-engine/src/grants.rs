@@ -6,6 +6,9 @@
 //!   by hand in it (the window says so; a start it relays from elsewhere is asked). Kept in a file of the person's,
 //!   read when the service starts: a same-user program that writes that file can at most skip a dialog for a click the
 //!   person made in the window.
+//! - the window's sound meters: "this session" or "always", like the window's, for showing the levels of the microphone
+//!   and the computer's sound in the app only (nothing recorded); a grant of theirs never lets anything be recorded,
+//!   and one that lets the window record those sounds lets the meters show them too.
 //! - "this session": the window, or one other program's very process (its pid and when it started, checked with its
 //!   pidfd): it ends when that process ends, or when the service does (memory only, never in the file). Another process
 //!   of the same program is asked.
@@ -23,6 +26,9 @@ pub enum Who {
     /// Kalango Cast's window: the app that started this service, or its registered consent handler (both known by the
     /// secret the app gave the service). It decides the person's questions already.
     Window,
+    /// The window's sound meters: they read the microphone and the computer's sound in the app, only to show their
+    /// levels (nothing is recorded, kept or sent).
+    Levels,
     /// One process of another program: its pid and its start (clock ticks since boot), as the service checked them with
     /// its pidfd; the executable it runs, to name it.
     Process { pid: u32, start: u64, path: String },
@@ -117,6 +123,7 @@ impl Grant {
     pub fn key(&self) -> String {
         match &self.who {
             Who::Window => format!("{}:window", self.scope.word()),
+            Who::Levels => format!("{}:levels", self.scope.word()),
             Who::Process { pid, start, .. } => format!("{}:process:{pid}:{start}", self.scope.word()),
         }
     }
@@ -124,7 +131,7 @@ impl Grant {
     /// Whether it lets `who` capture this without asking: the very window or process, and no sound it was not allowed.
     pub fn covers(&self, who: &Who, sounds: &Sounds) -> bool {
         let same = match (&self.who, who) {
-            (Who::Window, Who::Window) => true,
+            (Who::Window, Who::Window) | (Who::Levels, Who::Levels) => true,
             (Who::Process { pid, start, .. }, Who::Process { pid: p, start: s, .. }) => (pid, start) == (p, s),
             _ => false,
         };
@@ -181,7 +188,7 @@ impl Grants {
     pub fn forget_ended(&self, alive: impl Fn(u32, u64) -> bool) {
         self.lock().retain(|g| match g.who {
             Who::Process { pid, start, .. } => alive(pid, start),
-            Who::Window => true,
+            Who::Window | Who::Levels => true,
         });
     }
 
@@ -198,9 +205,10 @@ impl Grants {
     }
 
     /// Gives `who` a grant (what it may capture adds to what an earlier grant of the same scope allowed). "Always" is
-    /// for the window only, and written to the file first: if it cannot be, nothing changes and why is said.
+    /// for the window (and its meters) only, and written to the file first: if it cannot be, nothing changes and why is
+    /// said.
     pub fn grant(&self, g: Grant) -> Result<(), String> {
-        if g.scope == Scope::Always && g.who != Who::Window {
+        if g.scope == Scope::Always && !kept_always(&g.who) {
             return Err(cast_core::tr("only Kalango Cast's own window can be allowed always").to_string());
         }
         let mut list = self.lock();
@@ -233,11 +241,26 @@ impl Grants {
         Ok(true)
     }
 
-    /// Writes the "always" grant of `list` to the file (nothing else is ever kept there).
+    /// Writes the "always" grants of `list` to the file: the window's and its meters' (nothing else is ever kept there).
     fn persist(&self, list: &[Grant]) -> Result<(), String> {
         let Some(file) = &self.file else { return Ok(()) };
-        let always = list.iter().find(|g| g.scope == Scope::Always && g.who == Who::Window);
-        write_file(file, always).map_err(|e| cast_core::text::humane(&e.to_string()))
+        let always: Vec<&Grant> =
+            [Who::Window, Who::Levels].iter().filter_map(|who| list.iter().find(|g| g.scope == Scope::Always && g.who == *who)).collect();
+        write_file(file, &always).map_err(|e| cast_core::text::humane(&e.to_string()))
+    }
+}
+
+/// Who may be allowed always: the window and its meters (kept in the file, one grant each).
+fn kept_always(who: &Who) -> bool {
+    matches!(who, Who::Window | Who::Levels)
+}
+
+/// A kept grant's word in the file.
+fn kept_word(who: &Who) -> Option<&'static str> {
+    match who {
+        Who::Window => Some("window"),
+        Who::Levels => Some("levels"),
+        Who::Process { .. } => None,
     }
 }
 
@@ -263,12 +286,19 @@ fn read_file(file: &Path) -> Result<Vec<Grant>, String> {
     if lines.next() != Some(HEADER) {
         return Err(cast_core::tr("the file of permissions is not in a format this service knows").to_string());
     }
-    // (one grant at most: the window's)
-    Ok(lines.filter_map(parse_line).take(1).collect())
+    // (one grant at most for each: the window's and its meters')
+    let mut list: Vec<Grant> = Vec::new();
+    for g in lines.filter_map(parse_line) {
+        if !list.iter().any(|o| o.who == g.who) {
+            list.push(g);
+        }
+    }
+    Ok(list)
 }
 
-/// The window's "always" grant from its line: exactly `{"who":"window","mic":…,"sound":…,"since":…}`, with the programs'
-/// and files' sounds it allows in `"others"` when there are any, nothing more.
+/// The window's (or its meters') "always" grant from its line: exactly `{"who":"window","mic":…,"sound":…,"since":…}`
+/// (`"levels"` for the meters), with the programs' and files' sounds it allows in `"others"` when there are any, nothing
+/// more.
 fn parse_line(line: &str) -> Option<Grant> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     let o = v.as_object()?;
@@ -277,26 +307,32 @@ fn parse_line(line: &str) -> Option<Grant> {
         Some(v) => serde_json::from_value(v.clone()).ok()?,
         None => Vec::new(),
     };
-    if o.len() != known.len() + usize::from(o.contains_key("others")) || !known.iter().all(|k| o.contains_key(*k)) || o["who"] != "window" {
+    if o.len() != known.len() + usize::from(o.contains_key("others")) || !known.iter().all(|k| o.contains_key(*k)) {
         return None;
     }
+    let who = match o["who"].as_str()? {
+        "window" => Who::Window,
+        "levels" => Who::Levels,
+        _ => return None,
+    };
     if others.len() > MOST_OTHERS {
         return None;
     }
     let sounds = Sounds { mic: o["mic"].as_bool()?, computer: o["sound"].as_bool()?, others };
-    Some(Grant { who: Who::Window, scope: Scope::Always, sounds, since: o["since"].as_u64()? })
+    Some(Grant { who, scope: Scope::Always, sounds, since: o["since"].as_u64()? })
 }
 
-/// Writes the window's "always" grant (or none) to `file`, all at once: a new file of ours (0600) beside it, synced,
+/// Writes the window's and its meters' "always" grants (or none) to `file`, all at once: a new file of ours (0600) beside it, synced,
 /// then put in its place (a crash leaves the old file or the new, never half of one). The folder is made (0700).
-fn write_file(file: &Path, always: Option<&Grant>) -> std::io::Result<()> {
+fn write_file(file: &Path, always: &[&Grant]) -> std::io::Result<()> {
     let dir = file.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
     if !dir.exists() {
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
     }
     let mut text = format!("{HEADER}\n");
-    if let Some(g) = always {
-        let mut line = serde_json::json!({"who": "window", "mic": g.sounds.mic, "sound": g.sounds.computer, "since": g.since});
+    for g in always {
+        let Some(who) = kept_word(&g.who) else { continue };
+        let mut line = serde_json::json!({"who": who, "mic": g.sounds.mic, "sound": g.sounds.computer, "since": g.since});
         if !g.sounds.others.is_empty() {
             line["others"] = serde_json::to_value(&g.sounds.others).map_err(std::io::Error::other)?;
         }
@@ -557,6 +593,34 @@ mod tests {
 
     fn grant(who: Who, scope: Scope, mic: bool, sound: bool) -> Grant {
         Grant { who, scope, sounds: heard(mic, sound), since: 1 }
+    }
+
+    /// The meters' grant is their own: it lets the meters show the sounds it was given and never lets anything be
+    /// recorded; kept "always" beside the window's, each read back as itself, each removed by itself.
+    #[test]
+    fn the_meters_grant_lets_only_the_meters_show_levels() {
+        let dir = folder("levels");
+        let file = dir.join("cast-grants");
+        let g = Grants::from_file(file.clone());
+        g.grant(grant(Who::Levels, Scope::Always, true, true)).unwrap();
+        assert_eq!(g.allows(&Who::Levels, &heard(true, true)), Some(Scope::Always));
+        assert_eq!(g.allows(&Who::Window, &heard(true, false)), None, "never a recording");
+        assert_eq!(g.allows(&process(10, 500), &heard(false, false)), None);
+        g.grant(grant(Who::Window, Scope::Always, true, false)).unwrap();
+        let back = Grants::from_file(file.clone());
+        assert_eq!(back.problem(), None);
+        assert_eq!(back.allows(&Who::Levels, &heard(true, true)), Some(Scope::Always));
+        assert_eq!(back.allows(&Who::Window, &heard(true, false)), Some(Scope::Always));
+        assert_eq!(back.allows(&Who::Window, &heard(true, true)), None, "the window's own, as it was given");
+        assert!(back.revoke("always:levels").unwrap());
+        let back = Grants::from_file(file);
+        assert_eq!(back.allows(&Who::Levels, &heard(false, true)), None);
+        assert_eq!(back.allows(&Who::Window, &heard(true, false)), Some(Scope::Always));
+        // the meters for this session: memory only
+        back.grant(grant(Who::Levels, Scope::Session, false, true)).unwrap();
+        assert_eq!(back.allows(&Who::Levels, &heard(false, true)), Some(Scope::Session));
+        assert_eq!(back.list().iter().map(Grant::key).collect::<Vec<_>>(), ["always:window", "session:levels"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A process's grant lets only that very process through (another process of the same program, or the same pid

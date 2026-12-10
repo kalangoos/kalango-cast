@@ -356,5 +356,11 @@
   "The person denied this request: nothing was recorded": "A pessoa negou este pedido: nada foi gravado",
   "This request expired before the person answered: nothing was recorded. Ask again": "Este pedido expirou antes de a pessoa responder: nada foi gravado. Peça de novo",
   "Another request replaced this one before the person answered: nothing was recorded. Ask again": "Outro pedido entrou no lugar deste antes de a pessoa responder: nada foi gravado. Peça de novo",
-  "This request was withdrawn by the program that made it: nothing was recorded": "Este pedido foi retirado pelo programa que o fez: nada foi gravado"
+  "This request was withdrawn by the program that made it: nothing was recorded": "Este pedido foi retirado pelo programa que o fez: nada foi gravado",
+  "Sound levels only, in the meters of Kalango Cast's window": "Só os níveis de som, nos medidores da janela do Kalango Cast",
+  "none: nothing is recorded, kept or sent": "nenhum: nada é gravado, guardado nem enviado",
+  "Show the sound levels of {sounds} in Kalango Cast's meters. Nothing is recorded, kept or sent.": "Mostrar os níveis de som de {sounds} nos medidores do Kalango Cast. Nada é gravado, guardado nem enviado.",
+  "the microphone and the computer's sound": "o microfone e o som do computador",
+  "the microphone": "o microfone",
+  "the computer's sound": "o som do computador"
 }

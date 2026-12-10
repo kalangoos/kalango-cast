@@ -402,6 +402,7 @@ pub fn grant_rows(v: &Value) -> Vec<crate::model::GrantRow> {
                 key: g["key"].as_str()?.to_string(),
                 scope: g["scope"].as_str()?.to_string(),
                 window: g["who"] == "window",
+                levels: g["who"] == "levels",
                 pid: g["who"]["pid"].as_u64().and_then(|p| u32::try_from(p).ok()),
                 path: g["who"]["path"].as_str().unwrap_or_default().to_string(),
                 mic: g["mic"].as_bool().unwrap_or(false),

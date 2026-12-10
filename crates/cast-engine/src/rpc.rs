@@ -2472,7 +2472,7 @@ impl Asks {
     /// For how long the person may allow it beyond this request.
     fn scopes(&self) -> Vec<&'static str> {
         match &self.grant {
-            Some((Who::Window, ..)) => vec![Scope::Session.word(), Scope::Always.word()],
+            Some((Who::Window | Who::Levels, ..)) => vec![Scope::Session.word(), Scope::Always.word()],
             Some((Who::Process { .. }, ..)) => vec![Scope::Session.word()],
             None => Vec::new(),
         }
@@ -2488,6 +2488,7 @@ fn captures(c: &Option<AudioChoice>) -> bool {
 fn grant_json(g: &Grant) -> Value {
     let who = match &g.who {
         Who::Window => json!("window"),
+        Who::Levels => json!("levels"),
         Who::Process { pid, start, path } => json!({"pid": pid, "start": start, "path": path}),
     };
     let others: Vec<String> = g.sounds.others.iter().map(OtherSound::label).collect();
@@ -3583,6 +3584,72 @@ impl Daemon {
         Ok((used, facts))
     }
 
+    /// Whether the window's sound meters may read the microphone and/or the computer's sound (`mic`, `sound`): the app
+    /// reads them only to show their levels (nothing is recorded, kept or sent), and only once the person allowed it
+    /// like a recording: a grant of the meters' own ("this session" or "always"), or one that lets the window record
+    /// those sounds. With `"ask": true` (the person pressed "Show levels") the person is asked in the same dialog, for
+    /// now, this session or always; otherwise nobody is asked. The window only (its secret).
+    fn levels_allow(&self, ctx: Option<&ConnCtx>, exe: Option<&Exe>, params: &Value) -> Result<Value, RpcError> {
+        self.authenticate(params)?;
+        let flag = |name: &str| match params.get(name) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err((-32602, format!("{name}: {}", tr("expected true or false")))),
+        };
+        let sounds = Sounds { mic: flag("mic")?, computer: flag("sound")?, others: Vec::new() };
+        let ask = flag("ask")?;
+        if self.consent == Consent::Allow {
+            return Ok(json!({"allowed": true, "scope": "allow"}));
+        }
+        let requester = requester_of(ctx);
+        let key = format!("levels:{}:{}", sounds.mic, sounds.computer);
+        // allowed for longer: the meters' own grant, or the window's to record these very sounds
+        if let Some(scope) = self.grants.allows(&Who::Levels, &sounds).or_else(|| self.grants.allows(&Who::Window, &sounds)) {
+            // the question the person answered for longer is used up by it (it waits for nobody)
+            let mut slot = lock(&self.pending);
+            if slot.as_ref().is_some_and(|p| p.fingerprint == key && p.requester == requester && p.approved) {
+                *slot = None;
+            }
+            return Ok(json!({"allowed": true, "scope": scope.word()}));
+        }
+        if !ask {
+            return Ok(json!({"allowed": false}));
+        }
+        let from_window = self.is_caller_window(ctx);
+        let verified = ctx.is_some_and(|c| c.pidfd.is_some());
+        let heard = |on: bool| audio_text(&Some(if on { AudioChoice::Default } else { AudioChoice::Off }));
+        let asks = Asks { grant: Some((Who::Levels, sounds.clone())), note: String::new(), by_hand: true };
+        let facts = Facts {
+            program: program_of(requester, from_window, exe, verified),
+            source: tr("Sound levels only, in the meters of Kalango Cast's window").into(),
+            mic: heard(sounds.mic),
+            desktop_audio: heard(sounds.computer),
+            file: tr("none: nothing is recorded, kept or sent").into(),
+            window: from_window,
+            scopes: asks.scopes(),
+            ..Facts::default()
+        };
+        let what = trf(
+            "Show the sound levels of {sounds} in Kalango Cast's meters. Nothing is recorded, kept or sent.",
+            &[(
+                "sounds",
+                match (sounds.mic, sounds.computer) {
+                    (true, true) => tr("the microphone and the computer's sound"),
+                    (true, false) => tr("the microphone"),
+                    _ => tr("the computer's sound"),
+                }
+                .to_string(),
+            )],
+        );
+        let _asking = lock(&self.asking);
+        self.prompt_gate(&key, requester, None, exe, &asks)?;
+        match self.check_consent(key, what, facts, requester, None, exe, &asks)? {
+            Some(_) => Ok(json!({"allowed": true, "scope": "once"})),
+            // allowed for longer meanwhile (the person chose it in the dialog): said as such
+            None => Ok(json!({"allowed": true, "scope": self.grants.allows(&Who::Levels, &sounds).map_or("allow", Scope::word)})),
+        }
+    }
+
     fn preview_start(&self, ctx: Option<&ConnCtx>, exe: Option<&Exe>, params: &Value) -> Result<Value, RpcError> {
         let app = |e: String| (-32000, e);
         self.authenticate(params)?;
@@ -4063,7 +4130,7 @@ impl Daemon {
             let Some((who, sounds)) = p.grant.clone() else {
                 return Err((-32602, tr("This program can be allowed only for this request").to_string()));
             };
-            if scope == Scope::Always && who != Who::Window {
+            if scope == Scope::Always && !matches!(who, Who::Window | Who::Levels) {
                 return Err((
                     -32602,
                     tr("Only Kalango Cast's own window can be allowed always; another program, for this session at most").to_string(),
@@ -4192,6 +4259,7 @@ impl Daemon {
             }
             "consent.handler.register" => self.register_handler(ctx, params),
             "preview.start" => self.preview_start(ctx, exe.as_ref(), params),
+            "levels.allow" => self.levels_allow(ctx, exe.as_ref(), params),
             "preview.stop" => {
                 self.authenticate(params)?;
                 self.core.stop_preview();
@@ -11261,6 +11329,62 @@ mod tests {
         }
         assert_ne!(call_from(&d, &clean_ctx, "record.start", p)["error"]["code"], CONSENT_REQUIRED, "no longer traced: allowed");
         let _ = (clean.kill(), clean.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window's meters read the sounds only once the person allowed it like a recording (critic r1: they opened the
+    /// microphone and the computer's sound as soon as their page showed): nobody is asked until the person presses "Show
+    /// levels"; then the same dialog, with the same choices; "this session" or "always" lets them start by themselves,
+    /// as a grant to record those very sounds does; a grant of the meters never lets a recording start unasked; only
+    /// the window (its secret) asks.
+    #[test]
+    fn the_meters_read_the_sounds_only_once_the_person_allowed_it() {
+        let dir = scratch("levels-allow");
+        let me = std::process::id();
+        let owner = Peer { pid: me, uid: my_uid(), start: process_start(me), exe: None };
+        let (d, log) = app_daemon(Consent::Ask);
+        let d = d.with_owner(Some(owner)).with_grants(Grants::from_file(dir.join("cast-grants")));
+        let mut window = verified(me, 1);
+        window.exe = None;
+        let both = json!({"secret": SECRET, "mic": true, "sound": true});
+        let mut asked_for = both.clone();
+        asked_for["ask"] = json!(true);
+        // not allowed, and nobody asked
+        assert_eq!(call_from(&d, &window, "levels.allow", both.clone())["result"], json!({"allowed": false}));
+        assert_eq!(questions(&log), 0);
+        // without the window's secret: refused, nobody asked
+        assert_eq!(call_from(&d, &window, "levels.allow", json!({"mic": true, "ask": true}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(questions(&log), 0);
+        // asked for: the dialog, every choice offered, the request named for the window
+        let r = call_from(&d, &window, "levels.allow", asked_for.clone());
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        assert!(r["error"]["data"]["request_id"].is_string(), "{r}");
+        let (token, facts) = asked(&log);
+        assert!(facts.window && facts.scopes == vec!["session", "always"], "{facts:?}");
+        assert_eq!((facts.mic.as_str(), facts.desktop_audio.as_str()), (tr("ON — the default device"), tr("ON — the default device")));
+        // only now: that once
+        assert_eq!(approve_for(&d, &token, "once")["result"]["approved"], true);
+        assert_eq!(call_from(&d, &window, "levels.allow", asked_for.clone())["result"], json!({"allowed": true, "scope": "once"}));
+        assert_eq!(call_from(&d, &window, "levels.allow", both.clone())["result"]["allowed"], false, "only that once");
+        // this session: by themselves from now on, the answered question used up; never a recording
+        assert_eq!(call_from(&d, &window, "levels.allow", asked_for.clone())["error"]["code"], CONSENT_REQUIRED);
+        let (token, _) = asked(&log);
+        assert_eq!(approve_for(&d, &token, "session")["result"]["approved"], true);
+        assert_eq!(call_from(&d, &window, "levels.allow", asked_for.clone())["result"]["scope"], "session");
+        assert!(lock(&d.pending).is_none(), "the answered question is used up");
+        assert_eq!(call_from(&d, &window, "levels.allow", both.clone())["result"]["scope"], "session");
+        let mut by_hand = start_params(&dir.join("a.mp4"));
+        by_hand["by_hand"] = json!(true);
+        assert_eq!(call_from(&d, &window, "record.start", by_hand)["error"]["code"], CONSENT_REQUIRED, "a recording is asked");
+        lock(&d.pending).take();
+        // a grant to record the microphone lets the meters show it (and only it)
+        let (d, log) = app_daemon(Consent::Ask);
+        let d = d.with_owner(Some(Peer { pid: me, uid: my_uid(), start: process_start(me), exe: None }));
+        d.grants.grant(Grant { who: Who::Window, scope: Scope::Always, sounds: Sounds { mic: true, ..Sounds::default() }, since: 1 }).unwrap();
+        let mic = json!({"secret": SECRET, "mic": true});
+        assert_eq!(call_from(&d, &window, "levels.allow", mic)["result"], json!({"allowed": true, "scope": "always"}));
+        assert_eq!(call_from(&d, &window, "levels.allow", both)["result"]["allowed"], false);
+        assert_eq!(questions(&log), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

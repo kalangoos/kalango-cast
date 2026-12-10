@@ -1330,5 +1330,14 @@
   "{what}?": "{what}?",
   "The clip was asked for: the Studio says how it went.": "Clipe pedido: o Estúdio diz como foi.",
   "screens hidden": "telas escondidas",
-  "local vision (Kalango Cast does not use it yet)": "visão local (o Kalango Cast ainda não usa)"
+  "local vision (Kalango Cast does not use it yet)": "visão local (o Kalango Cast ainda não usa)",
+  "Kalango Cast's sound meters": "Medidores de som do Kalango Cast",
+  "Always, to show the sound levels (nothing is recorded)": "Sempre, para mostrar os níveis de som (nada é gravado)",
+  "This session, to show the sound levels (nothing is recorded)": "Nesta sessão, para mostrar os níveis de som (nada é gravado)",
+  "The sound levels' request was replaced by a different one: press Show levels again.": "O pedido dos níveis de som foi trocado por outro: aperte Mostrar níveis de novo.",
+  "You did not allow the sound levels: the meters stay off.": "Você não permitiu os níveis de som: os medidores ficam parados.",
+  "The sound levels' request expired without an answer.": "O pedido dos níveis de som expirou sem resposta.",
+  "The meters read the sound only with your permission.": "Os medidores só leem o som com a sua permissão.",
+  "Show levels": "Mostrar níveis",
+  "The meters were not allowed.": "Os medidores não foram permitidos."
 }
