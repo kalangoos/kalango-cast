@@ -757,9 +757,11 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                     rows.remove(&r);
                 }
                 let total: u64 = recs.iter().map(|r| r.bytes).sum();
+                // the recordings themselves: a recording's other files (its 9:16, its ISO, the .otio's sound tracks) are not more recordings
+                let made = recs.iter().filter(|r| !family(&r.path).1).count();
                 let args =
-                    [("n", recs.len().to_string()), ("size", human_size(total)), ("dir", cast_core::text::escape_unsafe(&dir.display().to_string()))];
-                summary.set_label(&if recs.len() == 1 {
+                    [("n", made.to_string()), ("size", human_size(total)), ("dir", cast_core::text::escape_unsafe(&dir.display().to_string()))];
+                summary.set_label(&if made == 1 {
                     trf("1 recording · {size} · {dir}", &args)
                 } else {
                     trf("{n} recordings · {size} · {dir}", &args)
