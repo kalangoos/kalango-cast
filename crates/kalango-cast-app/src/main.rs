@@ -38,6 +38,7 @@ mod levels;
 mod model;
 mod motion;
 mod obsws;
+mod otio_export;
 mod panic_key;
 mod performance;
 mod phone;

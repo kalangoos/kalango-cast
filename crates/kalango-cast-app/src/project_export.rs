@@ -8,7 +8,8 @@
 //! twice: the ISO files hold the same sounds as the recording's tracks); its markers on the frame grid. The engine keeps
 //! no record of scene switches (no file beside the recording says when a scene changed), so a recording is one clip.
 //!
-//! The generators are pure (a [`Project`] in, text out); [`gather`] reads the files (off the GTK thread).
+//! The generators are pure (a [`Project`] in, text out); [`gather`] reads the files (off the GTK thread). The `.otio` is
+//! [`crate::otio_export`]'s: each sound in a file of its own, only the mix playing ([`Kind::export`]).
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -20,12 +21,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cast_core::markers::Marker;
 use cast_core::{tr, trf};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 /// The rates a project can have: a recording's measured rate is snapped to the nearest.
 pub const RATES: [u32; 5] = [24, 25, 30, 50, 60];
 /// The engine's default rate: taken when a picture's frames say nothing of the rate it was captured at.
-const FALLBACK_RATE: u32 = 60;
+pub(crate) const FALLBACK_RATE: u32 = 60;
 /// The picture size of a project with no picture (a sound file alone): an editor's sequence needs one.
 const FALLBACK_SIZE: (u32, u32) = (1920, 1080);
 /// The sound's sample rate (the engine records Opus at 48 kHz).
@@ -96,12 +96,14 @@ impl Kind {
         }
     }
 
-    pub fn render(self, p: &Project) -> String {
+    /// Its file's text for the recording at `path` (the files read off the GTK thread): the OTIO's from its own files
+    /// ([`crate::otio_export`]), the others' from [`gather`].
+    pub fn export(self, path: &Path) -> Result<String, String> {
         match self {
-            Kind::Resolve => fcpxml(p, false),
-            Kind::FinalCut => fcpxml(p, true),
-            Kind::Premiere => xmeml(p),
-            Kind::Otio => otio(p),
+            Kind::Resolve => gather(path).map(|p| fcpxml(&p, false)),
+            Kind::FinalCut => gather(path).map(|p| fcpxml(&p, true)),
+            Kind::Premiere => gather(path).map(|p| xmeml(&p)),
+            Kind::Otio => crate::otio_export::gather(path).map(|t| crate::otio_export::otio(&t)),
         }
     }
 }
@@ -137,7 +139,7 @@ impl Media {
         self.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
     }
 
-    fn file_name(&self) -> String {
+    pub(crate) fn file_name(&self) -> String {
         self.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
     }
 
@@ -220,13 +222,13 @@ pub fn main_recording(path: &Path) -> Option<PathBuf> {
     main.is_file().then_some(main)
 }
 
-fn shown(p: &Path) -> String {
+pub(crate) fn shown(p: &Path) -> String {
     cast_core::text::escape_unsafe(&p.display().to_string())
 }
 
 /// What a file holds, in frames of `fps`: the picture's length when it has one (the clip is the picture), the longest
 /// sound's otherwise.
-fn media_of(path: &Path, i: &cast_mux::inspect::Inspection, fps: u32) -> Media {
+pub(crate) fn media_of(path: &Path, i: &cast_mux::inspect::Inspection, fps: u32) -> Media {
     let video = i.video().filter(|v| v.samples > 0);
     let end_s = match video {
         Some(v) => v.end_s(),
@@ -643,106 +645,6 @@ pub fn xmeml(p: &Project) -> String {
     x.out
 }
 
-/// OpenTimelineIO (the JSON of `.otio`: `Timeline.1`, `Stack.1`, `Track.1`, `Clip.2`, `ExternalReference.1`,
-/// `Marker.2`): the picture on a video track, each sound on an audio track of its own when they come from the ISO
-/// files (the recording's own clip on one audio track otherwise: OTIO cannot point at one track of a file; a player
-/// plays the one the file says, its mix), the markers on the recording's clip.
-pub fn otio(p: &Project) -> String {
-    let rate = p.fps as f64;
-    let rt = |v: u64| json!({ "OTIO_SCHEMA": "RationalTime.1", "rate": rate, "value": v as f64 });
-    let range = |start: u64, duration: u64| json!({ "OTIO_SCHEMA": "TimeRange.1", "start_time": rt(start), "duration": rt(duration) });
-    let markers = |on: bool| -> Vec<Value> {
-        if !on {
-            return Vec::new();
-        }
-        p.markers
-            .iter()
-            .map(|(f, label)| {
-                json!({
-                    "OTIO_SCHEMA": "Marker.2",
-                    "metadata": {},
-                    "name": label,
-                    "color": "PURPLE",
-                    "marked_range": range(*f, 1),
-                    "comment": "",
-                })
-            })
-            .collect()
-    };
-    let clip = |m: &Media, name: String, markers: Vec<Value>, metadata: Value| {
-        json!({
-            "OTIO_SCHEMA": "Clip.2",
-            "metadata": metadata,
-            "name": name,
-            "source_range": range(0, m.frames),
-            "effects": [],
-            "markers": markers,
-            "enabled": true,
-            "media_references": {
-                "DEFAULT_MEDIA": {
-                    "OTIO_SCHEMA": "ExternalReference.1",
-                    "metadata": {},
-                    "name": m.file_name(),
-                    "available_range": range(0, m.frames),
-                    "available_image_bounds": null,
-                    "target_url": file_url(&m.path, false),
-                }
-            },
-            "active_media_reference_key": "DEFAULT_MEDIA",
-        })
-    };
-    let track = |name: String, kind: &str, children: Vec<Value>| {
-        json!({
-            "OTIO_SCHEMA": "Track.1",
-            "metadata": {},
-            "name": name,
-            "source_range": null,
-            "effects": [],
-            "markers": [],
-            "enabled": true,
-            "children": children,
-            "kind": kind,
-        })
-    };
-    let mut tracks = Vec::new();
-    let has_video = p.main.video.is_some();
-    if has_video {
-        tracks.push(track("V1".into(), "Video", vec![clip(&p.main, p.main.name(), markers(true), json!({}))]));
-    }
-    if p.iso.is_empty() {
-        if !p.main.sounds.is_empty() {
-            let sounds: Vec<&str> = p.main.sounds.iter().map(|s| s.name.as_str()).collect();
-            // (the track the file plays, its first, when it is the mix of the others)
-            let mix = p.main.mix.then_some(1);
-            let meta = json!({ "kalango_cast": { "sound_tracks": sounds, "mix_track": mix } });
-            tracks.push(track("A1".into(), "Audio", vec![clip(&p.main, p.main.name(), markers(!has_video), meta)]));
-        }
-    } else {
-        for (k, (m, s)) in p.iso.iter().zip(p.main.sources()).enumerate() {
-            tracks.push(track(format!("A{} · {}", k + 1, s.name), "Audio", vec![clip(m, m.name(), Vec::new(), json!({}))]));
-        }
-    }
-    let timeline = json!({
-        "OTIO_SCHEMA": "Timeline.1",
-        "metadata": { "kalango_cast": { "fps": p.fps } },
-        "name": p.name,
-        "global_start_time": rt(0),
-        "tracks": {
-            "OTIO_SCHEMA": "Stack.1",
-            "metadata": {},
-            "name": "tracks",
-            "source_range": null,
-            "effects": [],
-            "markers": [],
-            "enabled": true,
-            "children": tracks,
-        },
-    });
-    let mut out = serde_json::to_string_pretty(&timeline).unwrap_or_default();
-    out.push('\n');
-    out
-}
-
 /// Tells the temporary files of one process apart.
 static TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -866,13 +768,13 @@ pub fn run_auto(auto: &Auto, recording: &Path) -> Option<AutoDone> {
         return None;
     }
     let file = recording.file_name().map(|n| cast_core::text::escape_unsafe(&n.to_string_lossy())).unwrap_or_default();
-    let project = match gather(recording) {
-        Ok(p) => p,
-        Err(why) => return Some(AutoDone { said: why, open: None }),
-    };
     let mut written: Vec<(Kind, PathBuf)> = Vec::new();
     for k in &auto.kinds {
-        match write_beside(recording, *k, &k.render(&project)) {
+        let text = match k.export(recording) {
+            Ok(t) => t,
+            Err(why) => return Some(AutoDone { said: why, open: None }),
+        };
+        match write_beside(recording, *k, &text) {
             Ok(p) => written.push((*k, p)),
             Err(e) => {
                 let said = trf("Could not write the project file next to {file}: {why}", &[("file", file), ("why", e.to_string())]);
@@ -909,15 +811,15 @@ pub fn recording_saved(recording: PathBuf) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
 
     /// A path with what names really have: pt-BR accents, the recorder's " · ", the XML and URL special characters.
-    const DIR: &str = "/home/pessoa/Vídeos/Aulas & <provas> #1";
-    const STEM: &str = "Gravação · aula \"1\" 100% ç?";
+    pub(crate) const DIR: &str = "/home/pessoa/Vídeos/Aulas & <provas> #1";
+    pub(crate) const STEM: &str = "Gravação · aula \"1\" 100% ç?";
 
-    fn media(path: &str, video: bool, sounds: &[&str], frames: u64) -> Media {
+    pub(crate) fn media(path: &str, video: bool, sounds: &[&str], frames: u64) -> Media {
         Media {
             path: PathBuf::from(path),
             video: video.then_some((1366, 768)),
@@ -928,7 +830,7 @@ mod tests {
     }
 
     /// Labels that break naive writers: quotes, the five XML characters, a new line, a control character, an emoji.
-    fn labels(n: usize) -> Vec<String> {
+    pub(crate) fn labels(n: usize) -> Vec<String> {
         let odd = ["Intro", "\"aspas\" & <tags> 'x'", "linha\nnova\tcom tab", "sino\u{7}", "emoji 🎬", "Capítulo · ação"];
         (0..n).map(|k| if k < odd.len() { odd[k].to_string() } else { format!("Marcador {k}") }).collect()
     }
@@ -963,7 +865,7 @@ mod tests {
     }
 
     /// The path a `file://` URL names, its percent-encoding undone (bytes: a path need not be UTF-8).
-    fn url_path(url: &str, prefix: &str) -> Vec<u8> {
+    pub(crate) fn url_path(url: &str, prefix: &str) -> Vec<u8> {
         let rest = url.strip_prefix(prefix).unwrap_or_else(|| panic!("{url} does not start with {prefix}"));
         assert!(rest.starts_with('/'), "{url}: an absolute path");
         let b = rest.as_bytes();
@@ -1146,99 +1048,10 @@ mod tests {
         }
     }
 
-    /// Every OTIO object: its schema is one OTIO knows, with the fields it has.
-    fn check_otio_object(v: &Value, fps: u32, schemas: &mut Vec<String>) {
-        match v {
-            Value::Object(o) => {
-                if let Some(s) = o.get("OTIO_SCHEMA").and_then(Value::as_str) {
-                    schemas.push(s.to_string());
-                    let fields: &[&str] = match s {
-                        "Timeline.1" => &["metadata", "name", "global_start_time", "tracks"],
-                        "Stack.1" | "Track.1" => &["metadata", "name", "source_range", "effects", "markers", "enabled", "children"],
-                        "Clip.2" => {
-                            &["metadata", "name", "source_range", "effects", "markers", "enabled", "media_references", "active_media_reference_key"]
-                        }
-                        "ExternalReference.1" => &["metadata", "name", "available_range", "target_url"],
-                        "Marker.2" => &["metadata", "name", "color", "marked_range", "comment"],
-                        "RationalTime.1" => &["rate", "value"],
-                        "TimeRange.1" => &["start_time", "duration"],
-                        other => panic!("{other}: not a schema of ours"),
-                    };
-                    for f in fields {
-                        assert!(o.contains_key(*f), "{s} without {f}");
-                    }
-                    if s == "RationalTime.1" {
-                        assert_eq!(o["rate"].as_f64(), Some(fps as f64), "every time at the project's rate");
-                        let value = o["value"].as_f64().unwrap();
-                        assert!(value >= 0.0 && value.fract() == 0.0, "on the frame grid: {value}");
-                    }
-                    if s == "Track.1" {
-                        assert!(matches!(o["kind"].as_str(), Some("Video" | "Audio")));
-                    }
-                }
-                o.values().for_each(|v| check_otio_object(v, fps, schemas));
-            }
-            Value::Array(a) => a.iter().for_each(|v| check_otio_object(v, fps, schemas)),
-            _ => {}
-        }
-    }
-
-    fn frames_of(range: &Value) -> (u64, u64) {
-        (range["start_time"]["value"].as_f64().unwrap() as u64, range["duration"]["value"].as_f64().unwrap() as u64)
-    }
-
-    /// The OTIO's schemas, times, media and markers, against the project it was made of.
-    fn check_otio(text: &str, p: &Project) {
-        let v: Value = serde_json::from_str(text).unwrap();
-        let mut schemas = Vec::new();
-        check_otio_object(&v, p.fps, &mut schemas);
-        assert_eq!(v["OTIO_SCHEMA"], "Timeline.1");
-        assert_eq!(v["name"], p.name.as_str());
-        assert_eq!(v["tracks"]["OTIO_SCHEMA"], "Stack.1");
-        let tracks = v["tracks"]["children"].as_array().unwrap();
-        let kinds: Vec<&str> = tracks.iter().map(|t| t["kind"].as_str().unwrap()).collect();
-        let sounds = if p.iso.is_empty() { usize::from(!p.main.sounds.is_empty()) } else { p.iso.len() };
-        let mut want = vec!["Video"; usize::from(p.main.video.is_some())];
-        want.extend(vec!["Audio"; sounds]);
-        assert_eq!(kinds, want);
-        if p.iso.is_empty() && !p.main.sounds.is_empty() {
-            let meta = &tracks.last().unwrap()["children"][0]["metadata"]["kalango_cast"];
-            assert_eq!(meta["sound_tracks"].as_array().unwrap().len(), p.main.sounds.len());
-            assert_eq!(meta["mix_track"].as_u64(), p.main.mix.then_some(1), "the track a player plays");
-        } else {
-            let names: Vec<&str> = tracks.iter().filter(|t| t["kind"] == "Audio").map(|t| t["name"].as_str().unwrap()).collect();
-            let sources: Vec<String> = p.main.sources().iter().enumerate().map(|(k, s)| format!("A{} · {}", k + 1, s.name)).collect();
-            assert_eq!(names, sources, "each source's ISO file, named after it");
-        }
-        let clips: Vec<&Value> = tracks.iter().flat_map(|t| t["children"].as_array().unwrap()).collect();
-        assert!(clips.iter().all(|c| c["OTIO_SCHEMA"] == "Clip.2"));
-        let medias: Vec<&Media> =
-            if p.iso.is_empty() { vec![&p.main; clips.len()] } else { p.main.video.iter().map(|_| &p.main).chain(&p.iso).collect() };
-        for (c, m) in clips.iter().zip(medias) {
-            let key = c["active_media_reference_key"].as_str().unwrap();
-            let r = &c["media_references"][key];
-            assert_eq!(r["OTIO_SCHEMA"], "ExternalReference.1");
-            assert_eq!(url_path(r["target_url"].as_str().unwrap(), "file://"), m.path.as_os_str().as_bytes());
-            assert_eq!(frames_of(&c["source_range"]), (0, m.frames));
-            assert_eq!(frames_of(&r["available_range"]), (0, m.frames));
-        }
-        let marked: Vec<&&Value> = clips.iter().filter(|c| !c["markers"].as_array().unwrap().is_empty()).collect();
-        assert!(marked.len() <= 1, "the markers once, on the recording's clip");
-        let marks: Vec<&Value> = marked.iter().flat_map(|c| c["markers"].as_array().unwrap()).collect();
-        assert_eq!(marks.len(), p.markers.len());
-        for (m, (frame, label)) in marks.iter().zip(&p.markers) {
-            assert_eq!(m["OTIO_SCHEMA"], "Marker.2");
-            assert_eq!(frames_of(&m["marked_range"]), (*frame, 1));
-            assert_eq!(m["name"], label.as_str());
-        }
-        assert_eq!(schemas.iter().filter(|s| *s == "Marker.2").count(), p.markers.len());
-    }
-
     fn check_all(p: &Project) {
         check_fcpxml(&fcpxml(p, false), p, false);
         check_fcpxml(&fcpxml(p, true), p, true);
         check_xmeml(&xmeml(p), p);
-        check_otio(&otio(p), p);
     }
 
     /// Every kind of file, for recordings with and without ISO files, picture, markers: well-formed, every reference
@@ -1271,15 +1084,13 @@ mod tests {
         check_all(&p);
         let x = fcpxml(&p, false);
         assert!(x.contains(&format!("duration=\"{}/60s\"", 48 * 3600 * 60)));
-        let o = otio(&p);
-        assert!(o.contains("10357632.0"), "the last marker's frame, exactly");
         // writing 10 000 markers (beyond the engine's limit) stays far under a frame of the UI's time budget per kB
         p.markers = (0..10_000u64).map(|k| (k * 1000, format!("m{k}"))).collect();
         let t2 = std::time::Instant::now();
-        for k in Kind::ALL {
-            assert!(!k.render(&p).is_empty());
+        for text in [fcpxml(&p, false), fcpxml(&p, true), xmeml(&p)] {
+            assert!(!text.is_empty());
         }
-        eprintln!("1000 markers checked in {:?}; 4 files with 10 000 markers written in {:?}", t.elapsed(), t2.elapsed());
+        eprintln!("1000 markers checked in {:?}; 3 files with 10 000 markers written in {:?}", t.elapsed(), t2.elapsed());
         assert!(t2.elapsed() < std::time::Duration::from_secs(2));
     }
 
@@ -1352,7 +1163,7 @@ mod tests {
         for (k, p) in [project(6, true, true, 9000), project(0, false, true, 30), project(3, false, false, 90)].iter().enumerate() {
             for kind in [Kind::Resolve, Kind::FinalCut, Kind::Premiere] {
                 let f = d.join(format!("{k}-{}", kind.file_name(STEM)));
-                std::fs::write(&f, kind.render(p)).unwrap();
+                std::fs::write(&f, if kind == Kind::Premiere { xmeml(p) } else { fcpxml(p, kind == Kind::FinalCut) }).unwrap();
                 let out = std::process::Command::new(&lint).arg("--noout").arg(&f).output().unwrap();
                 assert!(out.status.success() && out.stderr.is_empty(), "{}: {}", f.display(), String::from_utf8_lossy(&out.stderr));
             }
@@ -1363,7 +1174,7 @@ mod tests {
     const PARAMS: &[u8] =
         &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
-    fn record(path: &Path, video: Option<u32>, sounds: &[&str], secs: u64) {
+    pub(crate) fn record(path: &Path, video: Option<u32>, sounds: &[&str], secs: u64) {
         let config = cast_mux::Config {
             video: video.map(|_| cast_mux::VideoTrack {
                 codec: cast_core::VideoCodec::H264,
@@ -1403,14 +1214,14 @@ mod tests {
         assert!(secs == 0 || finished.is_ok());
     }
 
-    fn folder(name: &str) -> PathBuf {
+    pub(crate) fn folder(name: &str) -> PathBuf {
         let d = cast_core::testing::path(&format!("export-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
     }
 
-    fn mark(path: &Path, at: &[(f64, &str)]) {
+    pub(crate) fn mark(path: &Path, at: &[(f64, &str)]) {
         use std::os::unix::fs::MetadataExt;
         let ino = std::fs::metadata(path).unwrap().ino();
         cast_core::markers::write(path, ino, &at.iter().map(|(t, l)| Marker { at_s: *t, label: l.to_string() }).collect::<Vec<_>>()).unwrap();
@@ -1473,7 +1284,7 @@ mod tests {
     }
 
     /// Makes a file of the writer look like one of the writer's from before the mix: every track enabled, no group.
-    fn every_track_enabled(path: &Path) {
+    pub(crate) fn every_track_enabled(path: &Path) {
         let mut data = std::fs::read(path).unwrap();
         let moov = data.windows(4).position(|w| w == b"moov").unwrap();
         let end = moov + u32::from_be_bytes(data[moov - 4..moov].try_into().unwrap()) as usize - 4;
