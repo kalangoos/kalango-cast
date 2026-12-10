@@ -3384,6 +3384,13 @@ fn show_on_picture(caption: &gtk::Label, style: crate::scenes::CaptionStyle, lin
 
 /// The page (design "Legendas ao vivo"): on, it listens (the microphone only while on, and while `mic`, the Studio's
 /// switch, has it on), shows and writes.
+/// A style card's width as drawn (four in a row at the design's width).
+const STYLE_CARD_W: i32 = 200;
+/// The narrowest window with the page's three columns side by side (the picture's keeps two styles a line).
+const THREE_COLUMNS: i32 = 1500;
+/// The narrowest window with the picture and the delay side by side (the settings under them).
+const TWO_COLUMNS: i32 = 1000;
+
 pub fn page(mic: &gtk::Switch) -> gtk::Box {
     use gtk::glib;
     use gtk::prelude::*;
@@ -3479,13 +3486,16 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
     left.append(&style_caps);
     // the four styles of the design: the one picked goes on every captions layer of the scenes of the profile in use (and
     // turns burning in on when there is none yet), on the page's picture, and, at the top, on the live's captions track
-    let styles = hbox(12);
+    // as many per line as fit (four as drawn, at the design's width; fewer, on more lines, in a narrower window: the
+    // row never holds the window wide)
+    let styles = crate::ui::widgets::flow(STYLE_CARD_W, 12);
+    styles.set_widget_name("cap-styles");
     styles.set_margin_top(8);
     let mut style_cards: Vec<(CaptionStyle, gtk::Box, gtk::Button)> = Vec::new();
     for st in CaptionStyle::ALL {
         let card = vbox(10);
         card.add_css_class("cap-style");
-        card.set_size_request(200, 110);
+        card.set_size_request(STYLE_CARD_W, 110);
         let sample = vbox(0);
         sample.add_css_class("cap-sample");
         sample.set_size_request(180, 60);
@@ -3519,7 +3529,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
             CaptionStyle::Top => "cap-style-top",
         });
         b.update_property(&[gtk::accessible::Property::Label(tr(st.title()))]);
-        styles.append(&b);
+        crate::ui::widgets::flow_add(&styles, &b, STYLE_CARD_W);
         style_cards.push((st, card, b));
     }
     styles.set_vexpand(false);
@@ -3552,6 +3562,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
     middle.set_hexpand(false);
     let dp = vbox(0);
     dp.add_css_class("perf-panel");
+    dp.set_widget_name("cap-delay-panel");
     dp.set_size_request(-1, 190);
     let dt = label(tr("Caption delay"), &["t13", "semibold"]);
     line_height(&dt, 16);
@@ -3929,8 +3940,12 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
     right.append(&mic_note);
     main.append(&right);
     root.append(&main);
-    crate::ui::widgets::reflow(&main, 1300, vec![(right.clone().upcast(), 420)]);
-    crate::ui::widgets::reflow(&body, 1000, vec![(middle.clone().upcast(), 424)]);
+    // the columns side by side only where the picture keeps room for two styles a line (the design's 1920 px: three
+    // columns, four styles a line); narrower, the settings go under the rest, then the delay and the tracks under the
+    // picture: the page never asks for more than the window (it used to stay three columns down to 1300 px, the
+    // styles in a row holding it 1300 px wide)
+    crate::ui::widgets::reflow(&main, THREE_COLUMNS, vec![(right.clone().upcast(), 420)]);
+    crate::ui::widgets::reflow(&body, TWO_COLUMNS, vec![(middle.clone().upcast(), 424)]);
     burned_in(&root, &style_cards, &burn, (&size_sc, &size_v), (&margin_sc, &margin_v), &look_note);
     {
         // the microphone muted: what is on screen goes, and the page says why nothing comes
@@ -5346,6 +5361,89 @@ mod tests {
         let (text, _, sure) = rx.recv_timeout(Duration::from_secs(3)).expect("the piece at once").unwrap();
         assert_eq!((text.as_deref(), sure.map(|s| s.mean)), (Some("olá"), Some(0.9)), "its confidence by the mark");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [`the_page_never_asks_for_more_than_the_window_now`] on every run of the tests, on a private display.
+    #[test]
+    fn the_page_never_asks_for_more_than_the_window() {
+        crate::on_private_display("captions::tests::the_page_never_asks_for_more_than_the_window_now");
+    }
+
+    /// The page lays itself out for the window's width, as the Audio page and the scene editor do: from a narrow window
+    /// to the design's, it asks for no more than the window has beside the rail (64 px), its columns going under one
+    /// another and the styles onto more lines (round of the screens: at 1000 px it scrolled sideways, the four styles in
+    /// a row holding it 1300 px wide); at the design's width (1920 px) it is as drawn: three columns, the four styles in
+    /// a row.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_page_never_asks_for_more_than_the_window_now() {
+        use gtk::prelude::*;
+        crate::gtk_thread::on_gtk(|| {
+            let _t = crate::gtk_thread::PageTest::new("captions-width");
+            let ctx = gtk::glib::MainContext::default();
+            let spin = |secs: f64| {
+                let t0 = Instant::now();
+                while t0.elapsed().as_secs_f64() < secs {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            fn find(w: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+                if w.widget_name() == name {
+                    return Some(w.clone());
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if let Some(f) = find(&x, name) {
+                        return Some(f);
+                    }
+                    c = x.next_sibling();
+                }
+                None
+            }
+            let page = super::page(&gtk::Switch::new());
+            let window = gtk::Window::new();
+            let mut rows_of_styles = Vec::new();
+            for width in [560, 640, 800, 999, 1000, 1100, 1300, 1499, 1500, 1700, 1920] {
+                crate::ui::widgets::set_window_width(width);
+                let room = width - 64;
+                let (min_w, _, _, _) = page.measure(gtk::Orientation::Horizontal, -1);
+                assert!(min_w <= room, "a {width} px window: the page asks for {min_w} px of the {room} beside the rail");
+                // laid out in that room: the four styles on as many lines as it takes
+                window.set_child(None::<&gtk::Widget>);
+                window.set_default_size(room, 900);
+                window.set_child(Some(&page));
+                window.present();
+                spin(0.4);
+                assert!(page.width() <= room, "{width}: laid out {} px wide in {room}", page.width());
+                let tops: std::collections::BTreeSet<i32> = ["cap-style-band", "cap-style-outline", "cap-style-word", "cap-style-top"]
+                    .iter()
+                    .map(|n| {
+                        let b = find(page.upcast_ref(), n).expect(n);
+                        b.compute_point(&page, &gtk::graphene::Point::new(0.0, 0.0)).expect("on the page").y() as i32
+                    })
+                    .collect();
+                rows_of_styles.push((width, tops.len()));
+                if width == 1920 {
+                    // the three columns side by side: the delay beside the picture, the spoken language beside the delay
+                    let x = |n: &str| {
+                        let w = find(page.upcast_ref(), n).expect(n);
+                        let p = w.compute_point(&page, &gtk::graphene::Point::new(0.0, 0.0)).expect("on the page");
+                        (p.x() as i32, p.y() as i32, w.width())
+                    };
+                    let (styles, delay, spoken) = (x("cap-styles"), x("cap-delay-panel"), x("pt"));
+                    assert!(delay.0 >= styles.0 + styles.2 && spoken.0 > delay.0 + delay.2, "{styles:?} {delay:?} {spoken:?}");
+                    assert!(delay.1 < styles.1 && spoken.1 < styles.1, "side by side, at the top: {styles:?} {delay:?} {spoken:?}");
+                }
+            }
+            window.set_child(None::<&gtk::Widget>);
+            window.close();
+            // as drawn at the design's width (1920 px); on more lines where the window is narrower, never fewer than two
+            // styles a line (the picture is never left a strip beside the other columns)
+            assert_eq!(rows_of_styles.last(), Some(&(1920, 1)), "{rows_of_styles:?}");
+            assert!(rows_of_styles.iter().any(|(_, rows)| *rows > 1), "{rows_of_styles:?}");
+            assert!(rows_of_styles.iter().all(|(_, rows)| *rows <= 2), "{rows_of_styles:?}");
+        });
     }
 
     /// The 20th critic's: Spanish picked stays picked across several looks while the kalango-agente has it; the
