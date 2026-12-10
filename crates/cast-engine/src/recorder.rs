@@ -898,7 +898,7 @@ pub struct View {
     info: EncoderInfo,
     size: (u32, u32),
     audio_tracks: u32,
-    /// How many of them the live sums ([`live_mix`]).
+    /// How many sound tracks the live has: the mix alone, or none.
     live_tracks: usize,
     /// What it captures: (the computer's sound, the microphone).
     captures: (bool, bool),
@@ -1871,41 +1871,152 @@ struct AudioTrackState {
     mutes: MuteSwitch,
     /// Not the microphone: the computer's sound, a program's or a media file's (muted with the computer's sound).
     desktop: bool,
-    /// Its place in the live's mix (none: the live hears it already, see [`live_mix`]).
-    live: Option<usize>,
 }
 
-/// Each track's place in the live, which sums its tracks into one sound: every track, but a program's when the computer's
-/// sound is there too (what the program plays is in it already: summed, it would be heard twice as loud). In the file each
-/// stays a track of its own.
-fn live_mix(targets: &[(AudioTarget, String)]) -> Vec<Option<usize>> {
-    let computer = targets.iter().any(|(t, _)| matches!(t, AudioTarget::Desktop { .. }));
-    let mut next = 0..;
-    targets.iter().map(|(t, _)| if computer && matches!(t, AudioTarget::App { .. }) { None } else { next.next() }).collect()
+/// The file's sound track of the mix: the first ([`crate::mixdown`]). Each source's is after it, in order.
+const MIX_TRACK: usize = 0;
+
+/// The mix's bitrate: what players, sites and the live hear.
+const MIX_BITRATE: i32 = 160_000;
+
+/// The mix's own track: what sums it and its encoder.
+struct MixTrack {
+    mixdown: crate::mixdown::Mixdown,
+    encoder: OpusEncoder,
+}
+
+/// Where the mix's 20 ms go: its track in the file, and the live, which carries the mix alone.
+struct MixOut<'a> {
+    encoder: &'a mut OpusEncoder,
+    pool: &'a Pool,
+    mux: &'a SyncSender<MuxMsg>,
+    counters: &'a Counters,
+    live: &'a LiveSound,
+    #[cfg(test)]
+    heard: Option<&'a mpsc::Sender<(usize, u64, Vec<f32>)>>,
+}
+
+impl MixOut<'_> {
+    fn send(&mut self, pts: u64, pcm: &[f32]) {
+        #[cfg(test)]
+        if let Some(h) = self.heard {
+            let _ = h.send((MIX_TRACK, pts, pcm.to_vec()));
+        }
+        send_sound(self.encoder, pcm, MIX_TRACK, pts, self.pool, self.mux, self.counters);
+        // (a reused buffer; never waits: a busy live loses it)
+        if let Some(tap) = lock(self.live).as_ref() {
+            let mut v = tap.pool.get();
+            v.clear();
+            v.extend_from_slice(pcm);
+            offer_live(&tap.tx, crate::live::LiveIn::Pcm { track: 0, pts_ns: pts, pcm: v }, None, Some(&tap.recycle));
+        }
+    }
+}
+
+/// Encodes 20 ms for the file's sound track `track` and hands them to the writer, never waiting (a full queue counts a
+/// drop). Whether they were encoded.
+fn send_sound(enc: &mut OpusEncoder, pcm: &[f32], track: usize, pts_ns: u64, pool: &Pool, mux: &SyncSender<MuxMsg>, counters: &Counters) -> bool {
+    let mut data = pool.get();
+    if enc.encode_frame(pcm, &mut data).is_err() {
+        return false;
+    }
+    let bytes = data.len() as u64;
+    if offer(mux, MuxMsg::Audio { track, data, pts_ns }) {
+        counters.audio_packets.fetch_add(1, Ordering::Relaxed);
+        counters.audio_bytes.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+    true
 }
 
 struct AudioState {
     live: LiveSound,
     clock: MediaClock,
     pauses: Arc<Pauses>,
+    /// Each source's (its track in the file is the next one: the mix's is the first).
     tracks: Vec<AudioTrackState>,
+    /// The mix (none without a source).
+    mix: Option<MixTrack>,
     pool: Pool,
     mux: SyncSender<MuxMsg>,
     counters: Arc<Counters>,
     error: Arc<Mutex<Option<String>>>,
     notify: FailNotify,
+    /// Test seam: what each track of the file is given to encode (its index in the file, its media time, its samples).
+    #[cfg(test)]
+    heard: Option<mpsc::Sender<(usize, u64, Vec<f32>)>>,
 }
 
 impl AudioState {
+    /// The sound of a recording of `targets` (each a source, allowed by the person), and the file's sound tracks: the
+    /// mix first, then each source's (none without a source).
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        targets: &[(AudioTarget, String)],
+        mutes: &MuteSwitch,
+        live: LiveSound,
+        clock: MediaClock,
+        pauses: Arc<Pauses>,
+        pool: Pool,
+        mux: SyncSender<MuxMsg>,
+        counters: Arc<Counters>,
+        error: Arc<Mutex<Option<String>>>,
+        notify: FailNotify,
+    ) -> Result<(AudioState, Vec<AudioTrack>), String> {
+        let mut audio_tracks = Vec::new();
+        let mix = match targets.is_empty() {
+            true => None,
+            false => {
+                let encoder = OpusEncoder::new(2, MIX_BITRATE).map_err(|e| e.0)?;
+                audio_tracks.push(AudioTrack { channels: 2, pre_skip: encoder.pre_skip, input_sample_rate: 48_000, name: tr("Mix").to_string() });
+                Some(MixTrack { mixdown: crate::mixdown::Mixdown::new(crate::mixdown::summed(targets)), encoder })
+            }
+        };
+        let mut tracks = Vec::new();
+        for (target, name) in targets {
+            let enc = OpusEncoder::new(2, 128_000).map_err(|e| e.0)?;
+            audio_tracks.push(AudioTrack { channels: 2, pre_skip: enc.pre_skip, input_sample_rate: 48_000, name: name.clone() });
+            tracks.push(AudioTrackState {
+                timeline: AudioTimeline::new(48_000, 10_000_000),
+                encoder: enc,
+                pending: Vec::with_capacity(FRAME_SAMPLES * 2),
+                packets: 0,
+                mutes: mutes.clone(),
+                desktop: is_computer_sound(target),
+            });
+        }
+        let state = AudioState {
+            live,
+            clock,
+            pauses,
+            tracks,
+            mix,
+            pool,
+            mux,
+            counters,
+            error,
+            notify,
+            #[cfg(test)]
+            heard: None,
+        };
+        Ok((state, audio_tracks))
+    }
+
+    /// Source `index`'s samples, placed: each whole 20 ms (made silent while it is muted) goes to its own track and,
+    /// the very same samples, into the mix.
     fn push(&mut self, index: usize, samples: &[f32]) {
-        let Some(t) = self.tracks.get_mut(index) else { return };
+        let AudioState { tracks, mix, live, pool, mux, counters, .. } = self;
+        #[cfg(test)]
+        let heard = self.heard.as_ref();
+        let Some(t) = tracks.get_mut(index) else { return };
         let ch = cast_capture::audio::CHANNELS;
         let frame_len = FRAME_SAMPLES * ch;
         let mut rest = samples;
         while !rest.is_empty() {
             let take = (frame_len - t.pending.len()).min(rest.len());
-            // muted: silence in the samples' place (the track keeps its time; the file and the live get the same), and
-            // in what waited to fill this frame
+            // muted: silence in the samples' place (the track keeps its time; the file, the mix and the live get the
+            // same), and in what waited to fill this frame
             if t.mutes.is_muted(t.desktop) {
                 t.pending.fill(0.0);
                 t.pending.resize(t.pending.len() + take, 0.0);
@@ -1916,26 +2027,43 @@ impl AudioState {
             if t.pending.len() == frame_len {
                 let start = t.timeline.start_ns().unwrap_or(0).max(0) as u64;
                 let pts = start + t.packets * 20_000_000;
-                // the live gets the same 20 ms (a reused buffer; never waits: a busy live loses it)
-                if let (Some(track), Some(tap)) = (t.live, lock(&self.live).as_ref()) {
-                    let mut v = tap.pool.get();
-                    v.clear();
-                    v.extend_from_slice(&t.pending);
-                    offer_live(&tap.tx, crate::live::LiveIn::Pcm { track, pts_ns: pts, pcm: v }, None, Some(&tap.recycle));
+                #[cfg(test)]
+                if let Some(h) = heard {
+                    let _ = h.send((index + 1, pts, t.pending.clone()));
                 }
-                let mut data = self.pool.get();
-                if t.encoder.encode_frame(&t.pending, &mut data).is_ok() {
+                if send_sound(&mut t.encoder, &t.pending, index + 1, pts, pool, mux, counters) {
                     t.packets += 1;
-                    let bytes = data.len() as u64;
-                    if offer(&self.mux, MuxMsg::Audio { track: index, data, pts_ns: pts }) {
-                        self.counters.audio_packets.fetch_add(1, Ordering::Relaxed);
-                        self.counters.audio_bytes.fetch_add(bytes, Ordering::Relaxed);
-                    } else {
-                        self.counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
-                    }
+                }
+                // the mix sums these very samples (what is muted on the track is muted in it)
+                if let Some(m) = mix.as_mut() {
+                    #[cfg(test)]
+                    let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live, heard };
+                    #[cfg(not(test))]
+                    let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live };
+                    m.mixdown.add(index, pts, &t.pending, &mut |p, s| out.send(p, s));
                 }
                 t.pending.clear();
             }
+        }
+    }
+}
+
+impl Drop for AudioState {
+    /// The end of the sound (the capture stopped, before the writer is told to finish): what the mix still holds goes
+    /// out, so it lasts as long as its sources. Not after a failure: the recording is over.
+    fn drop(&mut self) {
+        if self.counters.failed.load(Ordering::Acquire) {
+            return;
+        }
+        let AudioState { mix, live, pool, mux, counters, .. } = self;
+        #[cfg(test)]
+        let heard = self.heard.as_ref();
+        if let Some(m) = mix.as_mut() {
+            #[cfg(test)]
+            let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live, heard };
+            #[cfg(not(test))]
+            let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live };
+            m.mixdown.finish(&mut |p, s| out.send(p, s));
         }
     }
 }
@@ -2141,6 +2269,8 @@ fn open_format_files(options: &RecordOptions, replacing: bool) -> Result<Vec<For
 struct MuxExtras {
     replay: Option<SharedReplay>,
     iso_paths: Vec<PathBuf>,
+    /// The sound track of the first ISO file (the others follow): 1 in a recording, whose first track is the mix.
+    iso_from: usize,
     /// The other formats' files (in the order of their frames' `k`), and their counters.
     formats: Vec<(FormatFile, Arc<OutputCounters>)>,
     swap: Option<(PathBuf, PathBuf)>,
@@ -2272,6 +2402,7 @@ fn recording_extras(
     MuxExtras {
         replay,
         iso_paths,
+        iso_from: MIX_TRACK + 1,
         formats: Vec::new(),
         swap,
         markers: Some(markers),
@@ -2307,7 +2438,7 @@ fn mux_thread(
     let (fail_after_packets, mut packets_in) = (extras.fail_after_packets, 0u32);
     #[cfg(test)]
     let on_iso = extras.on_iso.clone();
-    let MuxExtras { replay, iso_paths, formats, mut swap, markers, placeable, media_now, released, .. } = extras;
+    let MuxExtras { replay, iso_paths, iso_from, formats, mut swap, markers, placeable, media_now, released, .. } = extras;
     let release = |w: &Writer| {
         if let Some(r) = &released {
             w.released_by(r.clone());
@@ -2446,7 +2577,7 @@ fn mux_thread(
                     }
                 }
                 for (i, p) in iso_paths.iter().enumerate() {
-                    let Some(track) = audio.get(i) else { break };
+                    let Some(track) = audio.get(iso_from + i) else { break };
                     let c = cast_mux::Config { video: None, audio: vec![track.clone()], fragment_ns: KEYFRAME_NS, sync: true };
                     // replacing a recording (approved overwrite) replaces its ISO files the same way: written beside
                     // them, put in place with the main file at its first frame
@@ -2493,7 +2624,7 @@ fn mux_thread(
                             // where any other sound goes: its ISO file and the replay too (round 34: sound that came
                             // before the encoder opened went to the main file only, and the ISO file started up to
                             // half a second later)
-                            if let Some(slot) = iso.get_mut(track) {
+                            if let Some(slot) = track.checked_sub(iso_from).and_then(|k| iso.get_mut(k)) {
                                 if let Some(iw) = slot.as_mut() {
                                     if let Err(e) = iw.write_audio(0, &data, pts, FRAME_SAMPLES as u32) {
                                         note_iso_error(&error, &counters, e.to_string());
@@ -2580,7 +2711,7 @@ fn mux_thread(
                     if let Some(r) = &replay {
                         lock(r).ring.push_audio(track, &data, pts_ns);
                     }
-                    if let Some(slot) = iso.get_mut(track) {
+                    if let Some(slot) = track.checked_sub(iso_from).and_then(|k| iso.get_mut(k)) {
                         if let Some(w) = slot.as_mut() {
                             if let Err(e) = w.write_audio(0, &data, pts_ns, FRAME_SAMPLES as u32) {
                                 note_iso_error(&error, &counters, e.to_string());
@@ -2995,24 +3126,25 @@ impl Recorder {
         counters.started_ns.store(clock.origin_ns(), Ordering::Relaxed);
         let error = Arc::new(Mutex::new(None));
         let targets = options.audio_targets();
-        let mut audio_tracks = Vec::new();
-        let mut audio_states = Vec::new();
-        let mix = live_mix(&targets);
-        for ((target, name), live) in targets.iter().zip(&mix) {
-            let enc = OpusEncoder::new(2, 128_000).map_err(|e| e.0)?;
-            audio_tracks.push(AudioTrack { channels: 2, pre_skip: enc.pre_skip, input_sample_rate: 48_000, name: name.clone() });
-            audio_states.push(AudioTrackState {
-                timeline: AudioTimeline::new(48_000, 10_000_000),
-                encoder: enc,
-                pending: Vec::with_capacity(FRAME_SAMPLES * 2),
-                packets: 0,
-                mutes: options.mutes.clone(),
-                desktop: is_computer_sound(target),
-                live: *live,
-            });
-        }
+        // room for every format's frames (each a message) and the sound
+        let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(512 * (1 + formats.len()));
+        let (audio_pool, recycle_audio) = Pool::new(2 << 10);
+        let live_sound: LiveSound = Arc::new(Mutex::new(None));
+        let (audio_state, audio_tracks) = AudioState::new(
+            &targets,
+            &options.mutes,
+            live_sound.clone(),
+            clock,
+            pauses.clone(),
+            audio_pool,
+            mux_tx.clone(),
+            counters.clone(),
+            error.clone(),
+            notify.clone(),
+        )?;
 
-        let iso_paths = options.iso_paths(&audio_tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
+        // one ISO file per source (the mix is the recording's own sound)
+        let iso_paths = options.iso_paths(&targets.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>());
         let ino = ours.and_then(|f| f.metadata().ok()).map(|m| std::os::unix::fs::MetadataExt::ino(&m));
         let markers = Arc::new(MarkerBook::new(options.path.clone(), ino, replacement.is_none()));
         let mux_markers = markers.clone();
@@ -3025,8 +3157,6 @@ impl Recorder {
         // (their encoders are made on the compositor's thread, with the main one)
         let extras: Vec<(Format, Arc<OutputCounters>)> = formats.iter().map(|f| f.format).zip(format_counters.iter().cloned()).collect();
         let mux_formats: Vec<(FormatFile, Arc<OutputCounters>)> = formats.into_iter().zip(format_counters.iter().cloned()).collect();
-        // room for every format's frames (each a message) and the sound
-        let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(512 * (1 + extras.len()));
         // the replay buffer, sized from the window and the bitrate (allocated once, here)
         let replay = (options.replay_s > 0).then(|| {
             let kbps = if options.bitrate_kbps > 0 { options.bitrate_kbps } else { 12_000 };
@@ -3034,7 +3164,6 @@ impl Recorder {
         });
         let ring = replay.clone();
         let (video_pool, recycle_video) = Pool::new(256 << 10);
-        let (audio_pool, recycle_audio) = Pool::new(2 << 10);
         let c2 = counters.clone();
         let e2 = error.clone();
         let mux_notify = notify.clone();
@@ -3192,29 +3321,18 @@ impl Recorder {
         timing("start: encoder open", t0);
         counters.dmabuf.store(video.dmabuf(), Ordering::Relaxed);
 
-        let live_sound: LiveSound = Arc::new(Mutex::new(None));
         let (audio, audio_error) = if targets.is_empty() {
             (None, None)
         } else {
-            let state = AudioState {
-                live: live_sound.clone(),
-                clock,
-                pauses: pauses.clone(),
-                tracks: audio_states,
-                pool: audio_pool,
-                mux: mux_tx.clone(),
-                counters: counters.clone(),
-                error: error.clone(),
-                notify: notify.clone(),
-            };
-            let (audio, why) = audio_outcome(AudioCapture::start(targets.iter().map(|(t, _)| t.clone()).collect(), Box::new(state)));
+            let (audio, why) = audio_outcome(AudioCapture::start(targets.iter().map(|(t, _)| t.clone()).collect(), Box::new(audio_state)));
             if let Some(why) = &why {
                 eprintln!("{}", cast_core::text::humane(why));
             }
             (audio, why)
         };
-        let audio_tracks = if audio.is_some() { targets.len() as u32 } else { 0 };
-        let live_tracks = if audio.is_some() { mix.iter().flatten().count() } else { 0 };
+        // the mix and each source's
+        let audio_tracks = if audio.is_some() { targets.len() as u32 + 1 } else { 0 };
+        let live_tracks = usize::from(audio.is_some());
         let captures = captures_of(&targets, audio.is_some());
         speech.set_mic(captures.1);
         let capture = Arc::new(Capture {
@@ -3958,16 +4076,213 @@ mod tests {
         assert_eq!(captures_of(&[app, m], true), (false, true));
     }
 
-    /// The live sums its tracks: a program's sound is left out of it when the computer's, which has it, is there.
+    /// What is done to the sound in the middle of a run of the class below (from [`ACT_FROM`] to [`ACT_TO`]).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Act {
+        Nothing,
+        MuteMic,
+        MuteComputer,
+        Panic,
+        Pause,
+    }
+
+    /// What the microphone gives in a run of the class below.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum MicGives {
+        Sound,
+        /// Nothing at all (none plugged in, or the sound server linked it to an output: its buffers are left out).
+        Nothing,
+        /// Nothing from [`DROP_FROM`] to [`DROP_TO`] (unplugged a while), longer than the mix waits.
+        Drops,
+    }
+
+    const ACT_FROM: u64 = 600_000_000;
+    const ACT_TO: u64 = 1_200_000_000;
+    const DROP_FROM: u64 = 500_000_000;
+    const DROP_TO: u64 = 1_300_000_000;
+    /// The sources of the class, in the recorder's order (the computer's, the microphone, a media file, a program), each
+    /// with its level: a power of two, so that a sum says exactly which are in it (far under the limiter's ceiling: the
+    /// mix is the plain sum), and the capture time of its first sample (they never line up).
+    const SIG: [f32; 4] = [0.125, 0.0625, 0.03125, 0.015625];
+    const OFFSET_NS: [u64; 4] = [0, 3_000_000, 7_000_000, 11_000_000];
+    const RUN_NS: u64 = 2_000_000_000;
+
+    /// One run of the class: what each track of the file was given (by sample, NaN where nothing), the file's tracks,
+    /// and how far the mix had gone before the end (with the sources' end then).
+    struct Run {
+        tracks: Vec<Vec<f32>>,
+        names: Vec<String>,
+        mix_before_end: usize,
+        sources_before_end: usize,
+    }
+
+    fn class_targets() -> [(AudioTarget, String); 4] {
+        [
+            (AudioTarget::Desktop { sink: None }, tr("Computer sound").to_string()),
+            (AudioTarget::Mic { source: None }, tr("Microphone").to_string()),
+            (AudioTarget::Media { path: "/v/vinheta.mkv".into() }, trf("Sound of {app}", &[("app", "vinheta".into())])),
+            (AudioTarget::App { app: cast_capture::AppSound { binary: "firefox".into(), name: "Firefox".into() } }, "Firefox".into()),
+        ]
+    }
+
+    /// Puts what came on `rx` in `tracks` by sample.
+    fn by_sample(rx: &mpsc::Receiver<(usize, u64, Vec<f32>)>, tracks: &mut Vec<Vec<f32>>, what: &str) {
+        for (track, pts, pcm) in rx.try_iter() {
+            if tracks.len() <= track {
+                tracks.resize(track + 1, Vec::new());
+            }
+            let start = ((pts as u128 * 48_000 + 500_000_000) / 1_000_000_000) as usize;
+            let v = &mut tracks[track];
+            if v.len() < start + pcm.len() / 2 {
+                v.resize(start + pcm.len() / 2, f32::NAN);
+            }
+            for (i, lr) in pcm.chunks_exact(2).enumerate() {
+                assert_eq!(lr[0], lr[1], "{what}: track {track}: both channels alike");
+                assert!(v[start + i].is_nan(), "{what}: track {track} given sample {} twice", start + i);
+                v[start + i] = lr[0];
+            }
+        }
+    }
+
+    /// Records the sounds `picked` (indexes of [`class_targets`]) for [`RUN_NS`], buffers of 10 ms each arriving in
+    /// a turning order, `act` done from [`ACT_FROM`] to [`ACT_TO`].
+    fn class_run(picked: &[usize], act: Act, mic: MicGives, what: &str) -> Run {
+        let all = class_targets();
+        let targets: Vec<(AudioTarget, String)> = picked.iter().map(|&k| all[k].clone()).collect();
+        let mutes = MuteSwitch::default();
+        let pauses = Arc::new(Pauses::default());
+        let (mux, _mux_rx) = mpsc::sync_channel::<MuxMsg>(4096);
+        let (pool, _recycle) = Pool::new(1 << 10);
+        let (heard, rx) = mpsc::channel();
+        let none = Arc::new(Mutex::new(None));
+        let counters = Arc::new(Counters::default());
+        let (mut st, file) = AudioState::new(
+            &targets,
+            &mutes,
+            none,
+            MediaClock::with_origin(0),
+            pauses.clone(),
+            pool,
+            mux,
+            counters,
+            Default::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        st.heard = Some(heard);
+        let set = |on: bool| match act {
+            Act::Nothing => {}
+            Act::MuteMic => {
+                mutes.set(None, Some(on));
+            }
+            Act::MuteComputer => {
+                mutes.set(Some(on), None);
+            }
+            Act::Panic => {
+                mutes.set(Some(on), Some(on));
+            }
+            Act::Pause => {
+                let _ = if on { pauses.pause(ACT_FROM) } else { pauses.resume(ACT_TO) };
+            }
+        };
+        let buffers: Vec<Vec<f32>> = SIG.iter().map(|s| vec![*s; 480 * 2]).collect();
+        for step in 0..RUN_NS / 10_000_000 {
+            let t = step * 10_000_000;
+            if t == ACT_FROM || t == ACT_TO {
+                set(t == ACT_FROM);
+            }
+            for j in 0..picked.len() {
+                let i = (j + step as usize) % picked.len();
+                let (kind, at) = (picked[i], t + OFFSET_NS[picked[i]]);
+                if kind == 1 && (mic == MicGives::Nothing || (mic == MicGives::Drops && (DROP_FROM..DROP_TO).contains(&at))) {
+                    continue;
+                }
+                AudioSink::samples(&mut st, i, &buffers[kind], 480, at as i64);
+            }
+        }
+        let mut tracks = Vec::new();
+        by_sample(&rx, &mut tracks, what);
+        let mix_before_end = tracks.first().map_or(0, Vec::len);
+        let sources_before_end = tracks.iter().skip(1).map(Vec::len).max().unwrap_or(0);
+        drop(st);
+        by_sample(&rx, &mut tracks, what);
+        Run { tracks, names: file.iter().map(|t| t.name.clone()).collect(), mix_before_end, sources_before_end }
+    }
+
+    /// Whether source `kind` is heard at capture time `t` in a run of the class (None: too close to a moment something
+    /// changes, where a mute takes the 20 ms it falls in).
+    fn class_heard(kind: usize, t: u64, act: Act, mic: MicGives) -> Option<bool> {
+        let edges = [OFFSET_NS[kind], ACT_FROM, ACT_TO, DROP_FROM, DROP_TO, RUN_NS + OFFSET_NS[kind]];
+        if edges.iter().any(|e| t.abs_diff(*e) < 30_000_000) {
+            return None;
+        }
+        let given = t >= OFFSET_NS[kind]
+            && t < RUN_NS + OFFSET_NS[kind]
+            && (kind != 1 || mic == MicGives::Sound || (mic == MicGives::Drops && !(DROP_FROM..DROP_TO).contains(&t)));
+        let acting = (ACT_FROM..ACT_TO).contains(&t);
+        let muted = acting
+            && match act {
+                Act::MuteMic => kind == 1,
+                Act::MuteComputer => kind != 1,
+                Act::Panic => true,
+                Act::Nothing | Act::Pause => false,
+            };
+        Some(given && !muted)
+    }
+
+    /// The class of the recording's sound (the model in [`crate::mixdown`]): every combination of the sounds allowed (the
+    /// computer's, the microphone, a media file, a program) × nothing, a mute of the microphone, of the computer's sound,
+    /// the panic key or a pause × a microphone that gives sound, gives nothing or stops a while. The file's first track is
+    /// the mix: at each sample, exactly the sounds summed that are heard then on their own tracks (a mute or a pause takes
+    /// a voice out of both at once), and it goes on while a microphone gives nothing; every other track holds its own
+    /// sound alone, heard when it is allowed, given and not muted; a sound not allowed is in no track.
     #[test]
-    fn the_live_never_hears_a_program_twice() {
-        let app = || (AudioTarget::App { app: cast_capture::AppSound { binary: String::new(), name: "Firefox".into() } }, String::new());
-        let desktop = || (AudioTarget::Desktop { sink: None }, String::new());
-        let mic = || (AudioTarget::Mic { source: None }, String::new());
-        let media = || (AudioTarget::Media { path: "/v/a.mkv".into() }, String::new());
-        assert_eq!(live_mix(&[desktop(), mic(), app(), media(), app()]), [Some(0), Some(1), None, Some(2), None]);
-        assert_eq!(live_mix(&[mic(), app(), app()]), [Some(0), Some(1), Some(2)], "without the computer's sound, each is heard");
-        assert!(live_mix(&[]).is_empty());
+    fn the_mix_holds_exactly_the_sounds_allowed_and_heard_and_each_track_its_own() {
+        let all = class_targets();
+        for allowed in 0u32..16 {
+            let picked: Vec<usize> = (0..4).filter(|k| allowed & (1 << k) != 0).collect();
+            for act in [Act::Nothing, Act::MuteMic, Act::MuteComputer, Act::Panic, Act::Pause] {
+                for mic in [MicGives::Sound, MicGives::Nothing, MicGives::Drops] {
+                    let what = format!("{:?} {act:?} {mic:?}", picked.iter().map(|k| all[*k].1.as_str()).collect::<Vec<_>>());
+                    let run = class_run(&picked, act, mic, &what);
+                    let n = picked.len();
+                    // the tracks: the mix, then each sound allowed, named
+                    let mut names: Vec<String> = picked.iter().map(|k| all[*k].1.clone()).collect();
+                    if n > 0 {
+                        names.insert(0, tr("Mix").to_string());
+                    }
+                    assert_eq!(run.names, names, "{what}: the file's tracks");
+                    assert!(run.tracks.len() <= names.len(), "{what}: sound given to a track the file does not have");
+                    let track = |t: usize| run.tracks.get(t).map_or(&[][..], Vec::as_slice);
+                    // each sound's track: its own sound alone, when it is heard
+                    for (k, &kind) in picked.iter().enumerate() {
+                        for (p, v) in track(1 + k).iter().enumerate() {
+                            assert!(v.is_nan() || *v == 0.0 || *v == SIG[kind], "{what}: {} holds {v} at sample {p}", names[1 + k]);
+                            let media = p as u64 * 1_000_000_000 / 48_000;
+                            let t = if act == Act::Pause && media >= ACT_FROM { media + (ACT_TO - ACT_FROM) } else { media };
+                            if let Some(heard) = class_heard(kind, t, act, mic) {
+                                assert_eq!(*v == SIG[kind], heard, "{what}: {} at {:.3} s ({v})", names[1 + k], t as f64 / 1e9);
+                            }
+                        }
+                    }
+                    // the mix: at each sample, the sounds summed (a program's is in the computer's) heard on their tracks
+                    let summed = |kind: usize| kind != 3 || !picked.contains(&0);
+                    // (to the end of the sounds summed: a program's, in the computer's sound, may last a little longer)
+                    let end = (0..n).filter(|&k| summed(picked[k])).map(|k| track(1 + k).len()).max().unwrap_or(0);
+                    for p in 0..end {
+                        let m = track(0).get(p).copied().unwrap_or(f32::NAN);
+                        let want: f32 =
+                            (0..n).filter(|&k| summed(picked[k]) && track(1 + k).get(p) == Some(&SIG[picked[k]])).map(|k| SIG[picked[k]]).sum();
+                        assert_eq!(m, want, "{what}: the mix at sample {p} ({:.3} s of media)", p as f64 / 48_000.0);
+                    }
+                    // the mix never stops for a microphone that gives nothing: it is at most the wait behind the others
+                    if picked.iter().any(|k| *k != 1) {
+                        let behind = run.sources_before_end.saturating_sub(run.mix_before_end);
+                        assert!(behind <= crate::mixdown::WAIT as usize + 2 * FRAME_SAMPLES, "{what}: the mix waited {behind} samples");
+                    }
+                }
+            }
+        }
     }
 
     /// Each media file of the scenes (the one on the air and the ones it may switch to) has its sound on a track of its
@@ -6163,34 +6478,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A recording's sound for the tests: `targets`' sources, their live tap and the writer's queue.
+    fn sound_state(
+        targets: &[(AudioTarget, String)],
+        mutes: &MuteSwitch,
+        live: Option<LiveSoundTap>,
+        clock: MediaClock,
+        pauses: Arc<Pauses>,
+        mux: SyncSender<MuxMsg>,
+    ) -> AudioState {
+        let (pool, _) = Pool::new(1 << 10);
+        let notify: FailNotify = Arc::new(|_| {});
+        AudioState::new(targets, mutes, Arc::new(Mutex::new(live)), clock, pauses, pool, mux, Arc::default(), Arc::default(), notify).unwrap().0
+    }
+
     /// The live's sound tap never waits either, and its 20 ms come from its pool.
     #[test]
     fn the_live_sound_never_waits_and_reuses_its_buffers() {
         use crate::live::LiveIn;
         let (mux, _rx) = mpsc::sync_channel::<MuxMsg>(1024);
-        let (pool, _recycle) = Pool::new(1 << 10);
         let (live_tx, live_rx) = mpsc::sync_channel(1);
         let (pcm_pool, pcm_recycle) = Pool::new(FRAME_SAMPLES * 2);
         pcm_recycle.try_send(Vec::with_capacity(55_555)).unwrap();
-        let mut st = AudioState {
-            live: Arc::new(Mutex::new(Some(LiveSoundTap { tx: live_tx, pool: pcm_pool, recycle: pcm_recycle }))),
-            clock: MediaClock::with_origin(0),
-            pauses: Arc::new(Pauses::default()),
-            tracks: vec![AudioTrackState {
-                timeline: AudioTimeline::new(48_000, 10_000_000),
-                encoder: OpusEncoder::new(2, 128_000).expect("libopus is installed (libopus0)"),
-                pending: Vec::with_capacity(FRAME_SAMPLES * 2),
-                packets: 0,
-                mutes: MuteSwitch::default(),
-                desktop: true,
-                live: Some(0),
-            }],
-            pool,
+        let mut st = sound_state(
+            &[(AudioTarget::Desktop { sink: None }, tr("Computer sound").to_string())],
+            &MuteSwitch::default(),
+            Some(LiveSoundTap { tx: live_tx, pool: pcm_pool, recycle: pcm_recycle }),
+            MediaClock::with_origin(0),
+            Arc::new(Pauses::default()),
             mux,
-            counters: Arc::new(Counters::default()),
-            error: Arc::new(Mutex::new(None)),
-            notify: Arc::new(|_| {}),
-        };
+        );
         let pcm = vec![0.1f32; FRAME_SAMPLES * 2];
         let done = std::thread::spawn(move || {
             for k in 0..50i64 {
@@ -6214,29 +6531,17 @@ mod tests {
     fn a_muted_track_goes_on_as_silence() {
         use crate::live::LiveIn;
         let (mux, mux_rx) = mpsc::sync_channel::<MuxMsg>(1024);
-        let (pool, _recycle) = Pool::new(1 << 10);
         let (live_tx, live_rx) = mpsc::sync_channel(64);
         let (pcm_pool, pcm_recycle) = Pool::new(FRAME_SAMPLES * 2);
         let mutes = MuteSwitch::default();
-        let mut st = AudioState {
-            live: Arc::new(Mutex::new(Some(LiveSoundTap { tx: live_tx, pool: pcm_pool, recycle: pcm_recycle }))),
-            clock: MediaClock::with_origin(0),
-            pauses: Arc::new(Pauses::default()),
-            tracks: vec![AudioTrackState {
-                timeline: AudioTimeline::new(48_000, 10_000_000),
-                encoder: OpusEncoder::new(2, 128_000).expect("libopus is installed (libopus0)"),
-                pending: Vec::with_capacity(FRAME_SAMPLES * 2),
-                packets: 0,
-                mutes: mutes.clone(),
-                desktop: false,
-                live: Some(0),
-            }],
-            pool,
+        let mut st = sound_state(
+            &[(AudioTarget::Mic { source: None }, tr("Microphone").to_string())],
+            &mutes,
+            Some(LiveSoundTap { tx: live_tx, pool: pcm_pool, recycle: pcm_recycle }),
+            MediaClock::with_origin(0),
+            Arc::new(Pauses::default()),
             mux,
-            counters: Arc::new(Counters::default()),
-            error: Arc::new(Mutex::new(None)),
-            notify: Arc::new(|_| {}),
-        };
+        );
         // half frames of a steady 0.5, so a mute falls in the middle of a frame
         let half = vec![0.5f32; FRAME_SAMPLES];
         let mut k = 0i64;
@@ -6252,7 +6557,13 @@ mod tests {
                 .filter_map(|m| if let LiveIn::Pcm { pcm, .. } = m { Some(pcm.iter().filter(|s| **s != 0.0).count()) } else { None })
                 .collect()
         };
-        let packets = |rx: &mpsc::Receiver<MuxMsg>| std::iter::from_fn(|| rx.try_recv().ok()).filter(|m| matches!(m, MuxMsg::Audio { .. })).count();
+        // the microphone's packets (its track: the second); the mix (the first) has one for each, the live carries it
+        let packets = |rx: &mpsc::Receiver<MuxMsg>| {
+            let tracks: Vec<usize> = rx.try_iter().filter_map(|m| if let MuxMsg::Audio { track, .. } = m { Some(track) } else { None }).collect();
+            let own = tracks.iter().filter(|t| **t == 1).count();
+            assert_eq!(tracks.len(), 2 * own, "a packet of the mix for each: {tracks:?}");
+            own
+        };
         let whole = FRAME_SAMPLES * 2;
         feed(&mut st, 4);
         assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole; 2], 2), "sound before the mute");
@@ -6443,27 +6754,15 @@ mod tests {
     fn a_pause_leaves_the_sound_out_too() {
         const S: u64 = 1_000_000_000;
         let (mux, rx) = mpsc::sync_channel::<MuxMsg>(1024);
-        let (pool, _recycle) = Pool::new(1 << 10);
         let pauses = Arc::new(Pauses::default());
-        let mut st = AudioState {
-            live: Arc::new(Mutex::new(None)),
-            clock: MediaClock::with_origin(S),
-            pauses: pauses.clone(),
-            tracks: vec![AudioTrackState {
-                timeline: AudioTimeline::new(48_000, 10_000_000),
-                encoder: OpusEncoder::new(2, 128_000).expect("libopus is installed (libopus0)"),
-                pending: Vec::with_capacity(FRAME_SAMPLES * 2),
-                packets: 0,
-                mutes: MuteSwitch::default(),
-                desktop: true,
-                live: Some(0),
-            }],
-            pool,
+        let mut st = sound_state(
+            &[(AudioTarget::Desktop { sink: None }, tr("Computer sound").to_string())],
+            &MuteSwitch::default(),
+            None,
+            MediaClock::with_origin(S),
+            pauses.clone(),
             mux,
-            counters: Arc::new(Counters::default()),
-            error: Arc::new(Mutex::new(None)),
-            notify: Arc::new(|_| {}),
-        };
+        );
         let pcm = vec![0.1f32; FRAME_SAMPLES * 2];
         // 1 s of sound (50 × 20 ms) from 1 s of media; a pause of 3 s; 1 s more
         let mut push = |from_ns: u64| {
@@ -6476,9 +6775,14 @@ mod tests {
         push(3 * S + S / 2);
         pauses.resume(6 * S);
         push(6 * S);
-        let pts: Vec<u64> = rx.try_iter().filter_map(|m| if let MuxMsg::Audio { pts_ns, .. } = m { Some(pts_ns) } else { None }).collect();
+        let all: Vec<(usize, u64)> =
+            rx.try_iter().filter_map(|m| if let MuxMsg::Audio { track, pts_ns, .. } = m { Some((track, pts_ns)) } else { None }).collect();
+        let pts: Vec<u64> = all.iter().filter(|(t, _)| *t == 1).map(|(_, p)| *p).collect();
         assert_eq!(pts.len(), 100, "the 50 packets of the pause are left out");
         assert!(pts.windows(2).all(|w| w[1] - w[0] == 20_000_000), "no gap in the media time: {:?}", &pts[45..55]);
+        // the mix too, to the same end (it starts a little before the sound, with silence)
+        let mix: Vec<u64> = all.iter().filter(|(t, _)| *t == MIX_TRACK).map(|(_, p)| *p).collect();
+        assert!(mix.windows(2).all(|w| w[1] - w[0] == 20_000_000) && mix.last() == pts.last(), "the mix: {mix:?}");
     }
 
     #[test]
