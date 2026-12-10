@@ -524,7 +524,7 @@ pub fn asks_person(action: &Action, recording: bool, paused: bool) -> Option<&'s
     }
 }
 
-/// Wrong passwords before an address waits between tries.
+/// Wrong passwords of an address answered at once; after them, each wrong one is answered only after a wait.
 const FREE_TRIES: u32 = 3;
 /// The first wait; each wrong password after it doubles it, up to [`LONGEST_WAIT`].
 #[cfg(not(test))]
@@ -538,10 +538,11 @@ const LONGEST_WAIT: Duration = Duration::from_secs(3);
 /// An address with no wrong password for this long starts over.
 const FORGOTTEN_AFTER: Duration = Duration::from_secs(3600);
 
-/// The wrong passwords of each address (an IPv6 one by its /64: one device has many): after [`FREE_TRIES`], the next
-/// try waits [`FIRST_WAIT`], twice that after one more, and so on up to [`LONGEST_WAIT`]; the right password clears it.
-/// Each connection has one try (a wrong one closes it), and a try during the wait is refused unchecked: parallel
-/// connections gain nothing.
+/// The wrong passwords of each address (an IPv6 one by its /64: one device has many): after [`FREE_TRIES`], a wrong
+/// password is answered only after [`FIRST_WAIT`], twice that after one more, and so on up to [`LONGEST_WAIT`]. The
+/// password is looked at first and the right one always enters at once, without clearing the count (the wrong ones may
+/// be another program's): a program that guesses from the same address (127.0.0.1 is every program here) never locks
+/// the person's Stream Deck out, and its guesses stay slow (one try per connection, the wrong answer after the wait).
 #[derive(Default)]
 struct Fails(std::sync::Mutex<std::collections::HashMap<IpAddr, (u32, std::time::Instant)>>);
 
@@ -562,38 +563,28 @@ impl Fails {
 
     /// The wait after `n` wrong passwords.
     fn wait_after(n: u32) -> Duration {
-        match n.checked_sub(FREE_TRIES) {
+        match n.checked_sub(FREE_TRIES + 1) {
             None => Duration::ZERO,
             Some(k) => FIRST_WAIT.saturating_mul(1u32 << k.min(20)).min(LONGEST_WAIT),
         }
     }
 
-    /// How long `ip` must still wait before its next try (None: it may try now).
-    fn waiting(&self, ip: IpAddr) -> Option<Duration> {
-        let mut list = self.list();
-        let key = Self::key(ip);
-        let (n, last) = *list.get(&key)?;
-        let since = last.elapsed();
-        if since >= FORGOTTEN_AFTER {
-            list.remove(&key);
-            return None;
-        }
-        Self::wait_after(n).checked_sub(since).filter(|w| !w.is_zero())
-    }
-
-    fn failed(&self, ip: IpAddr) {
+    /// A wrong password from `ip`: how long its answer waits.
+    fn failed(&self, ip: IpAddr) -> Duration {
         let mut list = self.list();
         // (a table that cannot grow without end: the forgotten go)
         if list.len() > 4096 {
             list.retain(|_, (_, last)| last.elapsed() < FORGOTTEN_AFTER);
         }
-        let e = list.entry(Self::key(ip)).or_insert((0, std::time::Instant::now()));
+        let now = std::time::Instant::now();
+        let e = list.entry(Self::key(ip)).or_insert((0, now));
+        // (an address quiet for long starts over)
+        if now.duration_since(e.1) >= FORGOTTEN_AFTER {
+            e.0 = 0;
+        }
         e.0 = e.0.saturating_add(1);
-        e.1 = std::time::Instant::now();
-    }
-
-    fn passed(&self, ip: IpAddr) {
-        self.list().remove(&Self::key(ip));
+        e.1 = now;
+        Self::wait_after(e.0)
     }
 }
 
@@ -606,6 +597,11 @@ fn peer_left(s: &TcpStream) -> bool {
     let n = unsafe { libc::poll(&mut pfd, 1, 0) };
     n > 0 && pfd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
 }
+
+/// Wrong passwords whose answer waits at once, at most. They hold no client's place meanwhile, and one more is answered
+/// at once: places held by wrong passwords would lock the right one out. (Many guesses at once from a program that does
+/// not wait for its answers are stopped by the password: 144 random bits, [`new_password`].)
+const MAX_WAITING: usize = 32;
 
 /// Counts a client while it is connected.
 struct Client(Arc<std::sync::atomic::AtomicUsize>);
@@ -648,7 +644,7 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
     let stop = Arc::new(AtomicBool::new(false));
     let (stop2, password, lan) = (stop.clone(), s.password.clone(), s.lan);
     let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let fails = Arc::new(Fails::default());
+    let (fails, waiting) = (Arc::new(Fails::default()), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     let accept = std::thread::Builder::new().name("cast-obsws".into()).spawn(move || {
         while !stop2.load(Ordering::Acquire) {
             match listener.accept() {
@@ -659,10 +655,11 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
                     }
                     clients.fetch_add(1, Ordering::AcqRel);
                     let guard = Client(clients.clone());
-                    let (password, ask, stop3, fails) = (password.clone(), ask.clone(), stop2.clone(), fails.clone());
+                    let (password, ask, stop3, fails, waiting) = (password.clone(), ask.clone(), stop2.clone(), fails.clone(), waiting.clone());
                     let _ = std::thread::Builder::new().name("cast-obsws-client".into()).spawn(move || {
-                        let _guard = guard;
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(conn, peer.ip(), &password, &ask, &stop3, &fails)));
+                        let place = Place { client: guard, waiting };
+                        let _ =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(conn, peer.ip(), &password, &ask, &stop3, &fails, place)));
                     });
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -678,13 +675,72 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
     })
 }
 
+/// A client's place, and where a wrong password's answer waits without it.
+struct Place {
+    client: Client,
+    waiting: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Place {
+    /// Waits `wait` (or until the server stops) in a waiting place, the client's given up; none when all
+    /// [`MAX_WAITING`] are taken.
+    fn wait(self, wait: Duration, stop: &AtomicBool) {
+        if wait.is_zero() {
+            return;
+        }
+        let taken = self.waiting.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_WAITING).then_some(n + 1));
+        if taken.is_err() {
+            return;
+        }
+        let _waiting = Client(self.waiting.clone());
+        drop(self.client);
+        let until = std::time::Instant::now() + wait;
+        while !stop.load(Ordering::Acquire) {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+}
+
+/// Whether the opening request may come in: one a web page made is refused (a page someone opened is not to reach the
+/// person's studio). A browser always says where the page is from (`Origin`); native clients say nothing (Node's `ws`
+/// under obs-websocket-js and Bitfocus Companion, Python's `websockets` under simpleobsws, Qt's QWebSocket) or, like
+/// Python's websocket-client under obsws-python, the address they connect to (`http://127.0.0.1:4455`). That one comes
+/// in when the address is a number or localhost: a page whose own name was made to point here ("DNS rebinding") names
+/// it by that name.
+fn opening_allowed(req: &tungstenite::handshake::server::Request) -> bool {
+    let Some(origin) = req.headers().get("origin") else { return true };
+    let (Ok(origin), Some(host)) = (origin.to_str(), req.headers().get("host").and_then(|h| h.to_str().ok())) else { return false };
+    let name = host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()).map_or(host, |(name, _)| name);
+    let by_number = name.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok();
+    (by_number || name.eq_ignore_ascii_case("localhost"))
+        && ["http://", "https://"].iter().any(|scheme| origin.eq_ignore_ascii_case(&format!("{scheme}{host}")))
+}
+
+/// [`opening_allowed`], or 403.
+fn refuse_pages(
+    req: &tungstenite::handshake::server::Request,
+    res: tungstenite::handshake::server::Response,
+) -> Result<tungstenite::handshake::server::Response, tungstenite::handshake::server::ErrorResponse> {
+    if opening_allowed(req) {
+        return Ok(res);
+    }
+    let mut no = tungstenite::handshake::server::ErrorResponse::new(Some("Forbidden".into()));
+    *no.status_mut() = tungstenite::http::StatusCode::FORBIDDEN;
+    Err(no)
+}
+
 fn random_text() -> Option<String> {
     random_bytes::<24>().map(|b| base64::engine::general_purpose::STANDARD.encode(b))
 }
 
-/// One client (from `ip`): Hello, Identify (authenticated: one try, and none while `fails` says its address waits), then
-/// requests until it leaves or the server stops. What it asked and is still unanswered when it leaves is withdrawn.
-fn serve(conn: TcpStream, ip: IpAddr, password: &str, ask: &async_channel::Sender<Ask>, stop: &AtomicBool, fails: &Fails) {
+/// One client (from `ip`, in `place`): Hello, Identify (authenticated: one try; a wrong one answered after its
+/// address's wait, [`Fails`]), then requests until it leaves or the server stops. What it asked and is still unanswered
+/// when it leaves is withdrawn. An opening from a web page is refused.
+fn serve(conn: TcpStream, ip: IpAddr, password: &str, ask: &async_channel::Sender<Ask>, stop: &AtomicBool, fails: &Fails, place: Place) {
     let _ = conn.set_nonblocking(false);
     let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
     // (a second handle on the connection, to see the client leave while a request of it waits for the studio)
@@ -692,7 +748,7 @@ fn serve(conn: TcpStream, ip: IpAddr, password: &str, ask: &async_channel::Sende
     let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let since = std::time::Instant::now();
     let conn = Deadlined { s: conn, until: Some(since + HANDSHAKE_WITHIN) };
-    let Ok(mut ws) = tungstenite::accept_with_config(conn, Some(config)) else { return };
+    let Ok(mut ws) = tungstenite::accept_hdr_with_config(conn, refuse_pages, Some(config)) else { return };
     ws.get_mut().until = Some(since + IDENTIFY_WITHIN);
     // no randomness, no challenge: the client is turned away rather than given a predictable one
     let (Some(salt), Some(challenge)) = (random_text(), random_text()) else { return };
@@ -720,29 +776,17 @@ fn serve(conn: TcpStream, ip: IpAddr, password: &str, ask: &async_channel::Sende
         match (v["op"].as_u64(), identified) {
             (Some(1), false) => {
                 let given = v["d"]["authentication"].as_str().unwrap_or_default();
-                // an address that is waiting is refused without looking at what it sent (no try is spent)
-                let refused = match fails.waiting(ip) {
-                    Some(wait) => Some(trf(
-                        "Too many wrong passwords from this address: try again in {s} s.",
-                        &[("s", wait.as_secs_f64().ceil().max(1.0).to_string())],
-                    )),
-                    None if !same(given, &expected) => {
-                        fails.failed(ip);
-                        Some("Authentication failed".to_string())
-                    }
-                    None => None,
-                };
-                if let Some(reason) = refused {
+                // the password first: the right one always enters; a wrong one is answered after its address's wait
+                if !same(given, &expected) {
+                    place.wait(fails.failed(ip), stop);
                     let frame = tungstenite::protocol::CloseFrame {
                         code: tungstenite::protocol::frame::coding::CloseCode::Library(4009),
-                        // (a close frame's reason is at most 123 bytes)
-                        reason: reason.char_indices().take_while(|(i, c)| i + c.len_utf8() <= 123).map(|(_, c)| c).collect::<String>().into(),
+                        reason: "Authentication failed".into(),
                     };
                     let _ = ws.close(Some(frame));
                     let _ = ws.flush();
                     return;
                 }
-                fails.passed(ip);
                 identified = true;
                 ws.get_mut().until = None;
                 let _ = ws.send(tungstenite::Message::text(json!({"op": 2, "d": {"negotiatedRpcVersion": 1}}).to_string()));
@@ -1157,66 +1201,149 @@ mod tests {
         assert_eq!(decide(true, false, &paused, Some(false)), Ok(AfterYes::Nothing), "resumed a moment ago");
     }
 
-    /// F23: wrong passwords from one address wait longer and longer (after three, 1 s, then 2, 4… up to 10 min), an IPv6
-    /// device by its /64 and an IPv4 one written as IPv6 as itself; the right password clears it.
+    /// F23: wrong passwords from one address are answered later and later (the first three at once, then after 1 s, 2,
+    /// 4… up to 10 min), an IPv6 device by its /64 and an IPv4 one written as IPv6 as itself.
     #[test]
     fn wrong_passwords_wait_longer_each_time() {
         let f = Fails::default();
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        for _ in 0..FREE_TRIES - 1 {
-            f.failed(ip);
-            assert_eq!(f.waiting(ip), None, "the first tries do not wait");
+        for _ in 0..FREE_TRIES {
+            assert_eq!(f.failed(ip), Duration::ZERO, "the first tries are answered at once");
         }
-        f.failed(ip);
-        let w = f.waiting(ip).expect("a wait after three");
-        assert!(w <= FIRST_WAIT && w > FIRST_WAIT / 2, "{w:?}");
-        assert_eq!(Fails::wait_after(FREE_TRIES + 1), FIRST_WAIT * 2);
-        assert_eq!(Fails::wait_after(FREE_TRIES + 2), FIRST_WAIT * 4);
+        assert_eq!(f.failed(ip), FIRST_WAIT);
+        assert_eq!(f.failed(ip), FIRST_WAIT * 2);
+        assert_eq!(f.failed("::ffff:127.0.0.1".parse().unwrap()), FIRST_WAIT * 4, "the same IPv4 address written as IPv6");
         assert_eq!(Fails::wait_after(200), LONGEST_WAIT, "never longer than the longest");
-        assert_eq!(f.waiting("127.0.0.2".parse().unwrap()), None, "another address does not wait");
-        assert!(f.waiting("::ffff:127.0.0.1".parse().unwrap()).is_some(), "the same IPv4 address written as IPv6");
-        f.passed(ip);
-        assert_eq!(f.waiting(ip), None, "the right password clears it");
+        assert_eq!(f.failed("127.0.0.2".parse().unwrap()), Duration::ZERO, "another address has its own count");
         let (a, b): (IpAddr, IpAddr) = ("2001:db8:1:2::10".parse().unwrap(), "2001:db8:1:2:ffff::99".parse().unwrap());
         for _ in 0..FREE_TRIES {
             f.failed(a);
         }
-        assert!(f.waiting(b).is_some(), "the same /64: the same device");
-        assert_eq!(f.waiting("2001:db8:1:3::10".parse().unwrap()), None);
+        assert_eq!(f.failed(b), FIRST_WAIT, "the same /64: the same device");
+        assert_eq!(f.failed("2001:db8:1:3::10".parse().unwrap()), Duration::ZERO);
     }
 
-    /// F23 through the server: after three wrong passwords even the right one is refused until the wait is over, with
-    /// the reason; then it is taken.
+    /// Identifies on the server at `port` with `password`, as `origin` when given: Identified, or the close frame's code
+    /// and reason (or the refused opening's status), and how long the answer took.
+    fn identify_as(port: u16, password: &str, origin: Option<&str>) -> (Result<(), (u16, String)>, Duration) {
+        use tungstenite::client::IntoClientRequest as _;
+        let t0 = std::time::Instant::now();
+        let mut req = format!("ws://127.0.0.1:{port}").into_client_request().unwrap();
+        if let Some(o) = origin {
+            req.headers_mut().insert("Origin", o.parse().unwrap());
+        }
+        // (a place may be taken for a moment by another try's opening)
+        let mut ws = loop {
+            match tungstenite::connect(req.clone()) {
+                Ok((ws, _)) => break ws,
+                Err(tungstenite::Error::Http(r)) => return (Err((r.status().as_u16(), String::new())), t0.elapsed()),
+                Err(e) if t0.elapsed() > Duration::from_secs(5) => panic!("{e}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let Ok(tungstenite::Message::Text(t)) = ws.read() else { panic!("Hello") };
+        let hello: Value = serde_json::from_str(&t).unwrap();
+        let (salt, challenge) = (hello["d"]["authentication"]["salt"].as_str().unwrap(), hello["d"]["authentication"]["challenge"].as_str().unwrap());
+        let auth = auth_string(password, salt, challenge);
+        let t0 = std::time::Instant::now();
+        ws.send(tungstenite::Message::text(json!({"op": 1, "d": {"rpcVersion": 1, "authentication": auth}}).to_string())).unwrap();
+        let answer = match ws.read() {
+            Ok(tungstenite::Message::Text(t)) if serde_json::from_str::<Value>(&t).unwrap()["op"] == 2 => Ok(()),
+            Ok(tungstenite::Message::Close(Some(f))) => Err((f.code.into(), f.reason.to_string())),
+            Ok(tungstenite::Message::Close(None)) | Err(_) => Err((0, String::new())),
+            other => panic!("{other:?}"),
+        };
+        (answer, t0.elapsed())
+    }
+
+    /// F23, the class: a program guessing without end from the same address (127.0.0.1 is every program here) and the
+    /// person's Stream Deck with the right password coming in meanwhile. The right one always enters at once, also while
+    /// many guesses wait for their answers; the guesses stay slow (each answered after its wait, which the right one
+    /// does not shorten). Before, after three wrong ones the right one was refused for up to 10 min.
     #[test]
-    fn an_address_with_wrong_passwords_waits() {
+    fn the_right_password_enters_while_another_program_guesses() {
         let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
         let (tx, _rx) = async_channel::unbounded();
         let server = start(&settings, tx).unwrap();
         let port = server.port();
-        // (Identify with `password`; the answer: Identified, or the close frame's code and reason)
-        let identify = |password: &str| -> Result<(), (u16, String)> {
-            let (mut ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
-            let Ok(tungstenite::Message::Text(t)) = ws.read() else { panic!("Hello") };
-            let hello: Value = serde_json::from_str(&t).unwrap();
-            let (salt, challenge) =
-                (hello["d"]["authentication"]["salt"].as_str().unwrap(), hello["d"]["authentication"]["challenge"].as_str().unwrap());
-            let auth = auth_string(password, salt, challenge);
-            ws.send(tungstenite::Message::text(json!({"op": 1, "d": {"rpcVersion": 1, "authentication": auth}}).to_string())).unwrap();
-            match ws.read() {
-                Ok(tungstenite::Message::Text(t)) if serde_json::from_str::<Value>(&t).unwrap()["op"] == 2 => Ok(()),
-                Ok(tungstenite::Message::Close(Some(f))) => Err((f.code.into(), f.reason.to_string())),
-                other => panic!("{other:?}"),
-            }
+        let right = || {
+            let (answer, took) = identify_as(port, "a-password-long-enough", None);
+            assert_eq!(answer, Ok(()), "the right password enters");
+            assert!(took < FIRST_WAIT / 2, "at once: {took:?}");
         };
-        for _ in 0..FREE_TRIES {
-            assert_eq!(identify("wrong").unwrap_err().1, "Authentication failed");
+        // one after another, each waiting for its answer
+        let (said, heard) = std::sync::mpsc::channel();
+        let guesser = std::thread::spawn(move || {
+            for _ in 0..FREE_TRIES + 3 {
+                let (answer, took) = identify_as(port, "wrong", None);
+                assert_eq!(answer, Err((4009, "Authentication failed".into())));
+                said.send(took).unwrap();
+            }
+        });
+        let mut took: Vec<Duration> = (0..FREE_TRIES + 1).map(|_| heard.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
+        right();
+        right();
+        took.extend((0..2).map(|_| heard.recv_timeout(Duration::from_secs(10)).unwrap()));
+        guesser.join().unwrap();
+        let n = FREE_TRIES as usize;
+        assert!(took[..n].iter().all(|t| *t < FIRST_WAIT / 2), "the first ones at once: {took:?}");
+        for (k, t) in took[n..].iter().enumerate() {
+            assert!(*t >= FIRST_WAIT * (1 << k), "each wrong one later than the one before, the right ones between them too: {took:?}");
         }
-        let (code, why) = identify("a-password-long-enough").unwrap_err();
-        assert_eq!(code, 4009);
-        assert!(why.contains(&trf("Too many wrong passwords from this address: try again in {s} s.", &[("s", "1".into())])), "{why}");
-        std::thread::sleep(FIRST_WAIT + Duration::from_millis(100));
-        assert_eq!(identify("a-password-long-enough"), Ok(()), "after the wait, the right password");
-        assert_eq!(identify("wrong").unwrap_err().1, "Authentication failed", "and the count started over");
+        // many at once: the ones beyond MAX_WAITING are answered at once; the right one still enters, and the waiting
+        // ones are not answered before their wait
+        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let many: Vec<_> = (0..MAX_WAITING + 4)
+            .map(|_| {
+                let answered = answered.clone();
+                std::thread::spawn(move || {
+                    assert!(identify_as(port, "wrong", None).0.is_err());
+                    answered.fetch_add(1, Ordering::AcqRel);
+                })
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        while answered.load(Ordering::Acquire) < 4 && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        right();
+        assert_eq!(answered.load(Ordering::Acquire), 4, "the {MAX_WAITING} others still wait for their answers");
+        for t in many {
+            t.join().unwrap();
+        }
+        let mut server = server;
+        server.stop();
+    }
+
+    /// A web page cannot open it: a browser's request says the page's origin; a native client's says none, or its own
+    /// address (Python's websocket-client). A page whose name was made to point here names it by that name.
+    #[test]
+    fn a_web_page_cannot_reach_the_studio() {
+        let req = |origin: Option<&str>, host: &str| {
+            let mut r = tungstenite::http::Request::builder().header("Host", host);
+            if let Some(o) = origin {
+                r = r.header("Origin", o);
+            }
+            r.body(()).unwrap()
+        };
+        assert!(opening_allowed(&req(None, "127.0.0.1:4455")), "obs-websocket-js, Companion, Stream Deck");
+        assert!(opening_allowed(&req(Some("http://127.0.0.1:4455"), "127.0.0.1:4455")), "obsws-python");
+        assert!(opening_allowed(&req(Some("http://localhost:4455"), "localhost:4455")));
+        assert!(opening_allowed(&req(Some("http://[::1]:4455"), "[::1]:4455")));
+        assert!(opening_allowed(&req(Some("http://192.168.0.5:4455"), "192.168.0.5:4455")), "from the local network");
+        assert!(!opening_allowed(&req(Some("https://site.example"), "127.0.0.1:4455")), "a page");
+        assert!(!opening_allowed(&req(Some("null"), "127.0.0.1:4455")), "a file opened in the browser");
+        assert!(!opening_allowed(&req(Some("http://localhost:8080"), "localhost:4455")), "a page of another local server");
+        assert!(!opening_allowed(&req(Some("http://site.example:4455"), "site.example:4455")), "DNS rebinding");
+        assert!(!opening_allowed(&req(Some("http://127.0.0.1:4455"), "")), "no Host");
+        // through the server
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
+        let (tx, _rx) = async_channel::unbounded();
+        let server = start(&settings, tx).unwrap();
+        let port = server.port();
+        assert_eq!(identify_as(port, "a-password-long-enough", Some("https://site.example")).0, Err((403, String::new())));
+        assert_eq!(identify_as(port, "a-password-long-enough", Some(&format!("http://127.0.0.1:{port}"))).0, Ok(()));
+        assert_eq!(identify_as(port, "a-password-long-enough", None).0, Ok(()));
         let mut server = server;
         server.stop();
     }
