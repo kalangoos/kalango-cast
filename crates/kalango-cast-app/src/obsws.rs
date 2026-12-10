@@ -274,6 +274,18 @@ pub fn record_status(st: Option<&Value>) -> Value {
 pub struct Ask {
     pub action: Action,
     pub reply: std::sync::mpsc::Sender<Answer>,
+    /// The service's pause when the request came (None: not asked, or nothing records): the window's own state may not
+    /// have seen a pause made a moment before.
+    pub paused: Option<bool>,
+    /// Set once nobody waits for the answer (the program left, or it was told the studio did not answer): nothing is
+    /// done for it any more.
+    pub withdrawn: Arc<AtomicBool>,
+}
+
+impl Ask {
+    pub fn withdrawn(&self) -> bool {
+        self.withdrawn.load(Ordering::Acquire)
+    }
 }
 
 fn engine(method: &str, params: Value) -> Result<Value, String> {
@@ -285,8 +297,36 @@ fn engine_status() -> Option<Value> {
     engine("record.status", json!({})).ok().filter(|v| v["recording"] == json!(true))
 }
 
-/// Answers an action: the engine's own ones here (off the GTK thread), the studio's through `ask`.
-fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
+/// Whether the service's recording is paused now (None: nothing records, or the service did not say). Waits for the
+/// service: never on the GTK thread.
+pub fn engine_paused() -> Option<bool> {
+    engine_status().map(|s| s["paused"] == json!(true))
+}
+
+/// The studio's answer to `ask`'s request, waited for at most `within` and only while `gone` says the program still waits
+/// for it: once it does not, the request is withdrawn (the studio does nothing for it, and closes a question it opened).
+fn wait_for_studio(rx: &std::sync::mpsc::Receiver<Answer>, withdrawn: &AtomicBool, within: Duration, gone: &dyn Fn() -> bool) -> Answer {
+    let until = std::time::Instant::now() + within;
+    let why = loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(a) => return a,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break cast_core::tr("the studio did not answer"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if gone() {
+            break cast_core::tr("the program that asked has disconnected");
+        }
+        if std::time::Instant::now() >= until {
+            break cast_core::tr("the studio did not answer");
+        }
+    };
+    withdrawn.store(true, Ordering::Release);
+    Err((code::REQUEST_FAILED, why.to_string()))
+}
+
+/// Answers an action: the engine's own ones here (off the GTK thread), the studio's through `ask`. `gone`: whether the
+/// program that asked has left (nothing it asked is done after that).
+fn answer(action: Action, ask: &async_channel::Sender<Ask>, gone: &dyn Fn() -> bool) -> Answer {
     let failed = |e: String| (code::REQUEST_FAILED, e);
     let via_studio = |action: Action| -> Answer {
         // starting (or resuming) waits for the person: the app's question, then the service's approval of the capture
@@ -295,9 +335,13 @@ fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
         } else {
             Duration::from_secs(60)
         };
+        // (whether it is paused, from the service itself: the window learns of a pause a moment later)
+        let paused = if matches!(action, Action::ResumeRecord | Action::TogglePause) { engine_paused() } else { None };
+        let withdrawn = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        ask.send_blocking(Ask { action, reply: tx }).map_err(|_| (code::REQUEST_FAILED, cast_core::tr("the studio is closed").to_string()))?;
-        rx.recv_timeout(within).map_err(|_| (code::REQUEST_FAILED, cast_core::tr("the studio did not answer").to_string()))?
+        ask.send_blocking(Ask { action, reply: tx, paused, withdrawn: withdrawn.clone() })
+            .map_err(|_| (code::REQUEST_FAILED, cast_core::tr("the studio is closed").to_string()))?;
+        wait_for_studio(&rx, &withdrawn, within, gone)
     };
     match action {
         Action::Version => Ok(json!({
@@ -316,10 +360,13 @@ fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
             Ok(json!({"cpuUsage": f("cpu_percent"), "memoryUsage": f("rss_mb"), "activeFps": f("fps"),
                       "renderSkippedFrames": f("dropped") as u64, "outputSkippedFrames": f("dropped") as u64, "averageFrameRenderTime": f("encode_ms_avg")}))
         }
-        Action::PauseRecord | Action::TogglePause if engine_status().is_some_and(|s| s["paused"] != json!(true)) => {
+        Action::PauseRecord | Action::TogglePause if engine_paused() == Some(false) => {
             engine("record.pause", json!({})).map(|_| Value::Null).map_err(failed)
         }
-        Action::PauseRecord => Err((code::OUTPUT_PAUSED, "not recording, or already paused".into())),
+        Action::PauseRecord => match engine_paused() {
+            Some(true) => Err((code::OUTPUT_PAUSED, cast_core::tr("Already paused.").into())),
+            _ => Err((code::OUTPUT_NOT_RUNNING, cast_core::tr("Not recording.").into())),
+        },
         Action::Chapter(name) => {
             let label = if name.trim().is_empty() { Value::Null } else { json!(name.trim()) };
             engine("record.mark", json!({"label": label})).map(|_| Value::Null).map_err(|e| (code::OUTPUT_NOT_RUNNING, e))
@@ -328,7 +375,7 @@ fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
             engine("record.replay", json!({})).map(|v| json!({"savedReplayPath": v["path"]})).map_err(|e| (code::OUTPUT_NOT_RUNNING, e))
         }
         Action::ReplayStatus => Ok(json!({"outputActive": engine_status().is_some_and(|s| s["replay_s"].as_u64().unwrap_or(0) > 0)})),
-        Action::Unknown(t) => Err((code::UNKNOWN_REQUEST, format!("{t} is not answered by Kalango Cast"))),
+        Action::Unknown(t) => Err((code::UNKNOWN_REQUEST, trf("{request} is not answered by Kalango Cast.", &[("request", t)]))),
         other => via_studio(other),
     }
 }
@@ -432,13 +479,14 @@ pub fn after_yes(starting: bool, now_recording: bool, now_paused: bool) -> After
     }
 }
 
-/// What the person's answer to the question does, with the studio as it is when the answer comes (`now`): refused, or
-/// what [`after_yes`] decides from the recording now (never from when the question was asked).
-pub fn decide(yes: bool, starting: bool, now: &crate::model::Model) -> Result<AfterYes, &'static str> {
+/// What the person's answer to the question does, with the studio as it is when the answer comes (`now`; `paused`, the
+/// service's own word when it gave one: the window learns of a pause a moment later): refused, or what [`after_yes`]
+/// decides from the recording now (never from when the question was asked).
+pub fn decide(yes: bool, starting: bool, now: &crate::model::Model, paused: Option<bool>) -> Result<AfterYes, &'static str> {
     if !yes {
         return Err(if starting { cast_core::tr("The person did not start the recording.") } else { cast_core::tr("The person kept it paused.") });
     }
-    Ok(after_yes(starting, now.is_recording(), now.stats.paused))
+    Ok(after_yes(starting, now.is_recording(), paused.unwrap_or(now.stats.paused)))
 }
 
 /// The most a start asked by a program waits for the person (the app's question, then the service's approval, which
@@ -474,6 +522,89 @@ pub fn asks_person(action: &Action, recording: bool, paused: bool) -> Option<&'s
         }
         _ => None,
     }
+}
+
+/// Wrong passwords before an address waits between tries.
+const FREE_TRIES: u32 = 3;
+/// The first wait; each wrong password after it doubles it, up to [`LONGEST_WAIT`].
+#[cfg(not(test))]
+const FIRST_WAIT: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const FIRST_WAIT: Duration = Duration::from_millis(300);
+#[cfg(not(test))]
+const LONGEST_WAIT: Duration = Duration::from_secs(600);
+#[cfg(test)]
+const LONGEST_WAIT: Duration = Duration::from_secs(3);
+/// An address with no wrong password for this long starts over.
+const FORGOTTEN_AFTER: Duration = Duration::from_secs(3600);
+
+/// The wrong passwords of each address (an IPv6 one by its /64: one device has many): after [`FREE_TRIES`], the next
+/// try waits [`FIRST_WAIT`], twice that after one more, and so on up to [`LONGEST_WAIT`]; the right password clears it.
+/// Each connection has one try (a wrong one closes it), and a try during the wait is refused unchecked: parallel
+/// connections gain nothing.
+#[derive(Default)]
+struct Fails(std::sync::Mutex<std::collections::HashMap<IpAddr, (u32, std::time::Instant)>>);
+
+impl Fails {
+    fn key(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+            },
+            v4 => v4,
+        }
+    }
+
+    fn list(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<IpAddr, (u32, std::time::Instant)>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The wait after `n` wrong passwords.
+    fn wait_after(n: u32) -> Duration {
+        match n.checked_sub(FREE_TRIES) {
+            None => Duration::ZERO,
+            Some(k) => FIRST_WAIT.saturating_mul(1u32 << k.min(20)).min(LONGEST_WAIT),
+        }
+    }
+
+    /// How long `ip` must still wait before its next try (None: it may try now).
+    fn waiting(&self, ip: IpAddr) -> Option<Duration> {
+        let mut list = self.list();
+        let key = Self::key(ip);
+        let (n, last) = *list.get(&key)?;
+        let since = last.elapsed();
+        if since >= FORGOTTEN_AFTER {
+            list.remove(&key);
+            return None;
+        }
+        Self::wait_after(n).checked_sub(since).filter(|w| !w.is_zero())
+    }
+
+    fn failed(&self, ip: IpAddr) {
+        let mut list = self.list();
+        // (a table that cannot grow without end: the forgotten go)
+        if list.len() > 4096 {
+            list.retain(|_, (_, last)| last.elapsed() < FORGOTTEN_AFTER);
+        }
+        let e = list.entry(Self::key(ip)).or_insert((0, std::time::Instant::now()));
+        e.0 = e.0.saturating_add(1);
+        e.1 = std::time::Instant::now();
+    }
+
+    fn passed(&self, ip: IpAddr) {
+        self.list().remove(&Self::key(ip));
+    }
+}
+
+/// Whether the client's end of `s` has closed (it sent its end, or the connection broke), even with bytes of it still
+/// unread: requests it sent before leaving are not done for it.
+fn peer_left(s: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let mut pfd = libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
+    // SAFETY: one initialized pollfd for a socket of ours that is open; no wait
+    let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+    n > 0 && pfd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
 }
 
 /// Counts a client while it is connected.
@@ -517,6 +648,7 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
     let stop = Arc::new(AtomicBool::new(false));
     let (stop2, password, lan) = (stop.clone(), s.password.clone(), s.lan);
     let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fails = Arc::new(Fails::default());
     let accept = std::thread::Builder::new().name("cast-obsws".into()).spawn(move || {
         while !stop2.load(Ordering::Acquire) {
             match listener.accept() {
@@ -527,10 +659,10 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
                     }
                     clients.fetch_add(1, Ordering::AcqRel);
                     let guard = Client(clients.clone());
-                    let (password, ask, stop3) = (password.clone(), ask.clone(), stop2.clone());
+                    let (password, ask, stop3, fails) = (password.clone(), ask.clone(), stop2.clone(), fails.clone());
                     let _ = std::thread::Builder::new().name("cast-obsws-client".into()).spawn(move || {
                         let _guard = guard;
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(conn, &password, &ask, &stop3)));
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(conn, peer.ip(), &password, &ask, &stop3, &fails)));
                     });
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -550,10 +682,13 @@ fn random_text() -> Option<String> {
     random_bytes::<24>().map(|b| base64::engine::general_purpose::STANDARD.encode(b))
 }
 
-/// One client: Hello, Identify (authenticated), then requests until it leaves or the server stops.
-fn serve(conn: TcpStream, password: &str, ask: &async_channel::Sender<Ask>, stop: &AtomicBool) {
+/// One client (from `ip`): Hello, Identify (authenticated: one try, and none while `fails` says its address waits), then
+/// requests until it leaves or the server stops. What it asked and is still unanswered when it leaves is withdrawn.
+fn serve(conn: TcpStream, ip: IpAddr, password: &str, ask: &async_channel::Sender<Ask>, stop: &AtomicBool, fails: &Fails) {
     let _ = conn.set_nonblocking(false);
     let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+    // (a second handle on the connection, to see the client leave while a request of it waits for the studio)
+    let Ok(watch) = conn.try_clone() else { return };
     let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let since = std::time::Instant::now();
     let conn = Deadlined { s: conn, until: Some(since + HANDSHAKE_WITHIN) };
@@ -585,25 +720,43 @@ fn serve(conn: TcpStream, password: &str, ask: &async_channel::Sender<Ask>, stop
         match (v["op"].as_u64(), identified) {
             (Some(1), false) => {
                 let given = v["d"]["authentication"].as_str().unwrap_or_default();
-                if !same(given, &expected) {
+                // an address that is waiting is refused without looking at what it sent (no try is spent)
+                let refused = match fails.waiting(ip) {
+                    Some(wait) => Some(trf(
+                        "Too many wrong passwords from this address: try again in {s} s.",
+                        &[("s", wait.as_secs_f64().ceil().max(1.0).to_string())],
+                    )),
+                    None if !same(given, &expected) => {
+                        fails.failed(ip);
+                        Some("Authentication failed".to_string())
+                    }
+                    None => None,
+                };
+                if let Some(reason) = refused {
                     let frame = tungstenite::protocol::CloseFrame {
                         code: tungstenite::protocol::frame::coding::CloseCode::Library(4009),
-                        reason: "Authentication failed".into(),
+                        // (a close frame's reason is at most 123 bytes)
+                        reason: reason.char_indices().take_while(|(i, c)| i + c.len_utf8() <= 123).map(|(_, c)| c).collect::<String>().into(),
                     };
                     let _ = ws.close(Some(frame));
                     let _ = ws.flush();
                     return;
                 }
+                fails.passed(ip);
                 identified = true;
                 ws.get_mut().until = None;
                 let _ = ws.send(tungstenite::Message::text(json!({"op": 2, "d": {"negotiatedRpcVersion": 1}}).to_string()));
             }
             (Some(6), true) => {
+                // a request read after the client left (it sent it, then went): nobody waits for it, it is not done
+                if peer_left(&watch) {
+                    return;
+                }
                 let d = &v["d"];
                 let request_type = d["requestType"].as_str().unwrap_or_default().chars().take(64).collect::<String>();
                 let request_id = d["requestId"].as_str().unwrap_or_default().chars().take(128).collect::<String>();
                 let action = parse_action(&request_type, &d["requestData"]);
-                let reply = response(&request_type, &request_id, answer(action, ask));
+                let reply = response(&request_type, &request_id, answer(action, ask, &|| peer_left(&watch)));
                 if ws.send(tungstenite::Message::text(reply.to_string())).is_err() {
                     return;
                 }
@@ -989,15 +1142,116 @@ mod tests {
     fn the_answer_reads_the_studio_when_it_comes() {
         use crate::model::{Model, Phase};
         let idle = Model::default();
-        assert_eq!(decide(true, true, &idle), Ok(AfterYes::Start));
+        assert_eq!(decide(true, true, &idle, None), Ok(AfterYes::Start));
         let recording = Model { phase: Phase::Recording, ..Model::default() };
-        assert_eq!(decide(true, true, &recording), Ok(AfterYes::Nothing), "it began while the dialog was open");
+        assert_eq!(decide(true, true, &recording, None), Ok(AfterYes::Nothing), "it began while the dialog was open");
         let mut paused = Model { phase: Phase::Recording, ..Model::default() };
         paused.stats.paused = true;
-        assert_eq!(decide(true, false, &paused), Ok(AfterYes::Resume));
-        assert_eq!(decide(true, false, &recording), Ok(AfterYes::Nothing), "resumed meanwhile");
-        assert_eq!(decide(false, true, &idle), Err(cast_core::tr("The person did not start the recording.")));
-        assert_eq!(decide(false, false, &paused), Err(cast_core::tr("The person kept it paused.")));
+        assert_eq!(decide(true, false, &paused, None), Ok(AfterYes::Resume));
+        assert_eq!(decide(true, false, &recording, None), Ok(AfterYes::Nothing), "resumed meanwhile");
+        assert_eq!(decide(false, true, &idle, None), Err(cast_core::tr("The person did not start the recording.")));
+        assert_eq!(decide(false, false, &paused, None), Err(cast_core::tr("The person kept it paused.")));
+        // F13: the service's own state wins over the window's, which learns of a pause a moment later (ResumeRecord just
+        // after PauseRecord said "Not paused.")
+        assert_eq!(decide(true, false, &recording, Some(true)), Ok(AfterYes::Resume), "paused a moment ago");
+        assert_eq!(decide(true, false, &paused, Some(false)), Ok(AfterYes::Nothing), "resumed a moment ago");
+    }
+
+    /// F23: wrong passwords from one address wait longer and longer (after three, 1 s, then 2, 4… up to 10 min), an IPv6
+    /// device by its /64 and an IPv4 one written as IPv6 as itself; the right password clears it.
+    #[test]
+    fn wrong_passwords_wait_longer_each_time() {
+        let f = Fails::default();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..FREE_TRIES - 1 {
+            f.failed(ip);
+            assert_eq!(f.waiting(ip), None, "the first tries do not wait");
+        }
+        f.failed(ip);
+        let w = f.waiting(ip).expect("a wait after three");
+        assert!(w <= FIRST_WAIT && w > FIRST_WAIT / 2, "{w:?}");
+        assert_eq!(Fails::wait_after(FREE_TRIES + 1), FIRST_WAIT * 2);
+        assert_eq!(Fails::wait_after(FREE_TRIES + 2), FIRST_WAIT * 4);
+        assert_eq!(Fails::wait_after(200), LONGEST_WAIT, "never longer than the longest");
+        assert_eq!(f.waiting("127.0.0.2".parse().unwrap()), None, "another address does not wait");
+        assert!(f.waiting("::ffff:127.0.0.1".parse().unwrap()).is_some(), "the same IPv4 address written as IPv6");
+        f.passed(ip);
+        assert_eq!(f.waiting(ip), None, "the right password clears it");
+        let (a, b): (IpAddr, IpAddr) = ("2001:db8:1:2::10".parse().unwrap(), "2001:db8:1:2:ffff::99".parse().unwrap());
+        for _ in 0..FREE_TRIES {
+            f.failed(a);
+        }
+        assert!(f.waiting(b).is_some(), "the same /64: the same device");
+        assert_eq!(f.waiting("2001:db8:1:3::10".parse().unwrap()), None);
+    }
+
+    /// F23 through the server: after three wrong passwords even the right one is refused until the wait is over, with
+    /// the reason; then it is taken.
+    #[test]
+    fn an_address_with_wrong_passwords_waits() {
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
+        let (tx, _rx) = async_channel::unbounded();
+        let server = start(&settings, tx).unwrap();
+        let port = server.port();
+        // (Identify with `password`; the answer: Identified, or the close frame's code and reason)
+        let identify = |password: &str| -> Result<(), (u16, String)> {
+            let (mut ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
+            let Ok(tungstenite::Message::Text(t)) = ws.read() else { panic!("Hello") };
+            let hello: Value = serde_json::from_str(&t).unwrap();
+            let (salt, challenge) =
+                (hello["d"]["authentication"]["salt"].as_str().unwrap(), hello["d"]["authentication"]["challenge"].as_str().unwrap());
+            let auth = auth_string(password, salt, challenge);
+            ws.send(tungstenite::Message::text(json!({"op": 1, "d": {"rpcVersion": 1, "authentication": auth}}).to_string())).unwrap();
+            match ws.read() {
+                Ok(tungstenite::Message::Text(t)) if serde_json::from_str::<Value>(&t).unwrap()["op"] == 2 => Ok(()),
+                Ok(tungstenite::Message::Close(Some(f))) => Err((f.code.into(), f.reason.to_string())),
+                other => panic!("{other:?}"),
+            }
+        };
+        for _ in 0..FREE_TRIES {
+            assert_eq!(identify("wrong").unwrap_err().1, "Authentication failed");
+        }
+        let (code, why) = identify("a-password-long-enough").unwrap_err();
+        assert_eq!(code, 4009);
+        assert!(why.contains(&trf("Too many wrong passwords from this address: try again in {s} s.", &[("s", "1".into())])), "{why}");
+        std::thread::sleep(FIRST_WAIT + Duration::from_millis(100));
+        assert_eq!(identify("a-password-long-enough"), Ok(()), "after the wait, the right password");
+        assert_eq!(identify("wrong").unwrap_err().1, "Authentication failed", "and the count started over");
+        let mut server = server;
+        server.stop();
+    }
+
+    /// F17: a program that leaves while its request waits for the studio has it withdrawn (the studio does nothing for
+    /// it, and closes the question it opened); one it sent before leaving and not yet read never reaches the studio
+    /// (the recording started "PAUSED" by requests run after their program was gone).
+    #[test]
+    fn the_requests_of_a_program_that_left_are_withdrawn() {
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
+        let (tx, rx) = async_channel::unbounded::<Ask>();
+        let server = start(&settings, tx).unwrap();
+        let (mut ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{}", server.port())).unwrap();
+        let Ok(tungstenite::Message::Text(t)) = ws.read() else { panic!("Hello") };
+        let hello: Value = serde_json::from_str(&t).unwrap();
+        let (salt, challenge) = (hello["d"]["authentication"]["salt"].as_str().unwrap(), hello["d"]["authentication"]["challenge"].as_str().unwrap());
+        let auth = auth_string("a-password-long-enough", salt, challenge);
+        ws.send(tungstenite::Message::text(json!({"op": 1, "d": {"rpcVersion": 1, "authentication": auth}}).to_string())).unwrap();
+        assert!(matches!(ws.read(), Ok(tungstenite::Message::Text(_))), "Identified");
+        // two requests, then it leaves: the first waits for the studio (the person's question), the second is still unread
+        for id in ["r1", "r2"] {
+            ws.send(tungstenite::Message::text(json!({"op": 6, "d": {"requestType": "StartRecord", "requestId": id}}).to_string())).unwrap();
+        }
+        let first = rx.recv_blocking().unwrap();
+        assert!(matches!(first.action, Action::StartRecord) && !first.withdrawn());
+        drop(ws);
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !first.withdrawn() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(first.withdrawn(), "withdrawn once its program left");
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(rx.try_recv().is_err(), "the second request is never asked");
+        let mut server = server;
+        server.stop();
     }
 
     #[test]

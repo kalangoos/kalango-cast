@@ -963,9 +963,14 @@ impl App {
             glib::spawn_future_local(async move {
                 while let Ok(ask) = rx.recv().await {
                     use crate::obsws::code;
+                    // the program that asked has left (or stopped waiting) meanwhile: nothing is done for it
+                    if ask.withdrawn() {
+                        continue;
+                    }
                     let (recording, paused) = {
                         let m = app.model.borrow();
-                        (m.is_recording(), m.stats.paused)
+                        // (paused as the service said when the request came: the window learns of a pause a moment later)
+                        (m.is_recording(), ask.paused.unwrap_or(m.stats.paused))
                     };
                     // capturing (again) is the person's decision: a program on obs-websocket never takes it alone
                     if let Some(detail) = crate::obsws::asks_person(&ask.action, recording, paused) {
@@ -976,9 +981,30 @@ impl App {
                             no: if starting { tr("Don't record") } else { tr("Keep paused") },
                             yes: if starting { tr("Record") } else { tr("Resume") },
                         };
-                        let yes = crate::dialogs::ask(app.w.window.upcast_ref(), q, &gtk::gio::Cancellable::new()).await;
+                        // the program leaves while the question is open: the question goes, and nothing is done
+                        let over = gtk::gio::Cancellable::new();
+                        let (o2, left) = (over.clone(), ask.withdrawn.clone());
+                        glib::timeout_add_local(Duration::from_millis(250), move || {
+                            if left.load(Ordering::Acquire) {
+                                o2.cancel();
+                            }
+                            if o2.is_cancelled() {
+                                glib::ControlFlow::Break
+                            } else {
+                                glib::ControlFlow::Continue
+                            }
+                        });
+                        let yes = crate::dialogs::ask(app.w.window.upcast_ref(), q, &over).await;
+                        over.cancel();
+                        if ask.withdrawn() {
+                            app.model.borrow_mut().notice =
+                                Some(tr("The program connected by obs-websocket that asked has disconnected: nothing was done.").into());
+                            app.render();
+                            continue;
+                        }
                         // decided again now: the recording may have started, resumed or ended while the dialog was open
-                        let decided = crate::obsws::decide(yes, starting, &app.model.borrow());
+                        let paused_now = if starting { None } else { engine_paused().await };
+                        let decided = crate::obsws::decide(yes, starting, &app.model.borrow(), paused_now);
                         let answer = match decided {
                             // answered once the start is decided (the service's approval comes after this yes)
                             Ok(crate::obsws::AfterYes::Start) => match app.obs_answer(crate::obsws::Action::StartRecord) {
@@ -1631,7 +1657,7 @@ impl App {
                 Ok(serde_json::Value::Null)
             }
             Action::StopRecord => Err((code::OUTPUT_NOT_RUNNING, tr("Not recording.").into())),
-            Action::ResumeRecord => Err((code::OUTPUT_NOT_PAUSED, tr("Not paused.").into())),
+            Action::ResumeRecord | Action::TogglePause => Err((code::OUTPUT_NOT_PAUSED, tr("Not paused.").into())),
             Action::Scenes => {
                 let current = self.model.borrow().profile;
                 let scenes: Vec<serde_json::Value> = crate::model::Profile::ALL
@@ -1673,7 +1699,8 @@ impl App {
         // (a recording of one source has no scenes to switch: none are offered)
         let names = if m.is_recording() && self.st.borrow().scene_index.is_empty() { Vec::new() } else { names };
         let scene = if m.is_recording() { self.st.borrow().on_air } else { Some(self.current_scene()) };
-        json!({"recording": m.is_recording(), "paused": m.stats.paused, "duration_s": m.stats.duration_s, "scenes": names, "scene": scene,
+        // (paused only while it records: the last recording's pause is not this moment's)
+        json!({"recording": m.is_recording(), "paused": m.paused(), "duration_s": m.stats.duration_s, "scenes": names, "scene": scene,
                "can_start": m.can_start()})
     }
 
@@ -1725,9 +1752,11 @@ impl App {
         if !still() {
             return Err(tr("This phone is not paired (or was revoked): pair it again.").into());
         }
+        // (paused as the service says: the window learns of a pause a moment later)
+        let engine = if action == Action::Record && self.model.borrow().is_recording() { engine_paused().await } else { None };
         let (recording, paused) = {
             let m = self.model.borrow();
-            (m.is_recording(), m.stats.paused)
+            (m.is_recording(), engine.unwrap_or(m.stats.paused))
         };
         let done = || Ok(json!({"ok": true}));
         match (question(&action, recording, paused), action) {
@@ -1751,7 +1780,8 @@ impl App {
                     )
                 };
                 let yes = self.phone_question(Some(id), message, &detail, buttons, still).await?;
-                let decided = obsws::decide(yes, starting, &self.model.borrow());
+                let paused_now = if starting { None } else { engine_paused().await };
+                let decided = obsws::decide(yes, starting, &self.model.borrow(), paused_now);
                 match decided {
                     Ok(AfterYes::Start) => self.obs_answer(obsws::Action::StartRecord).map(|_| json!({"ok": true})).map_err(|(_, e)| e),
                     Ok(AfterYes::Resume) => self.link.resume().map(|_| json!({"ok": true})),
@@ -3509,6 +3539,15 @@ impl App {
         }
         moving
     }
+}
+
+/// Whether the service's recording is paused now, asked off the GTK thread (None: nothing records, or no answer).
+async fn engine_paused() -> Option<bool> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(crate::obsws::engine_paused());
+    });
+    rx.recv().await.ok().flatten()
 }
 
 /// The service the window trusts is gone: its process ended (a pid now another's has another start).

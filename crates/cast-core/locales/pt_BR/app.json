@@ -1409,5 +1409,10 @@
   "track": "faixa",
   "{file} has no such sound track.": "{file} não tem essa faixa de som.",
   "Could not copy the sound {name} of {file}: {why}": "Não foi possível copiar o som {name} de {file}: {why}",
-  "{w}×{h} · {encoder} · picture only, in its own ISO file": "{w}×{h} · {encoder} · só a imagem, no próprio arquivo ISO"
+  "{w}×{h} · {encoder} · picture only, in its own ISO file": "{w}×{h} · {encoder} · só a imagem, no próprio arquivo ISO",
+  "Already paused.": "Já está pausada.",
+  "{request} is not answered by Kalango Cast.": "O Kalango Cast não responde a {request}.",
+  "the program that asked has disconnected": "o programa que pediu se desconectou",
+  "Too many wrong passwords from this address: try again in {s} s.": "Senhas erradas demais deste endereço: tente de novo em {s} s.",
+  "The program connected by obs-websocket that asked has disconnected: nothing was done.": "O programa conectado pelo obs-websocket que pediu se desconectou: nada foi feito."
 }
