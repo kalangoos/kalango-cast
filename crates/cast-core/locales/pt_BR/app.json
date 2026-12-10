@@ -1351,5 +1351,10 @@
   "stopped by signal {signal}": "parou pelo sinal {signal}",
   "Nothing here could open its folder (the desktop's portal, gio and xdg-open were tried: {why}). The file is here:": "Nada aqui conseguiu abrir a pasta dele (foram tentados o portal da área de trabalho, o gio e o xdg-open: {why}). O arquivo fica aqui:",
   "Nothing is recorded: the preview only shows the picture, in this window.": "Nada é gravado: a prévia só mostra a imagem, nesta janela.",
-  "Nothing is recorded: the meters only show how loud each sound is, in this window.": "Nada é gravado: os medidores só mostram o volume de cada som, nesta janela."
+  "Nothing is recorded: the meters only show how loud each sound is, in this window.": "Nada é gravado: os medidores só mostram o volume de cada som, nesta janela.",
+  "This recording does not say where its own captions were drawn (it was made before the Cast noted it): captions drawn on the clips could be a second one over them. Turn them on only if it has none.": "Esta gravação não diz onde as suas próprias legendas foram desenhadas (foi feita antes de o Cast anotar isso): legendas desenhadas nos clipes poderiam ficar por cima de outras. Ligue só se ela não tiver nenhuma.",
+  "track": "faixa",
+  "{file} has no such sound track.": "{file} não tem essa faixa de som.",
+  "Could not copy the sound {name} of {file}: {why}": "Não foi possível copiar o som {name} de {file}: {why}",
+  "{w}×{h} · {encoder} · picture only, in its own ISO file": "{w}×{h} · {encoder} · só a imagem, no próprio arquivo ISO"
 }

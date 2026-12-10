@@ -439,7 +439,7 @@ fn finish_steps(f: &File, path: &Path, keep_dir: &Path, plan: &Plan, steps: usiz
 }
 
 /// A box header at `at`: its size and type (the 64-bit size form is not one the writer uses).
-fn box_at(f: &File, at: u64, len: u64) -> Option<(u64, [u8; 4])> {
+pub(crate) fn box_at(f: &File, at: u64, len: u64) -> Option<(u64, [u8; 4])> {
     if at + 8 > len {
         return None;
     }
@@ -469,22 +469,22 @@ fn children(b: &[u8], from: usize) -> Option<Vec<([u8; 4], usize, usize)>> {
 }
 
 /// A track's run in a fragment index as the writer makes it.
-struct Run {
-    track: u32,
+pub(crate) struct Run {
+    pub(crate) track: u32,
     /// Decode time of its first sample (`tfdt`), in the track's timescale.
-    start: u64,
+    pub(crate) start: u64,
     /// Each sample's (duration, size, flags).
-    samples: Vec<(u32, u32, u32)>,
+    pub(crate) samples: Vec<(u32, u32, u32)>,
 }
 
 /// A fragment index read back: its sequence number and its runs.
-type FragmentSamples = (u32, Vec<Run>);
+pub(crate) type FragmentSamples = (u32, Vec<Run>);
 
 /// The runs of a fragment index `b` (the whole box) as the writer makes it, None when it is not that: `mfhd` then
 /// `traf`s of `tfhd` (default-base-is-moof), `tfdt` (version 1) and one `trun` with a data offset and duration, size and
 /// flags per sample, its sample count exactly what its bytes hold, and each data offset exactly where that track's data
 /// starts in the `mdat` right after it (the tracks' data one after the other, as the writer puts it).
-fn writer_fragment(b: &[u8]) -> Option<FragmentSamples> {
+pub(crate) fn writer_fragment(b: &[u8]) -> Option<FragmentSamples> {
     let kids = children(b, 8)?;
     // exactly the writer's boxes, each once and in its order: `mfhd`, then the `traf`s; in each `traf` a `tfhd`, a `tfdt`
     // and a `trun`, nothing else (a repeated or reordered box would be checked here as one and read by a player as
@@ -589,11 +589,11 @@ fn opus_samples(p: &[u8]) -> Option<u32> {
 
 /// The largest fragment index looked at (the writer's are a few kB), and the largest media data of one fragment (the
 /// writer flushes before 48 MB): anything larger is no fragment of ours and is never read whole.
-const MAX_INDEX: u64 = 1 << 20;
+pub(crate) const MAX_INDEX: u64 = 1 << 20;
 // every fragment index the writer can make is read: at most MAX_FRAGMENT_SAMPLES samples of 12 bytes, and a few hundred
 // bytes a track
 const _: () = assert!(crate::writer::MAX_FRAGMENT_SAMPLES as u64 * 12 + 64 * 1024 < MAX_INDEX);
-const MAX_FRAGMENT_DATA: u64 = 64 << 20;
+pub(crate) const MAX_FRAGMENT_DATA: u64 = 64 << 20;
 /// At most this many unpublished fragments are looked at (the writer leaves one at most; a few are tolerated).
 const MAX_PENDING: usize = 4;
 
@@ -772,7 +772,7 @@ fn be16(b: &[u8], at: usize) -> Option<u16> {
 
 /// The writer's configuration and creation time as a file's `ftyp` + `moov` (and nothing else) would say them, read
 /// back from them; None when they are not that shape.
-fn header_config(file: &[u8]) -> Option<(Config, u64)> {
+pub(crate) fn header_config(file: &[u8]) -> Option<(Config, u64)> {
     let top = kids(file)?;
     let [(ftyp, _), (moov_kind, moov)] = top.as_slice() else { return None };
     if ftyp != b"ftyp" || moov_kind != b"moov" {
@@ -829,7 +829,7 @@ pub fn header_only(f: &File) -> bool {
 /// from the configuration they state ([`header_config`]), its durations 0 (not finished) or, with `durations`, any (a
 /// finished file whose seek index was cut off); None when they are not (another program's, an older writer's, a forged
 /// word, a `moov` whose size claims what follows it).
-fn writer_header_len(f: &File, durations: bool) -> Option<u64> {
+pub(crate) fn writer_header_len(f: &File, durations: bool) -> Option<u64> {
     let len = f.metadata().ok()?.len();
     let mut h = [0u8; 8];
     f.read_exact_at(&mut h, 0).ok()?;

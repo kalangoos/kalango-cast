@@ -859,7 +859,7 @@ fn export(win: &gtk::Window, recording: &Path, kind: Kind, note: &gtk::Label, bu
     let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
     let path = recording.to_path_buf();
     std::thread::spawn(move || {
-        let _ = tx.send_blocking(project_export::gather(&path).map(|p| kind.render(&p)));
+        let _ = tx.send_blocking(kind.export(&path));
     });
     let (win, note, recording) = (win.clone(), note.clone(), recording.to_path_buf());
     glib::spawn_future_local(async move {

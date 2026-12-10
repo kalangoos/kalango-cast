@@ -490,9 +490,15 @@ pub trait AudioSink: Send {
     /// `pcm`: `frames` × [`CHANNELS`] interleaved samples of stream `index`, the first one captured at `first_ns`
     /// (monotonic).
     fn samples(&mut self, index: usize, pcm: &[f32], frames: usize, first_ns: i64);
+    /// The clock (monotonic), every [`TICK`] while the capture runs, whether any sound comes or none does (every device
+    /// unplugged, none there): what is behind it is over.
+    fn tick(&mut self, _now_ns: u64) {}
     /// A callback panicked (in this sink or below it): the capture stops and nothing else reaches the sink.
     fn failed(&mut self, _why: &str) {}
 }
+
+/// How often the sink is told the time ([`AudioSink::tick`]).
+pub const TICK: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl crate::guard::Failing for Box<dyn AudioSink> {
     fn failed(&mut self, why: &str) {
@@ -766,6 +772,12 @@ fn run(
             })
             .register()
     });
+    // the clock, on this loop like the sound (the sink lives here)
+    let tick = {
+        let (sink, quit) = (sink.clone(), quit_loop.clone());
+        mainloop.loop_().add_timer(move |_| sink.borrow_mut().call(&*quit, |s| s.tick(cast_core::clock::monotonic_ns())))
+    };
+    let _ = tick.update_timer(Some(TICK), Some(TICK));
     let _ = ready.send(Ok(()));
     mainloop.run();
     // (the links first: they go with this client anyway)

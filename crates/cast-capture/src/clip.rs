@@ -127,6 +127,26 @@ fn margins(whole: (u32, u32), size: (u32, u32)) -> (u32, u32) {
     }
 }
 
+/// Where a point of a `whole` picture lands in the `size` one it is read as with `fit` ([`read_pictures`]): x and y are
+/// `(x * k.0 + k.2, y * k.1 + k.3)` for the `k` given.
+pub fn placed(whole: (u32, u32), size: (u32, u32), fit: Fit) -> (f64, f64, f64, f64) {
+    let (w, h) = (f64::from(whole.0.max(1)), f64::from(whole.1.max(1)));
+    let (sw, sh) = (f64::from(size.0), f64::from(size.1));
+    match fit {
+        Fit::Crop => {
+            let (left, top) = margins(whole, size);
+            let (kx, ky) = (sw / (w - 2.0 * f64::from(left)).max(1.0), sh / (h - 2.0 * f64::from(top)).max(1.0));
+            (kx, ky, -f64::from(left) * kx, -f64::from(top) * ky)
+        }
+        Fit::Bars => {
+            // (scaled whole, its proportions kept, and centred: the bars share what is left)
+            let k = (sw / w).min(sh / h);
+            let (nw, nh) = ((w * k).round(), (h * k).round());
+            (nw / w, nh / h, ((sw - nw) / 2.0).floor(), ((sh - nh) / 2.0).floor())
+        }
+    }
+}
+
 /// What is not read of the file: decoded, and let go.
 fn nowhere(pipeline: &gst::Pipeline, pad: &gst::Pad) -> Result<(), CaptureError> {
     let sink = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build().map_err(err)?;

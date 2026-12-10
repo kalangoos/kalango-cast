@@ -240,6 +240,24 @@ pub const MAX_APP_SOUNDS: usize = 4;
 /// The longest replay buffer, seconds.
 pub const MAX_REPLAY_S: u32 = 600;
 
+/// Never more than this many sources of a scene are recorded each in a file of its own (video ISO): each is one more
+/// encoder of the recording's size on the GPU, on the compositor's thread (see [`max_video_iso`]).
+pub const MAX_VIDEO_ISO: usize = 3;
+
+/// The most sources a scene recording at `fps` frames a second on a `canvas`, with `extra` other formats (9:16, 1:1),
+/// records each alone (video ISO) without losing frames of the recording. Measured on an RTX 3090 (NVENC, 1080p60 media
+/// sources, 2026-12-10): the encoders run on the compositor's thread, 3 to 4 ms each a frame at 1080p, and a media file
+/// alone is decoded at the canvas's size. At 60 fps four 1080p encodes a frame kept up (the recording, its 9:16 file and
+/// two sources alone: no frame lost); five did not (two alone with 9:16 and 1:1: 5 % lost), nor three sources alone
+/// (4 to 8 % lost); at 30 fps three alone kept up. So: what four 1080p60 encodes a second come to, at most two alone
+/// above 30 fps and [`MAX_VIDEO_ISO`] at 30 or less.
+pub fn max_video_iso(fps: u32, canvas: (u32, u32), extra: usize) -> usize {
+    const BUDGET: u64 = 4 * 1920 * 1080 * 60;
+    let per = u64::from(canvas.0.max(1)) * u64::from(canvas.1.max(1)) * u64::from(fps.max(1));
+    let encodes = usize::try_from(BUDGET / per).unwrap_or(usize::MAX);
+    encodes.saturating_sub(1 + extra).min(if fps <= 30 { MAX_VIDEO_ISO } else { 2 })
+}
+
 fn default_codec() -> VideoCodec {
     VideoCodec::H264
 }
@@ -314,6 +332,81 @@ impl RecordOptions {
         names.iter().map(|n| self.path.with_file_name(format!("{stem} · ISO {}.mp4", n.to_lowercase()))).collect()
     }
 
+    /// The sources a scene recording with ISO on (`iso_audio`) also records each alone in a file of its own, next to the
+    /// recording (`<name> · ISO tela DP-1.mp4`): every screen, area, window, camera and media file its scenes show, each
+    /// once (a picture is no video source), with its name, drawn as its layers let it show ([`IsoSource::of`]). None
+    /// without ISO or a scene (one source recorded alone is the recording itself). And why one is not (a source no one
+    /// cut of could hide what each of its layers hides), or none is (more than [`max_video_iso`]; the sound's ISO files
+    /// are still written).
+    ///
+    /// [`IsoSource::of`]: crate::scene::IsoSource::of
+    pub fn video_isos(&self) -> (Vec<(crate::scene::IsoSource, String, PathBuf)>, Option<String>) {
+        let Some(scene) = self.scene.as_ref().filter(|_| self.iso_audio) else { return (Vec::new(), None) };
+        let layers: Vec<&crate::scene::Layer> = std::iter::once(scene).chain(self.collection.iter()).flat_map(|s| s.layers.iter()).collect();
+        let mut sources: Vec<&Source> = Vec::new();
+        for l in &layers {
+            if !matches!(l.source, Source::Image { .. }) && !sources.contains(&&l.source) {
+                sources.push(&l.source);
+            }
+        }
+        let formats: Vec<Format> = std::iter::once(Format::Landscape).chain(self.extra_formats()).collect();
+        let stem = self.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let mut cameras = 0;
+        let mut names: Vec<String> = Vec::new();
+        let mut out = Vec::with_capacity(sources.len());
+        let mut refused: Vec<String> = Vec::new();
+        for source in sources {
+            let name = match source {
+                Source::Monitor { connector } => trf("screen {name}", &[("name", connector.clone())]),
+                Source::Area { connector, width, height, .. } => {
+                    trf("area {w}×{h} of {name}", &[("w", width.to_string()), ("h", height.to_string()), ("name", connector.clone())])
+                }
+                Source::Window { id } => match self.approved_windows.iter().find(|(w, _)| w == id) {
+                    Some((_, app)) => trf("window {name}", &[("name", app.clone())]),
+                    None => trf("window {name}", &[("name", id.to_string())]),
+                },
+                Source::Camera { .. } => {
+                    cameras += 1;
+                    trf("camera {n}", &[("n", cameras.to_string())])
+                }
+                Source::Media { path, .. } => {
+                    trf("media {name}", &[("name", path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())])
+                }
+                Source::Image { .. } => continue,
+            };
+            // (a name a file can have, and each once: two files of one name in two folders are "mídia aula" and "mídia aula 2")
+            let name: String = name.chars().map(|c| if c == '/' || c.is_control() { '_' } else { c }).collect();
+            let mut unique = name.clone();
+            let mut n = 1;
+            while names.contains(&unique) {
+                n += 1;
+                unique = format!("{name} {n}");
+            }
+            names.push(unique.clone());
+            let of: Vec<&crate::scene::Layer> = layers.iter().copied().filter(|l| &l.source == source).collect();
+            match crate::scene::IsoSource::of(source, &of, &formats, (scene.width, scene.height)) {
+                Ok(iso) => {
+                    let path = self.path.with_file_name(format!("{stem} · ISO {unique}.mp4"));
+                    out.push((iso, unique, path));
+                }
+                Err(why) => refused.push(trf("{source} is not recorded alone: {why}", &[("source", unique), ("why", tr(why).into())])),
+            }
+        }
+        let max = max_video_iso(self.fps, (scene.width, scene.height), self.extra_formats().len());
+        if out.len() > max {
+            let why = if max == 0 {
+                tr("At this size, rate and formats the GPU's encoder has no room for a source alone without losing frames of the recording: none is recorded in a file of its own (the sound's ISO files are)").to_string()
+            } else {
+                trf(
+                    "The scenes have {n} video sources: at this size, rate and formats at most {max} are recorded each in a file of its own without losing frames of the recording, so none is (the sound's ISO files are)",
+                    &[("n", out.len().to_string()), ("max", max.to_string())],
+                )
+            };
+            return (Vec::new(), Some(why));
+        }
+        (out, (!refused.is_empty()).then(|| refused.join("; ")))
+    }
+
     /// Brings numbers into the range the encoders and the muxer take, whoever filled them (the RPC and the command
     /// line share these limits).
     pub fn normalize(&mut self) {
@@ -386,6 +479,8 @@ pub(crate) struct MarkerBook {
     writer: Mutex<Option<Sender<()>>>,
     /// The last generation written and how it went.
     written: Arc<Written>,
+    /// The captions burned into the pictures, noted next to the recording with the same name and file.
+    burned: Arc<crate::burned::BurnLog>,
     /// Test seam: while set, the writer does not write (a disk that does not finish anything).
     #[cfg(test)]
     stuck: Arc<AtomicBool>,
@@ -403,6 +498,10 @@ struct Book {
 /// The last generation of the markers written and how it went; signalled at each.
 type Written = (Mutex<(u64, Result<(), String>)>, std::sync::Condvar);
 
+/// How long the end waits for the captions burned into the pictures to be noted on disk, at most (a stuck disk does not
+/// hold the end of the recording).
+const BURNED_FLUSH: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long a mark waits for its markers to be written before it answers (kept in memory meanwhile, written when the
 /// disk finishes, and with the file at its end).
 const MARK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -411,6 +510,7 @@ impl MarkerBook {
     fn new(path: PathBuf, ino: Option<u64>, placed: bool) -> MarkerBook {
         MarkerBook {
             state: Arc::new(Mutex::new(Book { placed, ..Book::default() })),
+            burned: Arc::new(crate::burned::BurnLog::new(path.clone(), ino, placed)),
             path,
             ino,
             writer: Mutex::new(None),
@@ -508,6 +608,7 @@ impl MarkerBook {
     /// beside it (round 36: the end waited for what was handed over, which could be an older list). Nothing to write
     /// while the recording is not at its name (its markers stay in memory for [`MarkerBook::write_for`]).
     fn flush(&self) {
+        self.burned.flush(BURNED_FLUSH);
         let (placed, generation) = {
             let b = lock(&self.state);
             (b.placed, b.generation)
@@ -522,6 +623,7 @@ impl MarkerBook {
     /// The markers written for a recording kept under another name (a replacement that did not take the old one's place).
     fn write_for(&self, kept: &std::path::Path) {
         use std::os::unix::fs::MetadataExt;
+        self.burned.write_for(kept);
         let list = self.list();
         if let (false, Ok(meta)) = (list.is_empty(), std::fs::metadata(kept)) {
             let _ = cast_core::markers::write(kept, meta.ino(), &list);
@@ -556,6 +658,7 @@ impl MarkerBook {
             b.generation += 1;
         }
         let _ = self.wake();
+        self.burned.placed();
     }
 }
 
@@ -582,10 +685,10 @@ impl<T> Pool<T> {
 }
 
 enum MuxMsg {
-    /// The other formats' video tracks, in the order of their files (None: its encoder could not open, its file goes);
-    /// comes just before `Start`.
-    Formats(Vec<(Format, Option<VideoTrack>)>),
-    /// A frame of another format's file (`k`: its place among them).
+    /// The other video files' tracks (other formats, sources alone), in the order of their files (None: its encoder
+    /// could not open, its file goes); comes just before `Start`.
+    Formats(Vec<Option<VideoTrack>>),
+    /// A frame of another video file (`k`: its place among them).
     FormatVideo {
         k: usize,
         data: Vec<u8>,
@@ -923,9 +1026,12 @@ pub struct View {
     live_feed: Arc<crate::live_encoder::FeedSlot>,
     /// A scene recording's sources lost on the way (none for one source: its loss ends the recording).
     lost: crate::scene::LostSources,
-    /// The other formats' files: (format, name, where it is written, a handle on it), and their counters.
-    format_files: Vec<(Format, PathBuf, PathBuf, Option<std::fs::File>)>,
+    /// The other video files (other formats, sources alone): (what it shows, name, where it is written, a handle on
+    /// it), and their counters.
+    format_files: Vec<(Shows, PathBuf, PathBuf, Option<std::fs::File>)>,
     format_counters: Vec<Arc<OutputCounters>>,
+    /// Why the sources are not recorded each alone with ISO on (too many).
+    iso_video_error: Option<String>,
     /// The writer's queue, to hand it the live's tap (never waited on: [`hand_to_writer`]).
     live_mux: SyncSender<MuxMsg>,
     /// What may go out of what is said (the captions on the picture and on the live).
@@ -1341,9 +1447,10 @@ impl Drop for Preview {
     }
 }
 
-/// Another format's encoder (9:16, 1:1), on the compositor's thread: its canvas comes with the main one's every tick.
+/// Another video file's encoder (another format, a source alone), on the compositor's thread: its canvas comes with
+/// the main one's every tick.
 struct ExtraOutput {
-    format: Format,
+    shows: Shows,
     width: u32,
     height: u32,
     /// None: it could not open (the format is not recorded; its counters say why).
@@ -1431,6 +1538,8 @@ struct VideoState {
     cover: Vec<u8>,
     size: (u32, u32),
     covered: bool,
+    /// Where the captions burned into the pictures are noted ([`crate::burned`]).
+    burned: Option<Arc<crate::burned::BurnLog>>,
 }
 
 /// How often a still screen's cover is looked at (it sends no frame, and the file would go on showing its last one).
@@ -1460,11 +1569,16 @@ impl VideoState {
     /// Opens the other formats' encoders once the main one runs, each on an alias of its GL context (the canvases are
     /// textures of that context: nothing is copied), trying the main one's kind first and then the others this machine
     /// has; a format no encoder takes is not recorded, and says why. Their tracks, for the writer.
-    fn open_extras(&mut self) -> Vec<(Format, Option<VideoTrack>)> {
-        let kinds = extra_kinds(self.kind, &self.caps, self.codec);
+    /// A source alone is encoded only by NVENC: on the CPU each would be a whole picture more to encode on the
+    /// compositor's thread every tick, which the recording's own frames would wait for.
+    fn open_extras(&mut self) -> Vec<Option<VideoTrack>> {
+        let all = extra_kinds(self.kind, &self.caps, self.codec);
+        let gpu: Vec<EncoderKind> = all.iter().copied().filter(|k| *k == EncoderKind::Nvenc).collect();
         let mut tracks = Vec::with_capacity(self.extras.len());
         for i in 0..self.extras.len() {
-            let (format, width, height) = (self.extras[i].format, self.extras[i].width, self.extras[i].height);
+            let (width, height) = (self.extras[i].width, self.extras[i].height);
+            let (format, alone) = (self.extras[i].shows.name(), !self.extras[i].shows.is_format());
+            let kinds = if alone { &gpu } else { &all };
             let settings = Settings {
                 codec: self.codec,
                 width,
@@ -1474,7 +1588,7 @@ impl VideoState {
                 keyframe_interval_s: 2,
             };
             let main_gl = &mut self.encoder.as_mut().and_then(|e| e.gl());
-            let opened = open_first(&kinds, |kind| {
+            let opened = open_first(kinds, |kind| {
                 let gl = match main_gl.as_deref() {
                     Some(g) => Some(g.alias().map_err(|e| e.0)?),
                     None => None,
@@ -1492,20 +1606,23 @@ impl VideoState {
                         // encoded by another encoder than the main one's: said (it costs the CPU more)
                         let text = trf(
                             "{format} is encoded by {encoder}: {why}",
-                            &[("format", format.name().to_string()), ("encoder", name.clone()), ("why", tried.join("; "))],
+                            &[("format", format.clone()), ("encoder", name.clone()), ("why", tried.join("; "))],
                         );
                         eprintln!("{text}");
                         *lock(&e.counters.warning) = Some(text);
                     }
                     *lock(&e.counters.opened) = Some((name, width, height));
                     e.encoder = Some(enc);
-                    tracks.push((format, Some(VideoTrack { codec: self.codec, width, height, config })));
+                    tracks.push(Some(VideoTrack { codec: self.codec, width, height, config }));
                 }
-                Err(why) => {
-                    let text = trf("{format} is not recorded: {why}", &[("format", format.name().to_string()), ("why", why.join("; "))]);
+                Err(mut why) => {
+                    if why.is_empty() {
+                        why.push(tr("a source alone is encoded only by the GPU's encoder (NVENC), which this recording does not use").to_string());
+                    }
+                    let text = trf("{format} is not recorded: {why}", &[("format", format), ("why", why.join("; "))]);
                     eprintln!("{text}");
                     *lock(&e.counters.error) = Some(text);
-                    tracks.push((format, None));
+                    tracks.push(None);
                 }
             }
         }
@@ -1714,7 +1831,12 @@ impl crate::scene::SceneSink for VideoState {
 
     /// The main format always; another only while its encoder runs (one that could not open is not drawn).
     fn draws(&self, f: Format) -> bool {
-        f == Format::Landscape || self.extras.iter().any(|e| e.format == f && e.encoder.is_some())
+        f == Format::Landscape || self.extras.iter().any(|e| e.shows == Shows::Format(f) && e.encoder.is_some())
+    }
+
+    /// A source alone only while its encoder runs.
+    fn draws_iso(&self, k: usize) -> bool {
+        self.extras.iter().filter(|e| !e.shows.is_format()).nth(k).is_some_and(|e| e.encoder.is_some())
     }
 
     /// Canvases the compositor could not draw on time are frames missing from every file: counted as lost (a pause
@@ -1731,22 +1853,34 @@ impl crate::scene::SceneSink for VideoState {
 
     fn canvases(&mut self, canvases: &[TextureFrame], now_ns: u64) {
         let Some(first) = canvases.first() else { return };
-        // several formats: the live picture shows them side by side (also while paused)
-        let several = !self.extras.is_empty();
+        // several formats: the live picture shows them side by side (also while paused); the sources alone are not in it
+        let formats = self.extras.iter().fold(Format::Landscape.bit(), |s, e| match e.shows {
+            Shows::Format(f) => s | f.bit(),
+            Shows::Alone { .. } => s,
+        });
+        let several = formats != Format::Landscape.bit();
         if several && !self.counters.failed.load(Ordering::Acquire) {
-            let formats = self.extras.iter().fold(Format::Landscape.bit(), |s, e| s | e.format.bit());
+            let shown = cast_core::formats::formats_of(formats).count().min(canvases.len());
             let gl = match self.gl.as_mut() {
                 Some(g) => Some(g),
                 None => self.encoder.as_mut().and_then(|e| e.gl()),
             };
             if let (Some(p), Some(gl)) = (self.preview.as_mut(), gl) {
-                p.canvases(canvases, formats, now_ns, gl);
+                p.canvases(&canvases[..shown], formats, now_ns, gl);
             }
         }
         if let Some((pts, key)) = self.encode_main(&VideoFrame::Texture(*first), now_ns, !several) {
             self.encode_extras(canvases, pts, key);
             self.feed_live(&VideoFrame::Texture(*first), pts);
         }
+    }
+
+    /// Noted next to the recording, at the media time of the canvas that shows it first (paused: where the recording
+    /// goes on).
+    fn burned(&mut self, format: Format, canvas: (u32, u32), boxes: &[cast_core::burned::Boxed], now_ns: u64) {
+        let Some(log) = self.burned.as_ref() else { return };
+        let media = self.pauses.media_ns(&self.clock, now_ns).unwrap_or_else(|| self.pauses.media_now(&self.clock)).max(0);
+        log.push(&cast_core::burned::Shown { t: media as f64 / 1e9, format, canvas, boxes: boxes.to_vec() });
     }
 }
 
@@ -1862,11 +1996,10 @@ impl VideoSink for VideoState {
 
 struct AudioTrackState {
     timeline: AudioTimeline,
-    encoder: OpusEncoder,
-    /// Samples waiting to fill a 20 ms frame.
-    pending: Vec<f32>,
-    /// Media time of the next packet.
-    packets: u64,
+    /// The sample (of media time, at 48 kHz) of its next one, once it gave its first.
+    at: Option<u64>,
+    /// It gave something (what it gives before the recording's start is not).
+    given: bool,
     /// Muted (`audio.mute`): its samples are made silent before they are encoded and offered to the live.
     mutes: MuteSwitch,
     /// Not the microphone: the computer's sound, a program's or a media file's (muted with the computer's sound).
@@ -1874,20 +2007,22 @@ struct AudioTrackState {
 }
 
 /// The file's sound track of the mix: the first ([`crate::mixdown`]). Each source's is after it, in order.
-const MIX_TRACK: usize = 0;
+const MIX_TRACK: usize = crate::mixdown::MIX;
 
 /// The mix's bitrate: what players, sites and the live hear.
 const MIX_BITRATE: i32 = 160_000;
 
-/// The mix's own track: what sums it and its encoder.
+/// What lets every sound track out ([`crate::mixdown`]): the mix's encoder and each source's.
 struct MixTrack {
     mixdown: crate::mixdown::Mixdown,
     encoder: OpusEncoder,
+    sources: Vec<OpusEncoder>,
 }
 
-/// Where the mix's 20 ms go: its track in the file, and the live, which carries the mix alone.
+/// Where the 20 ms of each sound track go: its track in the file, and for the mix the live too, which carries it alone.
 struct MixOut<'a> {
     encoder: &'a mut OpusEncoder,
+    sources: &'a mut [OpusEncoder],
     pool: &'a Pool,
     mux: &'a SyncSender<MuxMsg>,
     counters: &'a Counters,
@@ -1897,10 +2032,16 @@ struct MixOut<'a> {
 }
 
 impl MixOut<'_> {
-    fn send(&mut self, pts: u64, pcm: &[f32]) {
+    fn send(&mut self, track: usize, pts: u64, pcm: &[f32]) {
         #[cfg(test)]
         if let Some(h) = self.heard {
-            let _ = h.send((MIX_TRACK, pts, pcm.to_vec()));
+            let _ = h.send((track, pts, pcm.to_vec()));
+        }
+        if track != MIX_TRACK {
+            if let Some(enc) = self.sources.get_mut(track - MIX_TRACK - 1) {
+                send_sound(enc, pcm, track, pts, self.pool, self.mux, self.counters);
+            }
+            return;
         }
         send_sound(self.encoder, pcm, MIX_TRACK, pts, self.pool, self.mux, self.counters);
         // (a reused buffer; never waits: a busy live loses it)
@@ -1938,6 +2079,8 @@ struct AudioState {
     tracks: Vec<AudioTrackState>,
     /// The mix (none without a source).
     mix: Option<MixTrack>,
+    /// The sample of media time the clock was last at ([`AudioSink::tick`]): where every track ends at the least.
+    now: u64,
     pool: Pool,
     mux: SyncSender<MuxMsg>,
     counters: Arc<Counters>,
@@ -1965,23 +2108,25 @@ impl AudioState {
         notify: FailNotify,
     ) -> Result<(AudioState, Vec<AudioTrack>), String> {
         let mut audio_tracks = Vec::new();
-        let mix = match targets.is_empty() {
+        let mut mix = match targets.is_empty() {
             true => None,
             false => {
                 let encoder = OpusEncoder::new(2, MIX_BITRATE).map_err(|e| e.0)?;
                 audio_tracks.push(AudioTrack { channels: 2, pre_skip: encoder.pre_skip, input_sample_rate: 48_000, name: tr("Mix").to_string() });
-                Some(MixTrack { mixdown: crate::mixdown::Mixdown::new(crate::mixdown::summed(targets)), encoder })
+                Some(MixTrack { mixdown: crate::mixdown::Mixdown::new(crate::mixdown::summed(targets)), encoder, sources: Vec::new() })
             }
         };
         let mut tracks = Vec::new();
         for (target, name) in targets {
             let enc = OpusEncoder::new(2, 128_000).map_err(|e| e.0)?;
             audio_tracks.push(AudioTrack { channels: 2, pre_skip: enc.pre_skip, input_sample_rate: 48_000, name: name.clone() });
+            if let Some(m) = mix.as_mut() {
+                m.sources.push(enc);
+            }
             tracks.push(AudioTrackState {
                 timeline: AudioTimeline::new(48_000, 10_000_000),
-                encoder: enc,
-                pending: Vec::with_capacity(FRAME_SAMPLES * 2),
-                packets: 0,
+                at: None,
+                given: false,
                 mutes: mutes.clone(),
                 desktop: is_computer_sound(target),
             });
@@ -1992,6 +2137,7 @@ impl AudioState {
             pauses,
             tracks,
             mix,
+            now: 0,
             pool,
             mux,
             counters,
@@ -2003,48 +2149,28 @@ impl AudioState {
         Ok((state, audio_tracks))
     }
 
-    /// Source `index`'s samples, placed: each whole 20 ms (made silent while it is muted) goes to its own track and,
-    /// the very same samples, into the mix.
+    /// Source `index`'s samples, placed (made silent while it is muted): on the grid of every track, where its own
+    /// track and the mix take them, the very same samples ([`crate::mixdown`]).
     fn push(&mut self, index: usize, samples: &[f32]) {
         let AudioState { tracks, mix, live, pool, mux, counters, .. } = self;
         #[cfg(test)]
         let heard = self.heard.as_ref();
-        let Some(t) = tracks.get_mut(index) else { return };
+        let (Some(t), Some(m)) = (tracks.get_mut(index), mix.as_mut()) else { return };
+        let Some(at) = t.at.as_mut() else { return };
         let ch = cast_capture::audio::CHANNELS;
-        let frame_len = FRAME_SAMPLES * ch;
-        let mut rest = samples;
-        while !rest.is_empty() {
-            let take = (frame_len - t.pending.len()).min(rest.len());
-            // muted: silence in the samples' place (the track keeps its time; the file, the mix and the live get the
-            // same), and in what waited to fill this frame
-            if t.mutes.is_muted(t.desktop) {
-                t.pending.fill(0.0);
-                t.pending.resize(t.pending.len() + take, 0.0);
-            } else {
-                t.pending.extend_from_slice(&rest[..take]);
-            }
-            rest = &rest[take..];
-            if t.pending.len() == frame_len {
-                let start = t.timeline.start_ns().unwrap_or(0).max(0) as u64;
-                let pts = start + t.packets * 20_000_000;
-                #[cfg(test)]
-                if let Some(h) = heard {
-                    let _ = h.send((index + 1, pts, t.pending.clone()));
-                }
-                if send_sound(&mut t.encoder, &t.pending, index + 1, pts, pool, mux, counters) {
-                    t.packets += 1;
-                }
-                // the mix sums these very samples (what is muted on the track is muted in it)
-                if let Some(m) = mix.as_mut() {
-                    #[cfg(test)]
-                    let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live, heard };
-                    #[cfg(not(test))]
-                    let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live };
-                    m.mixdown.add(index, pts, &t.pending, &mut |p, s| out.send(p, s));
-                }
-                t.pending.clear();
-            }
+        let MixTrack { mixdown, encoder, sources } = m;
+        #[cfg(test)]
+        let mut out = MixOut { encoder, sources, pool, mux, counters, live, heard };
+        #[cfg(not(test))]
+        let mut out = MixOut { encoder, sources, pool, mux, counters, live };
+        // muted: silence in the samples' place (the track keeps its time; the file, the mix and the live get the same)
+        let muted = t.mutes.is_muted(t.desktop);
+        for part in samples.chunks(SILENCE.len()) {
+            let pcm = if muted { &SILENCE[..part.len()] } else { part };
+            mixdown.add(index, *at, pcm, &mut |k, p, s| out.send(k, p, s));
+            *at += (part.len() / ch) as u64;
         }
+        t.given |= !samples.is_empty();
     }
 }
 
@@ -2055,15 +2181,15 @@ impl Drop for AudioState {
         if self.counters.failed.load(Ordering::Acquire) {
             return;
         }
-        let AudioState { mix, live, pool, mux, counters, .. } = self;
+        let AudioState { mix, live, pool, mux, counters, now, .. } = self;
         #[cfg(test)]
         let heard = self.heard.as_ref();
-        if let Some(m) = mix.as_mut() {
+        if let Some(MixTrack { mixdown, encoder, sources }) = mix.as_mut() {
             #[cfg(test)]
-            let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live, heard };
+            let mut out = MixOut { encoder, sources, pool, mux, counters, live, heard };
             #[cfg(not(test))]
-            let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live };
-            m.mixdown.finish(&mut |p, s| out.send(p, s));
+            let mut out = MixOut { encoder, sources, pool, mux, counters, live };
+            mixdown.finish(*now, &mut |k, p, s| out.send(k, p, s));
         }
     }
 }
@@ -2086,6 +2212,26 @@ static SILENCE: [f32; FRAME_SAMPLES * 2] = [0.0; FRAME_SAMPLES * 2];
 impl AudioSink for AudioState {
     fn failed(&mut self, why: &str) {
         fail_capture(why, &self.counters, &self.error, &*self.notify);
+    }
+
+    /// The recording's clock: every track goes on to it (a while behind), silent where no sound came, even with none.
+    fn tick(&mut self, now_ns: u64) {
+        if self.counters.failed.load(Ordering::Acquire) {
+            return;
+        }
+        // (in a pause the media's time stands still)
+        let Some(media) = self.pauses.media_ns(&self.clock, now_ns) else { return };
+        self.now = self.now.max(crate::mixdown::sample_at(media.max(0) as u64));
+        let AudioState { mix, live, pool, mux, counters, now, .. } = self;
+        #[cfg(test)]
+        let heard = self.heard.as_ref();
+        if let Some(MixTrack { mixdown, encoder, sources }) = mix.as_mut() {
+            #[cfg(test)]
+            let mut out = MixOut { encoder, sources, pool, mux, counters, live, heard };
+            #[cfg(not(test))]
+            let mut out = MixOut { encoder, sources, pool, mux, counters, live };
+            mixdown.tick(*now, &mut |k, p, s| out.send(k, p, s));
+        }
     }
 
     fn samples(&mut self, index: usize, pcm: &[f32], frames: usize, first_ns: i64) {
@@ -2111,21 +2257,24 @@ impl AudioSink for AudioState {
         };
         let Some(t) = self.tracks.get_mut(index) else { return };
         let ch = cast_capture::audio::CHANNELS;
-        match t.timeline.place(media, frames as u64) {
+        let placed = t.timeline.place(media, frames as u64);
+        // its first sample's place: every one after follows on, counted
+        if t.at.is_none() {
+            t.at = t.timeline.start_ns().map(|s| crate::mixdown::sample_at(s.max(0) as u64));
+        }
+        match placed {
             Placement::Append => self.push(index, pcm),
             Placement::Silence(n) => {
                 self.counters.audio_corrections.fetch_add(1, Ordering::Relaxed);
-                let mut left = n as usize * ch;
-                while left > 0 {
-                    let k = left.min(SILENCE.len());
-                    self.push(index, &SILENCE[..k]);
-                    left -= k;
+                // (nothing there: silence on its track, and in the mix)
+                if let Some(at) = t.at.as_mut() {
+                    *at += n;
                 }
                 self.push(index, pcm);
             }
             Placement::Skip(n) => {
                 let skip = (n as usize * ch).min(pcm.len());
-                if self.tracks[index].timeline.start_ns().is_some() && n > 0 && self.tracks[index].packets > 0 {
+                if t.timeline.start_ns().is_some() && n > 0 && t.given {
                     self.counters.audio_corrections.fetch_add(1, Ordering::Relaxed);
                 }
                 self.push(index, &pcm[skip..]);
@@ -2217,9 +2366,40 @@ impl Starting {
     }
 }
 
-/// A file of another format than the main one (9:16, 1:1), opened with the main one before anything starts.
+/// What another video file of a recording shows: another format of the scene (9:16, 1:1), with the recording's sound,
+/// or one of its sources alone (its ISO file: the picture only, the sound has ISO files of its own).
+#[derive(Clone, Debug, PartialEq)]
+enum Shows {
+    Format(Format),
+    Alone { iso: crate::scene::IsoSource, name: String },
+}
+
+impl Shows {
+    /// Its name in what is said of it ("9:16", "ISO tela DP-1").
+    fn name(&self) -> String {
+        match self {
+            Shows::Format(f) => f.name().to_string(),
+            Shows::Alone { name, .. } => format!("ISO {name}"),
+        }
+    }
+
+    /// Its picture's size in a scene whose canvas is `main` (a source alone: the canvas's).
+    fn canvas(&self, main: (u32, u32)) -> (u32, u32) {
+        match self {
+            Shows::Format(f) => f.canvas(main),
+            Shows::Alone { .. } => main,
+        }
+    }
+
+    fn is_format(&self) -> bool {
+        matches!(self, Shows::Format(_))
+    }
+}
+
+/// Another video file than the main one (another format, a source alone), opened with the main one before anything
+/// starts.
 struct FormatFile {
-    format: Format,
+    shows: Shows,
     /// Its name.
     path: PathBuf,
     /// Where it was opened when it replaces an old recording's (hidden beside it; put in place with the main one).
@@ -2234,19 +2414,23 @@ impl FormatFile {
     }
 }
 
-/// Opens the other formats' files of `options` next to its recording: each a replacement of the old one when the
-/// main file replaces its old recording (`replacing`) and there is one, a new file otherwise; a file already there
-/// that is not replaced refuses the start, as the main one does (and what was opened for it goes).
+/// Opens the other formats' files of `options` next to its recording, then the files of its sources alone (video ISO):
+/// each a replacement of the old one when the main file replaces its old recording (`replacing`) and there is one, a
+/// new file otherwise; a file already there that is not replaced refuses the start, as the main one does (and what was
+/// opened for it goes).
 fn open_format_files(options: &RecordOptions, replacing: bool) -> Result<Vec<FormatFile>, StartError> {
     let mut out: Vec<FormatFile> = Vec::new();
-    for (format, path) in options.format_paths() {
+    let formats = options.format_paths().into_iter().map(|(f, p)| (Shows::Format(f), p));
+    // (more sources than are recorded alone: none is, and the status says why)
+    let alone = options.video_isos().0.into_iter().map(|(iso, name, p)| (Shows::Alone { iso, name }, p));
+    for (shows, path) in formats.chain(alone) {
         let opened = if replacing && std::fs::symlink_metadata(&path).is_ok() {
             cast_mux::open_replacement(&path).map(|(f, tmp)| (f, Some(tmp)))
         } else {
             cast_mux::open_output(&path, false).map(|f| (f, None))
         };
         match opened {
-            Ok((file, tmp)) => out.push(FormatFile { format, path, tmp, file }),
+            Ok((file, tmp)) => out.push(FormatFile { shows, path, tmp, file }),
             Err(e) => {
                 for f in &out {
                     cast_mux::remove_if_ours_and_unrecorded(&f.file, f.at());
@@ -2295,10 +2479,10 @@ struct MuxExtras {
     fail_after_packets: Option<u32>,
 }
 
-/// The writer's side of another format's file: its open file until its writer takes it at the start, the writer, and
-/// whether a frame reached it.
+/// The writer's side of another video file (another format, a source alone): its open file until its writer takes it
+/// at the start, the writer, and whether a frame reached it.
 struct FormatOut {
-    format: Format,
+    shows: Shows,
     path: PathBuf,
     at: PathBuf,
     replacing: bool,
@@ -2314,7 +2498,7 @@ struct FormatOut {
 impl FormatOut {
     /// Its file could not be written (or its writer opened): it stops alone, the recording goes on, and it is said.
     fn fail(&mut self, why: String) {
-        let text = trf("The {format} file stopped: {why}", &[("format", self.format.name().to_string()), ("why", why)]);
+        let text = trf("The {format} file stopped: {why}", &[("format", self.shows.name()), ("why", why)]);
         eprintln!("{text}");
         lock(&self.counters.error).get_or_insert(text);
         self.writer = None;
@@ -2449,7 +2633,7 @@ fn mux_thread(
     let mut outs: Vec<FormatOut> = formats
         .into_iter()
         .map(|(f, counters)| FormatOut {
-            format: f.format,
+            shows: f.shows.clone(),
             at: f.at().to_path_buf(),
             replacing: f.tmp.is_some(),
             path: f.path,
@@ -2527,10 +2711,8 @@ fn mux_thread(
                 }
             }
             MuxMsg::Formats(tracks) => {
-                for (f, track) in tracks {
-                    if let Some(o) = outs.iter_mut().find(|o| o.format == f) {
-                        o.track = track;
-                    }
+                for (o, track) in outs.iter_mut().zip(tracks) {
+                    o.track = track;
                 }
             }
             MuxMsg::FormatVideo { k, data, pts_ns, key } => {
@@ -2554,14 +2736,15 @@ fn mux_thread(
                 if let Some(r) = &replay {
                     lock(r).config = Some(cast_mux::Config { sync: false, ..config.clone() });
                 }
-                // each other format's file gets its writer (its own picture, the same sound); one whose encoder could not
-                // open goes now, with nothing in it
+                // each other format's file gets its writer (its own picture, the same sound), each source alone's too (its
+                // picture only); one whose encoder could not open goes now, with nothing in it
                 for o in &mut outs {
                     let (Some(track), Some(file)) = (o.track.take(), o.file.take()) else {
                         o.remove_if_empty();
                         continue;
                     };
-                    let c = cast_mux::Config { video: Some(track), audio: audio.clone(), fragment_ns: KEYFRAME_NS, sync: true };
+                    let sound = if o.shows.is_format() { audio.clone() } else { Vec::new() };
+                    let c = cast_mux::Config { video: Some(track), audio: sound, fragment_ns: KEYFRAME_NS, sync: true };
                     match Writer::from_file(file, &c) {
                         Ok(w) => {
                             o.writer = Some(w);
@@ -2844,10 +3027,10 @@ fn mux_thread(
     Err(kept_message(why, &kept))
 }
 
-/// A sound packet into every other format's file (the same packet: the sound is encoded once); a file that cannot take
-/// it stops alone.
+/// A sound packet into every other format's file (the same packet: the sound is encoded once; a source alone's file has
+/// none); a file that cannot take it stops alone.
 fn write_format_audio(outs: &mut [FormatOut], track: usize, data: &[u8], pts_ns: u64) {
-    for o in outs.iter_mut() {
+    for o in outs.iter_mut().filter(|o| o.shows.is_format()) {
         if let Some(w) = o.writer.as_mut() {
             if let Err(e) = w.write_audio(track, data, pts_ns, FRAME_SAMPLES as u32) {
                 o.fail(e.to_string());
@@ -3152,10 +3335,18 @@ impl Recorder {
         let swap = replacement.clone().map(|tmp| (tmp, options.path.clone()));
         // the other formats' files and their counters (shared by their encoders, their writers and the status)
         let format_counters: Vec<Arc<OutputCounters>> = formats.iter().map(|_| Arc::default()).collect();
-        let format_files: Vec<(Format, PathBuf, PathBuf, Option<std::fs::File>)> =
-            formats.iter().map(|f| (f.format, f.path.clone(), f.at().to_path_buf(), f.file.try_clone().ok())).collect();
+        let format_files: Vec<(Shows, PathBuf, PathBuf, Option<std::fs::File>)> =
+            formats.iter().map(|f| (f.shows.clone(), f.path.clone(), f.at().to_path_buf(), f.file.try_clone().ok())).collect();
         // (their encoders are made on the compositor's thread, with the main one)
-        let extras: Vec<(Format, Arc<OutputCounters>)> = formats.iter().map(|f| f.format).zip(format_counters.iter().cloned()).collect();
+        let extras: Vec<(Shows, Arc<OutputCounters>)> = formats.iter().map(|f| f.shows.clone()).zip(format_counters.iter().cloned()).collect();
+        // the sources drawn alone, in the order of their files
+        let isos: Vec<crate::scene::IsoSource> = formats
+            .iter()
+            .filter_map(|f| match &f.shows {
+                Shows::Alone { iso, .. } => Some(iso.clone()),
+                Shows::Format(_) => None,
+            })
+            .collect();
         let mux_formats: Vec<(FormatFile, Arc<OutputCounters>)> = formats.into_iter().zip(format_counters.iter().cloned()).collect();
         // the replay buffer, sized from the window and the bitrate (allocated once, here)
         let replay = (options.replay_s > 0).then(|| {
@@ -3209,13 +3400,14 @@ impl Recorder {
         let live_feed = Arc::new(crate::live_encoder::FeedSlot::default());
         let vlive_feed = live_feed.clone();
         let (single, covers) = (options.scene.is_none().then(|| options.source.clone()), crate::privacy::Covers::here());
+        let vburned = markers.burned.clone();
         let make_state = move |gl: Option<GlContext>| VideoState {
             extras: extras
                 .into_iter()
-                .map(|(format, counters)| {
-                    let (width, height) = format.canvas(canvas);
+                .map(|(shows, counters)| {
+                    let (width, height) = shows.canvas(canvas);
                     ExtraOutput {
-                        format,
+                        shows,
                         width,
                         height,
                         encoder: None,
@@ -3257,13 +3449,15 @@ impl Recorder {
             cover: Vec::new(),
             size: (0, 0),
             covered: false,
+            burned: Some(vburned),
         };
         let lost = crate::scene::LostSources::new(options.on_lost.clone());
         let video = match options.scene.clone() {
             Some(scene) => {
-                let mut capture = crate::scene::SceneCapture::start_formats(
+                let mut capture = crate::scene::SceneCapture::start_outputs(
                     scene,
                     options.format_set(),
+                    isos,
                     options.dbus_address.clone(),
                     crate::scene::Approved { windows: options.approved_windows.clone(), cameras: options.approved_cameras.clone() },
                     cursor,
@@ -3344,6 +3538,7 @@ impl Recorder {
         if options.scene.is_some() {
             watch_lost(Arc::downgrade(&capture), lost.clone());
         }
+        let iso_video_error = options.video_isos().1;
         let view = Arc::new(View {
             speech,
             audio_tracks,
@@ -3370,6 +3565,7 @@ impl Recorder {
             lost,
             format_files,
             format_counters,
+            iso_video_error,
             live_mux: mux_tx.clone(),
         });
         // muted (the panic key too; also while this was still starting): what was said goes off the air
@@ -3675,6 +3871,7 @@ impl View {
         let elapsed = self.media_s().max(1e-3);
         let disk_n = c.disk_samples.load(Ordering::Relaxed).max(1);
         let sampled = *lock(&self.sampled);
+        let (outputs, iso_video) = self.outputs(elapsed);
         Status {
             recording: !self.capture.halted.load(Ordering::Acquire) && !c.failed.load(Ordering::Acquire),
             path: self.options.path.display().to_string(),
@@ -3735,12 +3932,15 @@ impl View {
                 _ => Vec::new(),
             },
             replay_held_s: c.replay_ms.load(Ordering::Relaxed) as f64 / 1000.0,
-            outputs: self.outputs(elapsed),
+            outputs,
+            iso_video,
+            iso_video_error: self.iso_video_error.clone(),
         }
     }
 
-    /// Each file being written and how it goes: the main one, then each other format's (over `elapsed` s of media).
-    fn outputs(&self, elapsed: f64) -> Vec<OutputStatus> {
+    /// Each file being written and how it goes: the main one, then each other format's (over `elapsed` s of media); and
+    /// each source alone's (video ISO).
+    fn outputs(&self, elapsed: f64) -> (Vec<OutputStatus>, Vec<OutputStatus>) {
         let c = &self.counters;
         let recording = !self.capture.halted.load(Ordering::Acquire) && !c.failed.load(Ordering::Acquire);
         let audio_bytes = c.audio_bytes.load(Ordering::Relaxed);
@@ -3758,17 +3958,25 @@ impl View {
             encode_ms_avg: c.encode_ns_sum.load(Ordering::Relaxed) as f64 / frames.max(1) as f64 / 1e6,
             error: None,
             warning: None,
+            source: None,
         }];
-        for ((format, path, _, _), oc) in self.format_files.iter().zip(&self.format_counters) {
+        let mut alone = Vec::new();
+        for ((shows, path, _, _), oc) in self.format_files.iter().zip(&self.format_counters) {
             let opened = lock(&oc.opened).clone();
             let error = lock(&oc.error).clone();
             let n = oc.frames.load(Ordering::Relaxed);
             let (encoder, width, height) = opened.clone().unwrap_or_else(|| {
-                let (w, h) = format.canvas(self.size);
+                let (w, h) = shows.canvas(self.size);
                 (String::new(), w, h)
             });
-            out.push(OutputStatus {
-                format: *format,
+            // (a source alone's file has no sound)
+            let (format, source, sound_bytes) = match shows {
+                Shows::Format(f) => (*f, None, audio_bytes),
+                Shows::Alone { name, .. } => (Format::Landscape, Some(name.clone()), 0),
+            };
+            let list = if source.is_some() { &mut alone } else { &mut out };
+            list.push(OutputStatus {
+                format,
                 path: path.display().to_string(),
                 width,
                 height,
@@ -3776,13 +3984,14 @@ impl View {
                 recording: recording && opened.is_some() && error.is_none(),
                 frames: n,
                 dropped: oc.dropped.load(Ordering::Relaxed),
-                bitrate_kbps: (oc.video_bytes.load(Ordering::Relaxed) + audio_bytes) as f64 * 8.0 / elapsed / 1000.0,
+                bitrate_kbps: (oc.video_bytes.load(Ordering::Relaxed) + sound_bytes) as f64 * 8.0 / elapsed / 1000.0,
                 encode_ms_avg: oc.encode_ns_sum.load(Ordering::Relaxed) as f64 / n.max(1) as f64 / 1e6,
                 error,
                 warning: lock(&oc.warning).clone(),
+                source,
             });
         }
-        out
+        (out, alone)
     }
 
     /// The start is the person's now (published as running): a replacement may take the old recording's place.
@@ -3890,6 +4099,7 @@ mod tests {
             cover: Vec::new(),
             size: (64, 32),
             covered: false,
+            burned: None,
         };
         (st, rx)
     }
@@ -4094,26 +4304,32 @@ mod tests {
         Nothing,
         /// Nothing from [`DROP_FROM`] to [`DROP_TO`] (unplugged a while), longer than the mix waits.
         Drops,
+        /// Nothing from [`DROP_FROM`] to [`GONE_TO`]: longer than a source is waited for at all ([`crate::mixdown::GONE`]),
+        /// then back.
+        Gone,
+        /// Nothing from [`DROP_FROM`] on: unplugged for good.
+        Unplugged,
     }
 
     const ACT_FROM: u64 = 600_000_000;
     const ACT_TO: u64 = 1_200_000_000;
     const DROP_FROM: u64 = 500_000_000;
     const DROP_TO: u64 = 1_300_000_000;
+    const GONE_TO: u64 = 2_900_000_000;
     /// The sources of the class, in the recorder's order (the computer's, the microphone, a media file, a program), each
     /// with its level: a power of two, so that a sum says exactly which are in it (far under the limiter's ceiling: the
     /// mix is the plain sum), and the capture time of its first sample (they never line up).
     const SIG: [f32; 4] = [0.125, 0.0625, 0.03125, 0.015625];
     const OFFSET_NS: [u64; 4] = [0, 3_000_000, 7_000_000, 11_000_000];
-    const RUN_NS: u64 = 2_000_000_000;
+    const RUN_NS: u64 = 3_600_000_000;
 
     /// One run of the class: what each track of the file was given (by sample, NaN where nothing), the file's tracks,
-    /// and how far the mix had gone before the end (with the sources' end then).
+    /// and how far the mix had gone before the end (with the end of what the sources had given then, in samples).
     struct Run {
         tracks: Vec<Vec<f32>>,
         names: Vec<String>,
         mix_before_end: usize,
-        sources_before_end: usize,
+        given_before_end: usize,
     }
 
     fn class_targets() -> [(AudioTarget, String); 4] {
@@ -4186,39 +4402,57 @@ mod tests {
             }
         };
         let buffers: Vec<Vec<f32>> = SIG.iter().map(|s| vec![*s; 480 * 2]).collect();
+        // the end of what was given, in media time (a pause takes its time out of it)
+        let mut given_ns = 0u64;
         for step in 0..RUN_NS / 10_000_000 {
             let t = step * 10_000_000;
             if t == ACT_FROM || t == ACT_TO {
                 set(t == ACT_FROM);
             }
+            AudioSink::tick(&mut st, t);
             for j in 0..picked.len() {
                 let i = (j + step as usize) % picked.len();
                 let (kind, at) = (picked[i], t + OFFSET_NS[picked[i]]);
-                if kind == 1 && (mic == MicGives::Nothing || (mic == MicGives::Drops && (DROP_FROM..DROP_TO).contains(&at))) {
+                if kind == 1 && !mic_gives(mic, at) {
                     continue;
                 }
                 AudioSink::samples(&mut st, i, &buffers[kind], 480, at as i64);
+                let media = match act {
+                    Act::Pause if at >= ACT_TO => Some(at - (ACT_TO - ACT_FROM)),
+                    Act::Pause if at >= ACT_FROM => None,
+                    _ => Some(at),
+                };
+                given_ns = given_ns.max(media.map_or(0, |m| m + 10_000_000));
             }
         }
         let mut tracks = Vec::new();
         by_sample(&rx, &mut tracks, what);
         let mix_before_end = tracks.first().map_or(0, Vec::len);
-        let sources_before_end = tracks.iter().skip(1).map(Vec::len).max().unwrap_or(0);
         drop(st);
         by_sample(&rx, &mut tracks, what);
-        Run { tracks, names: file.iter().map(|t| t.name.clone()).collect(), mix_before_end, sources_before_end }
+        let given_before_end = crate::mixdown::sample_at(given_ns) as usize;
+        Run { tracks, names: file.iter().map(|t| t.name.clone()).collect(), mix_before_end, given_before_end }
+    }
+
+    /// Whether the microphone gives its sound at capture time `t` in a run of the class.
+    fn mic_gives(mic: MicGives, t: u64) -> bool {
+        match mic {
+            MicGives::Sound => true,
+            MicGives::Nothing => false,
+            MicGives::Drops => !(DROP_FROM..DROP_TO).contains(&t),
+            MicGives::Gone => !(DROP_FROM..GONE_TO).contains(&t),
+            MicGives::Unplugged => t < DROP_FROM,
+        }
     }
 
     /// Whether source `kind` is heard at capture time `t` in a run of the class (None: too close to a moment something
     /// changes, where a mute takes the 20 ms it falls in).
     fn class_heard(kind: usize, t: u64, act: Act, mic: MicGives) -> Option<bool> {
-        let edges = [OFFSET_NS[kind], ACT_FROM, ACT_TO, DROP_FROM, DROP_TO, RUN_NS + OFFSET_NS[kind]];
+        let edges = [OFFSET_NS[kind], ACT_FROM, ACT_TO, DROP_FROM, DROP_TO, GONE_TO, RUN_NS + OFFSET_NS[kind]];
         if edges.iter().any(|e| t.abs_diff(*e) < 30_000_000) {
             return None;
         }
-        let given = t >= OFFSET_NS[kind]
-            && t < RUN_NS + OFFSET_NS[kind]
-            && (kind != 1 || mic == MicGives::Sound || (mic == MicGives::Drops && !(DROP_FROM..DROP_TO).contains(&t)));
+        let given = t >= OFFSET_NS[kind] && t < RUN_NS + OFFSET_NS[kind] && (kind != 1 || mic_gives(mic, t));
         let acting = (ACT_FROM..ACT_TO).contains(&t);
         let muted = acting
             && match act {
@@ -4232,17 +4466,20 @@ mod tests {
 
     /// The class of the recording's sound (the model in [`crate::mixdown`]): every combination of the sounds allowed (the
     /// computer's, the microphone, a media file, a program) × nothing, a mute of the microphone, of the computer's sound,
-    /// the panic key or a pause × a microphone that gives sound, gives nothing or stops a while. The file's first track is
-    /// the mix: at each sample, exactly the sounds summed that are heard then on their own tracks (a mute or a pause takes
-    /// a voice out of both at once), and it goes on while a microphone gives nothing; every other track holds its own
-    /// sound alone, heard when it is allowed, given and not muted; a sound not allowed is in no track.
+    /// the panic key or a pause × a microphone that gives sound, gives nothing, stops a while, goes for longer than it is
+    /// waited for and comes back, or goes for good. The file's first track is the mix: at each sample, exactly the sounds
+    /// summed that are on their own tracks then (a mute or a pause takes a voice out of both at once; a microphone back
+    /// after it was gone is in both from its first sample), and it goes on while a microphone gives nothing; every other
+    /// track holds its own sound alone, heard when it is allowed, given and not muted; a sound not allowed is in no track.
+    /// Every track starts with the mix and is as long, silence wherever its sound gave nothing (none there, gone for a
+    /// while, gone for good): an editor never finds one shorter.
     #[test]
     fn the_mix_holds_exactly_the_sounds_allowed_and_heard_and_each_track_its_own() {
         let all = class_targets();
         for allowed in 0u32..16 {
             let picked: Vec<usize> = (0..4).filter(|k| allowed & (1 << k) != 0).collect();
             for act in [Act::Nothing, Act::MuteMic, Act::MuteComputer, Act::Panic, Act::Pause] {
-                for mic in [MicGives::Sound, MicGives::Nothing, MicGives::Drops] {
+                for mic in [MicGives::Sound, MicGives::Nothing, MicGives::Drops, MicGives::Gone, MicGives::Unplugged] {
                     let what = format!("{:?} {act:?} {mic:?}", picked.iter().map(|k| all[*k].1.as_str()).collect::<Vec<_>>());
                     let run = class_run(&picked, act, mic, &what);
                     let n = picked.len();
@@ -4254,6 +4491,17 @@ mod tests {
                     assert_eq!(run.names, names, "{what}: the file's tracks");
                     assert!(run.tracks.len() <= names.len(), "{what}: sound given to a track the file does not have");
                     let track = |t: usize| run.tracks.get(t).map_or(&[][..], Vec::as_slice);
+                    // every track as long as the mix, from where it starts, without a hole
+                    if n > 0 {
+                        let start = |t: usize| track(t).iter().position(|v| !v.is_nan());
+                        let media_ns = if act == Act::Pause { RUN_NS - (ACT_TO - ACT_FROM) } else { RUN_NS };
+                        assert!(track(0).len() as u64 + 2 * FRAME_SAMPLES as u64 >= media_ns * 48 / 1_000_000, "{what}: the mix is short");
+                        for (t, name) in names.iter().enumerate() {
+                            assert_eq!((start(t), track(t).len()), (start(0), track(0).len()), "{what}: {name} starts and ends with the mix");
+                            let from = start(t).unwrap_or(0);
+                            assert!(track(t)[from..].iter().all(|v| !v.is_nan()), "{what}: {name} has a hole");
+                        }
+                    }
                     // each sound's track: its own sound alone, when it is heard
                     for (k, &kind) in picked.iter().enumerate() {
                         for (p, v) in track(1 + k).iter().enumerate() {
@@ -4275,10 +4523,11 @@ mod tests {
                             (0..n).filter(|&k| summed(picked[k]) && track(1 + k).get(p) == Some(&SIG[picked[k]])).map(|k| SIG[picked[k]]).sum();
                         assert_eq!(m, want, "{what}: the mix at sample {p} ({:.3} s of media)", p as f64 / 48_000.0);
                     }
-                    // the mix never stops for a microphone that gives nothing: it is at most the wait behind the others
+                    // the mix never stops for a microphone that gives nothing: at the end (it gives, or it is gone) the
+                    // mix is only as far behind as a source back is still taken from its first sample
                     if picked.iter().any(|k| *k != 1) {
-                        let behind = run.sources_before_end.saturating_sub(run.mix_before_end);
-                        assert!(behind <= crate::mixdown::WAIT as usize + 2 * FRAME_SAMPLES, "{what}: the mix waited {behind} samples");
+                        let behind = run.given_before_end.saturating_sub(run.mix_before_end);
+                        assert!(behind <= crate::mixdown::BACK as usize + 2 * FRAME_SAMPLES, "{what}: the mix waited {behind} samples");
                     }
                 }
             }
@@ -5012,7 +5261,7 @@ mod tests {
         for (f, c) in [Format::Vertical, Format::Square].into_iter().zip(&counters) {
             let (width, height) = f.canvas((1920, 1080));
             st.extras.push(ExtraOutput {
-                format: f,
+                shows: Shows::Format(f),
                 width,
                 height,
                 encoder: Some(tiny(EncoderKind::Openh264)),
@@ -5065,6 +5314,70 @@ mod tests {
         st.pauses.pause(S + 32 * 100_000_000);
         st.canvases(&canvases, S + 33 * 100_000_000);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Each source alone's canvas (after the formats') goes at the main frame's media time with its keyframes, to its own
+    /// file's place; it is drawn only while its encoder runs; one is encoded only by NVENC (a recording on the CPU
+    /// records none, and says why).
+    #[test]
+    fn a_source_alone_goes_at_the_main_frames_time_only_while_its_encoder_runs() {
+        const S: u64 = 1_000_000_000;
+        let (mut st, rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(|_| {}));
+        let alone = |n: &str| Shows::Alone { iso: crate::scene::IsoSource::whole(Source::Monitor { connector: n.into() }, false), name: n.into() };
+        let counters: Vec<Arc<OutputCounters>> = (0..3).map(|_| Arc::default()).collect();
+        for (shows, c) in [Shows::Format(Format::Square), alone("DP-1"), alone("DP-2")].into_iter().zip(&counters) {
+            let (width, height) = shows.canvas((1920, 1080));
+            st.extras.push(ExtraOutput {
+                shows,
+                width,
+                height,
+                encoder: Some(tiny(EncoderKind::Nvenc)),
+                out: EncodedFrame::default(),
+                last_key_pts: None,
+                broken: false,
+                counters: c.clone(),
+            });
+        }
+        use crate::scene::SceneSink;
+        assert_eq!((st.extras[1].width, st.extras[1].height), (1920, 1080), "the scene's size");
+        assert!(st.draws(Format::Square) && st.draws_iso(0) && st.draws_iso(1) && !st.draws_iso(2));
+        let canvas = |id, (width, height): (u32, u32)| TextureFrame { id, width, height };
+        let canvases = [canvas(1, (1920, 1080)), canvas(2, (1080, 1080)), canvas(3, (1920, 1080)), canvas(4, (1920, 1080))];
+        let mut main: Vec<(u64, bool)> = Vec::new();
+        let mut other: [Vec<(u64, bool)>; 3] = Default::default();
+        for i in 0..30u64 {
+            st.canvases(&canvases, S + i * 100_000_000);
+            while let Ok(m) = rx.try_recv() {
+                match m {
+                    MuxMsg::Video { pts_ns, key, .. } => main.push((pts_ns, key)),
+                    MuxMsg::FormatVideo { k, pts_ns, key, .. } => other[k].push((pts_ns, key)),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(main.len(), 30);
+        for o in &other {
+            assert_eq!(o, &main, "each file: the same moments, the same keyframes");
+        }
+        // one whose encoder could not open is not drawn
+        st.extras[2].encoder = None;
+        assert!(st.draws_iso(0) && !st.draws_iso(1));
+        // a recording encoded on the CPU: no source alone is opened, and it says why (its format still is)
+        let (mut cpu, _rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(|_| {}));
+        let c = Arc::new(OutputCounters::default());
+        cpu.extras.push(ExtraOutput {
+            shows: alone("DP-1"),
+            width: 1920,
+            height: 1080,
+            encoder: None,
+            out: EncodedFrame::default(),
+            last_key_pts: None,
+            broken: false,
+            counters: c.clone(),
+        });
+        assert!(matches!(cpu.open_extras()[..], [None]));
+        let why = tr("a source alone is encoded only by the GPU's encoder (NVENC), which this recording does not use");
+        assert_eq!(lock(&c.error).clone(), Some(trf("{format} is not recorded: {why}", &[("format", "ISO DP-1".into()), ("why", why.into())])));
     }
 
     #[test]
@@ -5129,7 +5442,7 @@ mod tests {
         });
         let tall = VideoTrack { width: 1080, height: 1920, ..track() };
         // the square one's encoder could not open: its file goes at the start
-        tx.send(MuxMsg::Formats(vec![(Format::Vertical, Some(tall)), (Format::Square, None)])).unwrap();
+        tx.send(MuxMsg::Formats(vec![Some(tall), None])).unwrap();
         tx.send(MuxMsg::Start(track())).unwrap();
         for i in 0..150u64 {
             tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
@@ -5153,6 +5466,220 @@ mod tests {
         let e = open_format_files(&o, false).map(|_| ()).unwrap_err();
         assert_eq!(e.message, trf("The file {name} already exists", &[("name", "a · 9x16.mp4".into())]));
         assert!(!square.exists(), "what was opened for it went");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With ISO on, every video source of the scenes a recording may show (a screen, an area, a window, a camera, a
+    /// media file; not a picture) is recorded alone in a file of its own, each once whatever the layers and scenes that
+    /// show it, named for what it is (each name once, a name a file can have); a window that a layer shows only with the
+    /// focus is shown alone only then too. More than [`max_video_iso`]: none, and why. Without ISO, or one source
+    /// recorded alone (the recording is it): none.
+    #[test]
+    fn each_video_source_of_a_scene_is_recorded_alone_once_by_its_name() {
+        use crate::scene::{IsoSource, Layer, Scene};
+        let r = Rect { x: 0, y: 0, width: 640, height: 360 };
+        let screen = Source::Monitor { connector: "DP-1".into() };
+        let window = Source::Window { id: 7 };
+        let camera = Source::Camera { node: "v4l2_input.pci-0000_00_14.0-usb-0_1_1.0".into() };
+        let picture = Layer::plain(Source::Image { path: "/x/logo.kci".into() }, r);
+        let layers = vec![Layer::plain(screen.clone(), r), picture.clone(), Layer { only_focused: true, ..Layer::plain(window.clone(), r) }];
+        let other = Scene { width: 1920, height: 1080, layers: vec![Layer::plain(screen.clone(), r), Layer::plain(camera.clone(), r), picture] };
+        let mut o = RecordOptions::new(screen.clone(), "/v/aula.mp4".into());
+        o.scene = Some(Scene { width: 1920, height: 1080, layers });
+        o.collection = vec![other.clone()];
+        o.approved_windows = vec![(7, "org.gnome/Calc".into())];
+        // (three alone at 30 frames a second: see max_video_iso)
+        o.fps = 30;
+        assert_eq!(o.video_isos(), (Vec::new(), None), "ISO off: none");
+        o.iso_audio = true;
+        let named = |k: &str, v: &str| trf(k, &[("name", v.to_string())]);
+        let alone = |source: &Source, only_focused| IsoSource::whole(source.clone(), only_focused);
+        let expect = |list: Vec<(IsoSource, String)>| -> Vec<(IsoSource, String, PathBuf)> {
+            list.into_iter().map(|(i, n)| (i, n.clone(), PathBuf::from(format!("/v/aula · ISO {n}.mp4")))).collect()
+        };
+        assert_eq!(
+            o.video_isos(),
+            (
+                expect(vec![
+                    (alone(&screen, false), named("screen {name}", "DP-1")),
+                    (alone(&window, true), named("window {name}", "org.gnome_Calc")),
+                    (alone(&camera, false), trf("camera {n}", &[("n", "1".into())])),
+                ]),
+                None
+            ),
+            "each once, in the order they are shown; the picture is no video source"
+        );
+        // an area, and two media files of one name in two folders
+        let area = Source::Area { connector: "DP-1".into(), x: 10, y: 20, width: 800, height: 600 };
+        let media = |p: &str| Source::Media { path: p.into(), looped: false };
+        let (m1, m2) = (media("/m/a/intro.mp4"), media("/m/b/intro.mp4"));
+        let mut a = RecordOptions::new(screen.clone(), "/v/aula.mp4".into());
+        a.iso_audio = true;
+        a.fps = 30;
+        a.scene = Some(Scene { width: 1920, height: 1080, layers: [&area, &m1, &m2].map(|s| Layer::plain(s.clone(), r)).to_vec() });
+        let area_name = trf("area {w}×{h} of {name}", &[("w", "800".into()), ("h", "600".into()), ("name", "DP-1".into())]);
+        let intro = named("media {name}", "intro");
+        assert_eq!(
+            a.video_isos(),
+            (expect(vec![(alone(&area, false), area_name), (alone(&m1, false), intro.clone()), (alone(&m2, false), format!("{intro} 2"))]), None)
+        );
+        // too many for the size, rate and formats: none of them, and why
+        a.fps = 60;
+        let at_60 = a.video_isos();
+        assert_eq!(
+            at_60.1,
+            Some(trf(
+                "The scenes have {n} video sources: at this size, rate and formats at most {max} are recorded each in a file of its own without losing frames of the recording, so none is (the sound's ISO files are)",
+                &[("n", "3".into()), ("max", "2".into())]
+            ))
+        );
+        assert!(at_60.0.is_empty());
+        a.formats = vec![Format::Landscape, Format::Vertical, Format::Square];
+        a.fps = 30;
+        a.scene.as_mut().unwrap().width = 3840;
+        a.scene.as_mut().unwrap().height = 2160;
+        assert_eq!(
+            a.video_isos(),
+            (Vec::new(), Some(tr("At this size, rate and formats the GPU's encoder has no room for a source alone without losing frames of the recording: none is recorded in a file of its own (the sound's ISO files are)").to_string()))
+        );
+        a.formats = vec![Format::Landscape];
+        a.scene.as_mut().unwrap().width = 1920;
+        a.scene.as_mut().unwrap().height = 1080;
+        a.fps = 60;
+        a.collection = vec![other];
+        assert_eq!(
+            a.video_isos(),
+            (
+                Vec::new(),
+                Some(trf(
+                    "The scenes have {n} video sources: at this size, rate and formats at most {max} are recorded each in a file of its own without losing frames of the recording, so none is (the sound's ISO files are)",
+                    &[("n", "5".into()), ("max", "2".into())]
+                ))
+            )
+        );
+        // drawn as its layers let it show (what all of them show, the most blurred); one no single cut could hide what
+        // each of its layers hides for is not recorded alone, and why (the others are)
+        let crop = |x| Some(Rect { x, y: 0, width: 100, height: 100 });
+        let blur = |strength| Some(crate::scene::BackgroundBlur { on: true, strength });
+        let mut c = RecordOptions::new(screen.clone(), "/v/aula.mp4".into());
+        c.iso_audio = true;
+        let layers = vec![
+            Layer { crop: crop(0), ..Layer::plain(screen.clone(), r) },
+            Layer { crop: crop(500), ..Layer::plain(screen.clone(), r) },
+            Layer { background_blur: blur(0.3), ..Layer::plain(camera.clone(), r) },
+            Layer { crop: crop(40), background_blur: blur(0.8), ..Layer::plain(camera.clone(), r) },
+        ];
+        c.scene = Some(Scene { width: 1920, height: 1080, layers });
+        let (files, why) = c.video_isos();
+        assert_eq!(files.len(), 1, "the screen is not");
+        let cam = &files[0].0;
+        assert_eq!((cam.blur, cam.shown(1280, 720)), (Some(0.8), Some(Rect { x: 40, y: 0, width: 100, height: 100 })));
+        let refused = trf(
+            "{source} is not recorded alone: {why}",
+            &[("source", named("screen {name}", "DP-1")), ("why", tr("no part of it is shown by every layer that shows it").into())],
+        );
+        assert_eq!(why, Some(refused));
+        // one source recorded alone: the recording is it
+        let mut single = RecordOptions::new(screen, "/v/aula.mp4".into());
+        single.iso_audio = true;
+        assert_eq!(single.video_isos(), (Vec::new(), None));
+    }
+
+    /// How many sources alone a recording takes, as measured (see [`max_video_iso`]): two at 1080p60 (one with 9:16
+    /// and 1:1 too), three at 30 fps, fewer on bigger canvases, none where the recording alone takes what four 1080p60
+    /// encodes do; never more than [`MAX_VIDEO_ISO`].
+    #[test]
+    fn the_sources_alone_are_as_many_as_the_encoders_keep_up_with() {
+        let hd = (1920, 1080);
+        assert_eq!([0, 1, 2].map(|extra| max_video_iso(60, hd, extra)), [2, 2, 1]);
+        assert_eq!([0, 1, 2].map(|extra| max_video_iso(30, hd, extra)), [3, 3, 3]);
+        assert_eq!(max_video_iso(50, hd, 0), 2);
+        assert_eq!((max_video_iso(60, (2560, 1440), 0), max_video_iso(60, (2560, 1440), 1)), (1, 0));
+        assert_eq!((max_video_iso(60, (3840, 2160), 0), max_video_iso(30, (3840, 2160), 0)), (0, 1));
+        assert_eq!((max_video_iso(60, (1280, 720), 2), max_video_iso(24, (1280, 720), 2)), (2, 3));
+        assert_eq!(max_video_iso(240, hd, 0), 0);
+        assert_eq!(max_video_iso(0, (0, 0), 0), MAX_VIDEO_ISO, "never more than the most");
+    }
+
+    /// With ISO on, each source alone gets a file of its own next to the recording, opened with the other formats'
+    /// before anything starts: its picture only (its sound is in the sound's ISO files), from the recording's first
+    /// frame on its clock and ending with it, frame for frame; one whose encoder could not open leaves no file.
+    #[test]
+    fn each_source_alone_has_a_file_of_its_picture_on_the_recordings_clock() {
+        use crate::scene::{Layer, Scene};
+        let dir = std::env::temp_dir().join(format!("cast-alone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Rect { x: 0, y: 0, width: 640, height: 360 };
+        let (screen, camera, other) =
+            (Source::Monitor { connector: "DP-1".into() }, Source::Camera { node: "c".into() }, Source::Monitor { connector: "HDMI-1".into() });
+        let mut o = RecordOptions::new(screen.clone(), dir.join("a.mp4"));
+        o.formats = vec![Format::Landscape, Format::Vertical];
+        o.iso_audio = true;
+        // (three alone and a 9:16 file: at 30 frames a second, see max_video_iso)
+        o.fps = 30;
+        o.scene = Some(Scene { width: 1920, height: 1080, layers: [&screen, &camera, &other].map(|s| Layer::plain(s.clone(), r)).to_vec() });
+        let files = open_format_files(&o, false).unwrap();
+        let names: Vec<String> = files.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().to_string()).collect();
+        let iso = |n: String| format!("a · ISO {n}.mp4");
+        let (tela, camera_1, hdmi) = (
+            trf("screen {name}", &[("name", "DP-1".into())]),
+            trf("camera {n}", &[("n", "1".into())]),
+            trf("screen {name}", &[("name", "HDMI-1".into())]),
+        );
+        assert_eq!(names, ["a · 9x16.mp4".to_string(), iso(tela.clone()), iso(camera_1.clone()), iso(hdmi.clone())]);
+        assert!(files.iter().all(|f| f.path.exists()), "opened before anything starts");
+        let counters: Vec<Arc<OutputCounters>> = files.iter().map(|_| Arc::default()).collect();
+        let main = dir.join("a.mp4");
+        let file = cast_mux::open_output(&main, false).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(4096);
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
+        let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+        let formats = files.into_iter().zip(counters.iter().cloned()).collect();
+        let mux = std::thread::spawn(move || {
+            mux_thread(
+                open,
+                audio,
+                rx,
+                rv,
+                ra,
+                Arc::new(Counters::default()),
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_| {}),
+                MuxExtras { formats, ..MuxExtras::default() },
+            )
+        });
+        let tall = VideoTrack { width: 1080, height: 1920, ..track() };
+        // the third source's encoder could not open (NVENC had no session left): its file goes at the start
+        tx.send(MuxMsg::Formats(vec![Some(tall), Some(track()), Some(track()), None])).unwrap();
+        tx.send(MuxMsg::Start(track())).unwrap();
+        // the first canvas 60 ms after the start (the sound from 0), then one every 40 ms
+        for i in 0..150u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+            if i >= 3 && i % 2 == 1 {
+                let key = (i - 3) % 100 == 0;
+                tx.send(video(i * 20, key)).unwrap();
+                for k in 0..3 {
+                    tx.send(MuxMsg::FormatVideo { k, data: vec![if key { 0x65 } else { 0x41 }; 64], pts_ns: i * 20_000_000, key }).unwrap();
+                }
+            }
+        }
+        tx.send(MuxMsg::EndAt(3_000_000_000)).unwrap();
+        tx.send(MuxMsg::Finish).unwrap();
+        mux.join().unwrap().unwrap();
+        assert!(!dir.join(iso(hdmi)).exists(), "no encoder, no file");
+        let main_info = cast_mux::inspect::inspect_file(&main).unwrap();
+        let v = main_info.video().unwrap();
+        for n in [tela, camera_1] {
+            let i = cast_mux::inspect::inspect_file(&dir.join(iso(n.clone()))).unwrap();
+            let w = i.video().unwrap();
+            assert!(i.is_ours() && i.audio().next().is_none(), "{n}: its picture only");
+            assert_eq!(w.samples, v.samples, "{n}: frame for frame");
+            assert_eq!((w.start_s(), w.end_s()), (v.start_s(), v.end_s()), "{n}: the recording's clock, from its first frame to its end");
+            assert_eq!(i.duration_s(), main_info.duration_s(), "{n}: ended with it");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -6524,9 +7051,9 @@ mod tests {
         assert!(pcm.capacity() >= 55_555, "from the pool");
     }
 
-    /// A muted track keeps its time (a packet every 20 ms, in the file and on the live) but carries silence from that
-    /// moment, what waited to fill a frame included; unmuted, the sound comes back, with nothing of what was muted; the
-    /// other sound's mute is not its own.
+    /// A muted track keeps its time (a packet every 20 ms, in the file and on the live) but carries silence from the
+    /// buffer the mute falls in, the mix with it; unmuted, the sound comes back from the buffer after, with nothing of
+    /// what was muted; the other sound's mute is not its own.
     #[test]
     fn a_muted_track_goes_on_as_silence() {
         use crate::live::LiveIn;
@@ -6542,6 +7069,8 @@ mod tests {
             Arc::new(Pauses::default()),
             mux,
         );
+        let (heard, heard_rx) = mpsc::channel();
+        st.heard = Some(heard);
         // half frames of a steady 0.5, so a mute falls in the middle of a frame
         let half = vec![0.5f32; FRAME_SAMPLES];
         let mut k = 0i64;
@@ -6566,19 +7095,32 @@ mod tests {
         };
         let whole = FRAME_SAMPLES * 2;
         feed(&mut st, 4);
-        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole; 2], 2), "sound before the mute");
         // the computer's sound muted: not this track
         assert_eq!(mutes.set(Some(true), None), (true, false));
         feed(&mut st, 3);
-        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole], 1));
-        // muted half a frame in: that half is silent too, and the file keeps its packet every 20 ms
+        // muted 70 ms in, half a frame in: silent from there, and the file keeps its packet every 20 ms
         assert_eq!(mutes.set(None, Some(true)), (true, true));
         feed(&mut st, 10);
-        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![0; 5], 5), "silence while muted");
-        // back half a frame in: only what came after it is heard
+        // back 170 ms in: only what came after it is heard
         assert_eq!(mutes.set(Some(false), Some(false)), (false, false));
         feed(&mut st, 3);
-        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole / 2, whole], 2), "the sound comes back, nothing muted with it");
+        // the clock past 220 ms (and what it lets out, behind it): what was given goes out
+        AudioSink::tick(&mut st, 220_000_000 + crate::mixdown::LATE * 1_000_000_000 / 48_000);
+        let mut tracks = Vec::new();
+        by_sample(&heard_rx, &mut tracks, "mute");
+        assert_eq!(tracks.len(), 2, "the mix and the microphone's");
+        for (t, v) in tracks.iter().enumerate() {
+            assert_eq!(v.len(), 11 * FRAME_SAMPLES, "track {t}: 220 ms");
+            for (p, s) in v.iter().enumerate() {
+                let heard = p < 3360 || (8160..9600).contains(&p);
+                assert_eq!(*s, if heard { 0.5 } else { 0.0 }, "track {t} at sample {p}");
+            }
+        }
+        assert_eq!(
+            (loud(&live_rx), packets(&mux_rx)),
+            (vec![whole, whole, whole, whole / 2, 0, 0, 0, 0, whole / 2, whole, 0], 11),
+            "the live carries the mix, a packet every 20 ms of each track"
+        );
         // what the microphone gives is known as it comes: sound, pure silence, or (the computer's) none of it
         let sound = st.counters.mic_sound_ns.load(Ordering::Relaxed);
         assert!(sound > 0 && st.counters.mic_any_ns.load(Ordering::Relaxed) >= sound);
@@ -6749,7 +7291,8 @@ mod tests {
         assert!(lock(&slot).is_none() && lock(&sound).is_none());
     }
 
-    /// The sound of a pause is left out like its frames: no packet from it, and the media time goes on with no gap.
+    /// The sound of a pause is left out like its frames: nothing of it on any track, and the media time goes on with no
+    /// gap; every track from the recording's start (silence before the sound) to the same end.
     #[test]
     fn a_pause_leaves_the_sound_out_too() {
         const S: u64 = 1_000_000_000;
@@ -6763,6 +7306,8 @@ mod tests {
             pauses.clone(),
             mux,
         );
+        let (heard, heard_rx) = mpsc::channel();
+        st.heard = Some(heard);
         let pcm = vec![0.1f32; FRAME_SAMPLES * 2];
         // 1 s of sound (50 × 20 ms) from 1 s of media; a pause of 3 s; 1 s more
         let mut push = |from_ns: u64| {
@@ -6775,14 +7320,21 @@ mod tests {
         push(3 * S + S / 2);
         pauses.resume(6 * S);
         push(6 * S);
+        drop(st);
         let all: Vec<(usize, u64)> =
             rx.try_iter().filter_map(|m| if let MuxMsg::Audio { track, pts_ns, .. } = m { Some((track, pts_ns)) } else { None }).collect();
         let pts: Vec<u64> = all.iter().filter(|(t, _)| *t == 1).map(|(_, p)| *p).collect();
-        assert_eq!(pts.len(), 100, "the 50 packets of the pause are left out");
-        assert!(pts.windows(2).all(|w| w[1] - w[0] == 20_000_000), "no gap in the media time: {:?}", &pts[45..55]);
-        // the mix too, to the same end (it starts a little before the sound, with silence)
+        assert_eq!(pts.len(), 150, "1 s of silence, 2 s of sound: the 50 packets of the pause are left out");
+        assert!(pts[0] == 0 && pts.windows(2).all(|w| w[1] - w[0] == 20_000_000), "no gap in the media time: {:?}", &pts[95..105]);
+        // the mix too, the same 20 ms
         let mix: Vec<u64> = all.iter().filter(|(t, _)| *t == MIX_TRACK).map(|(_, p)| *p).collect();
-        assert!(mix.windows(2).all(|w| w[1] - w[0] == 20_000_000) && mix.last() == pts.last(), "the mix: {mix:?}");
+        assert_eq!(mix, pts, "the mix");
+        let mut tracks = Vec::new();
+        by_sample(&heard_rx, &mut tracks, "pause");
+        for v in &tracks {
+            assert_eq!(v.len(), 3 * 48_000);
+            assert!(v[..48_000].iter().all(|s| *s == 0.0) && v[48_000..].iter().all(|s| *s == 0.1), "silence, then the sound");
+        }
     }
 
     #[test]

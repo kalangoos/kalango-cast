@@ -225,12 +225,7 @@ impl Layer {
     /// Whether it is drawn now, `focused` being the window that has the focus: always, unless it shows only while its
     /// window has the focus.
     pub fn shown_with(&self, focused: &crate::focus::Focused) -> bool {
-        match (&self.source, self.only_focused) {
-            (_, false) => true,
-            (Source::Window { id }, true) => focused.is(*id),
-            // (refused by the check: never drawn)
-            (_, true) => false,
-        }
+        shown_with(&self.source, self.only_focused, focused)
     }
 
     /// Where it goes in format `f` of a scene whose canvas is `main`: its place there, or the fitted one.
@@ -387,6 +382,11 @@ pub trait SceneSink: VideoSink {
         true
     }
 
+    /// Whether the canvas of the `k`-th source drawn alone is wanted (one whose encoder could not open is not drawn).
+    fn draws_iso(&self, _k: usize) -> bool {
+        true
+    }
+
     /// A tick's drawing begins (a benchmark marks the GPU's clock here).
     fn tick_begins(&mut self) {}
 
@@ -394,14 +394,189 @@ pub trait SceneSink: VideoSink {
     /// missing from the recording, to be counted as lost, never hidden.
     fn missed(&mut self, _ticks: u64, _now_ns: u64) {}
 
-    /// This tick's canvases, one per format the capture draws, the scene's own first (see [`SceneCapture::start`]): all
-    /// drawn from the same frames of the sources, so every format shows the same moment. A format [`SceneSink::draws`]
-    /// turned down holds a canvas of id 0. By default only the first goes on, as a frame.
+    /// This tick's canvases, one per format the capture draws, the scene's own first (see [`SceneCapture::start`]), then
+    /// one per source drawn alone ([`SceneCapture::start_outputs`]): all drawn from the same frames of the sources, so
+    /// every canvas shows the same moment. A canvas [`SceneSink::draws`] or [`SceneSink::draws_iso`] turned down has id
+    /// 0. By default only the first goes on, as a frame.
     fn canvases(&mut self, canvases: &[TextureFrame], now_ns: u64) {
         if let Some(c) = canvases.first() {
             self.frame(&VideoFrame::Texture(*c), now_ns);
         }
     }
+
+    /// From this tick's canvas on (`now_ns`), format `format`'s canvas (`canvas` its size) shows the captions' words in
+    /// `boxes` (none: no caption): said once at each change, before that tick's [`SceneSink::canvases`].
+    fn burned(&mut self, _format: Format, _canvas: (u32, u32), _boxes: &[cast_core::burned::Boxed], _now_ns: u64) {}
+}
+
+/// Whether `source` is drawn now, `focused` being the window that has the focus: always, unless it shows only while its
+/// window has the focus (`only_focused`).
+fn shown_with(source: &Source, only_focused: bool, focused: &crate::focus::Focused) -> bool {
+    match (source, only_focused) {
+        (_, false) => true,
+        (Source::Window { id }, true) => focused.is(*id),
+        // (refused by the check: never drawn)
+        (_, true) => false,
+    }
+}
+
+/// A source drawn alone on a canvas of its own every tick, for its ISO file ([`SceneCapture::start_outputs`]), fitted to
+/// the scene's canvas with its proportions, whether a scene on the air shows it or not: never more of it than each
+/// layer of the recording's scenes that shows it shows ([`IsoSource::of`]); covered as the recording covers it,
+/// nothing of it while it is lost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IsoSource {
+    pub source: Source,
+    /// A layer of it shows only while its window has the focus: alone, it shows only then too (what the person keeps
+    /// out of the recording is out of its ISO file).
+    pub only_focused: bool,
+    /// Each different part of it a layer shows (its crop and its trim: top, right, bottom, left): alone, only what all
+    /// of them show.
+    pub parts: Vec<(Option<Rect>, [u32; 4])>,
+    /// The shape its layers cut it to, once with the size of each place it is cut in (each format a layer is drawn
+    /// in): alone, cut at least as much as in each of them (one shape, in one part of it: [`IsoSource::of`]).
+    pub masks: Vec<(Mask, (u32, u32))>,
+    /// The strongest background blur of its layers (alone, the background is blurred as much).
+    pub blur: Option<f32>,
+}
+
+impl IsoSource {
+    /// `source` alone as `layers` (every layer of the recording's scenes that shows it) let it show, drawn in
+    /// `formats` of a scene whose canvas is `main`: only the part every one of them shows, cut to their shape, its
+    /// background blurred as the most blurred one does, shown only with the focus when one is. Why it cannot be drawn
+    /// alone without showing what one of them hides (English: translate with `tr`): no part of it is shown by every
+    /// layer; layers cut it to different shapes, or to a shape in a part of it another layer does not show the same.
+    pub fn of(source: &Source, layers: &[&Layer], formats: &[Format], main: (u32, u32)) -> Result<IsoSource, &'static str> {
+        const NO_PART: &str = cast_core::i18n::n_("no part of it is shown by every layer that shows it");
+        const SHAPES: &str = cast_core::i18n::n_(
+            "its layers cut it to different shapes, or to a shape in a part of it another layer shows differently: drawn alone, no one shape hides what each hides",
+        );
+        let mut iso = IsoSource { source: source.clone(), only_focused: false, parts: Vec::new(), masks: Vec::new(), blur: None };
+        let mut common: Option<Rect> = None;
+        for l in layers {
+            iso.only_focused |= l.only_focused;
+            let t = l.trim.unwrap_or_default();
+            let part = (l.crop, [t.top, t.right, t.bottom, t.left]);
+            if !iso.parts.contains(&part) {
+                iso.parts.push(part);
+            }
+            // (a crop off its area shows nothing; two crops that do not meet: nothing is shown by both)
+            let Some(crop) = layer_crop(source, l.crop) else { return Err(NO_PART) };
+            if let Some(c) = crop {
+                common = Some(match common {
+                    None => c,
+                    Some(k) => meet(k, c).ok_or(NO_PART)?,
+                });
+            }
+            if let Some(b) = l.blur_strength() {
+                iso.blur = Some(iso.blur.map_or(b, |k: f32| k.max(b)));
+            }
+            if let Some(m) = l.mask {
+                let mut sizes: Vec<(u32, u32)> =
+                    formats.iter().filter(|f| l.shows_in(**f)).map(|f| l.place_in(*f, main)).map(|p| (p.width, p.height)).collect();
+                if sizes.is_empty() {
+                    sizes.push((l.place.width, l.place.height));
+                }
+                for size in sizes {
+                    if !iso.masks.contains(&(m, size)) {
+                        iso.masks.push((m, size));
+                    }
+                }
+            }
+        }
+        if let Some(&(first, size)) = iso.masks.first() {
+            let masked: Vec<_> = layers.iter().filter(|l| l.mask.is_some()).map(|l| (l.crop, l.trim.unwrap_or_default())).collect();
+            let (crop, trim) = masked[0];
+            // one shape, in one part of it: every masked layer shows the same part, every other one that part or the whole
+            let same_part = masked.iter().all(|m| *m == (crop, trim))
+                && layers.iter().all(|l| {
+                    (l.crop, l.trim.unwrap_or_default()) == (crop, trim) || (l.crop.is_none() && l.trim.unwrap_or_default() == Trim::default())
+                });
+            let toward = |m: &Mask, (w, h): (u32, u32)| match m {
+                // (the direction of the fade over the part shown, whatever the place stretches it to)
+                Mask::Gradient { angle, .. } => {
+                    let (dx, dy) = (angle.to_radians().cos() * w as f32, angle.to_radians().sin() * h as f32);
+                    Some(dy.atan2(dx))
+                }
+                _ => None,
+            };
+            let a0 = toward(&first, size);
+            let same_shape = iso.masks.iter().all(|(m, s)| {
+                std::mem::discriminant(m) == std::mem::discriminant(&first)
+                    && match (toward(m, *s), a0) {
+                        (Some(a), Some(b)) => {
+                            let d = (a - b).abs() % std::f32::consts::TAU;
+                            d.min(std::f32::consts::TAU - d) < 0.5f32.to_radians()
+                        }
+                        _ => true,
+                    }
+            });
+            if !same_part || !same_shape {
+                return Err(SHAPES);
+            }
+        }
+        Ok(iso)
+    }
+
+    /// `source` alone, whole (as a layer that shows all of it, with no effect, would).
+    pub fn whole(source: Source, only_focused: bool) -> IsoSource {
+        IsoSource { source, only_focused, parts: vec![(None, [0; 4])], masks: Vec::new(), blur: None }
+    }
+
+    /// What of a `w` × `h` frame of it is drawn alone: the part every layer shows (as each shows it: [`layer_src`]'s
+    /// crop clipped to the frame, then trimmed), in pixels of the frame. None: nothing.
+    pub fn shown(&self, w: u32, h: u32) -> Option<Rect> {
+        let mut out: Option<Rect> = None;
+        for (crop, [top, right, bottom, left]) in &self.parts {
+            let c = match layer_crop(&self.source, *crop)? {
+                Some(c) => c.clipped(w, h)?,
+                None => Rect { x: 0, y: 0, width: w, height: h },
+            };
+            let width = c.width.checked_sub(left.checked_add(*right)?).filter(|v| *v > 0)?;
+            let height = c.height.checked_sub(top.checked_add(*bottom)?).filter(|v| *v > 0)?;
+            let part = Rect { x: c.x + left, y: c.y + top, width, height };
+            out = Some(match out {
+                None => part,
+                Some(k) => meet(k, part)?,
+            });
+        }
+        // (as a layer's crop is drawn: even sides)
+        out?.clipped(w, h)
+    }
+
+    /// The shape it is cut to drawn alone at a place of `size`: its layers' one, each size in it scaled up by as much
+    /// as this place is bigger than that layer's on either side, the biggest of them (at least as much is cut as in
+    /// each); a fade's direction as it goes over the part shown.
+    pub fn mask_at(&self, size: (u32, u32)) -> LayerMask {
+        let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        let scale = |(pw, ph): (u32, u32)| (w / pw.max(1) as f32).max(h / ph.max(1) as f32);
+        let most = |f: &dyn Fn(&Mask) -> f32| self.masks.iter().map(|(m, s)| f(m) * scale(*s)).fold(0.0f32, f32::max);
+        match self.masks.first() {
+            None => LayerMask::None,
+            Some((Mask::Rect { .. }, _)) => LayerMask::Rect {
+                radius: most(&|m| if let Mask::Rect { radius, .. } = m { *radius } else { 0.0 }),
+                feather: most(&|m| if let Mask::Rect { feather, .. } = m { *feather } else { 0.0 }),
+            },
+            Some((Mask::Ellipse { .. }, _)) => {
+                LayerMask::Ellipse { feather: most(&|m| if let Mask::Ellipse { feather } = m { *feather } else { 0.0 }) }
+            }
+            Some((Mask::Gradient { angle, .. }, (pw, ph))) => {
+                let (dx, dy) = (angle.to_radians().cos() * *pw as f32 / w, angle.to_radians().sin() * *ph as f32 / h);
+                // (a fade across the whole layer, 0, fades the most)
+                let whole = self.masks.iter().any(|(m, _)| matches!(m, Mask::Gradient { feather, .. } if *feather <= 0.0));
+                let feather = if whole { 0.0 } else { most(&|m| if let Mask::Gradient { feather, .. } = m { *feather } else { 0.0 }) };
+                LayerMask::Gradient { angle_deg: dy.atan2(dx).to_degrees(), feather }
+            }
+        }
+    }
+}
+
+/// Where two rectangles meet (None: they do not).
+fn meet(a: Rect, b: Rect) -> Option<Rect> {
+    let (x0, y0) = (a.x.max(b.x), a.y.max(b.y));
+    let x1 = (u64::from(a.x) + u64::from(a.width)).min(u64::from(b.x) + u64::from(b.width));
+    let y1 = (u64::from(a.y) + u64::from(a.height)).min(u64::from(b.y) + u64::from(b.height));
+    (x1 > u64::from(x0) && y1 > u64::from(y0)).then(|| Rect { x: x0, y: y0, width: (x1 - u64::from(x0)) as u32, height: (y1 - u64::from(y0)) as u32 })
 }
 
 /// A canvas the compositor draws every tick: a format of the scene, its size.
@@ -437,6 +612,9 @@ pub(crate) struct LayerShared {
     frames: u64,
     /// A picture's pixels, until the compositor uploads them (into `bufs[0]`, then its `front` for good).
     picture: Option<cast_core::picture::Picture>,
+    /// The captions' picture's words with it, until the compositor uploads it: the box of its pixels that are not clear
+    /// (None: it shows none; found where it is set, never on the compositor's thread).
+    words: Option<Option<[u32; 4]>>,
     /// A media file's pictures as it plays: the compositor writes the newest into `bufs[0]` each tick there is one.
     media: Option<Arc<Mutex<cast_capture::media::MediaFrames>>>,
     /// A media file played once, to its end: nothing of it is drawn any more (never its last picture, frozen).
@@ -586,6 +764,7 @@ pub(crate) fn put_picture(speech: &Speech, place: &PicturePlace, picture: cast_c
         let mut l = lock(&place.0);
         if l.captions && !captions {
             l.picture = Some(picture.cleared());
+            l.words = Some(None);
             return Err(tr("The captions' picture is another picture now: nothing shows there").into());
         }
         l.captions |= captions;
@@ -642,8 +821,17 @@ impl PicturePlace {
 
     /// Shows `picture` there from the compositor's next canvas.
     pub(crate) fn set(&self, picture: cast_core::picture::Picture) {
+        // (the captions' words found before the lock: the compositor never waits for it)
+        let words = match picture.words {
+            cast_core::picture::Words::None => None,
+            cast_core::picture::Words::Captions(None) => Some(None),
+            cast_core::picture::Words::Captions(Some(_)) => Some(cast_core::burned::words_box(&picture.rgba, picture.width, picture.height)),
+        };
         let mut l = lock(&self.0);
         if !l.retired {
+            if l.captions {
+                l.words = Some(words.flatten());
+            }
             l.picture = Some(picture);
         }
     }
@@ -654,6 +842,9 @@ impl PicturePlace {
         let size = l.picture.as_ref().map(|p| (p.width, p.height)).or(l.bufs[0].map(|b| (b.width, b.height)));
         if let (false, Some((width, height))) = (l.retired, size) {
             l.picture = Some(cast_core::picture::Picture::clear(width, height));
+            if l.captions {
+                l.words = Some(None);
+            }
         }
     }
 
@@ -971,6 +1162,10 @@ pub struct SceneCapture {
     covers: crate::privacy::Covers,
     /// The media layers of the scene being put on the air (the size their files are decoded at).
     media_layers: Vec<Layer>,
+    /// The sources drawn alone (their ISO files), and the slot of each one's capture, for the compositor (None while it
+    /// has none).
+    isos: Vec<IsoSource>,
+    iso_slots: Arc<Mutex<Vec<Option<usize>>>>,
 }
 
 /// What the compositor deletes in its context before its next canvas: textures nothing draws any more, and fences
@@ -1031,6 +1226,27 @@ impl SceneCapture {
     where
         F: FnOnce(GlContext) -> Result<Box<dyn SceneSink>, String> + Send + 'static,
     {
+        Self::start_outputs(scene, formats, Vec::new(), dbus_address, approved, cursor, fps, lost, make_sink)
+    }
+
+    /// As [`SceneCapture::start_formats`], also drawing each of `isos` alone on a canvas of the scene's size every tick,
+    /// after the formats' (for its ISO file): from the same frames, at the same moment. Each is read every tick from
+    /// the capture of its source, which [`SceneCapture::keep`] (or a scene on the air) starts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_outputs<F>(
+        scene: Scene,
+        formats: cast_core::FormatSet,
+        isos: Vec<IsoSource>,
+        dbus_address: Option<String>,
+        approved: Approved,
+        cursor: u32,
+        fps: u32,
+        lost: LostSources,
+        make_sink: F,
+    ) -> Result<SceneCapture, String>
+    where
+        F: FnOnce(GlContext) -> Result<Box<dyn SceneSink>, String> + Send + 'static,
+    {
         scene.check()?;
         let mut outputs = [Output { format: Format::Landscape, width: scene.width, height: scene.height }; 3];
         let mut n = 0;
@@ -1048,9 +1264,11 @@ impl SceneCapture {
         let covers = crate::privacy::Covers::here();
         let (root_tx, root_rx) = mpsc::channel::<Result<(ShareRoot, String), String>>();
         let (w, h) = (scene.width, scene.height);
+        let iso_slots: Arc<Mutex<Vec<Option<usize>>>> = Arc::new(Mutex::new(vec![None; isos.len()]));
         let compositor = {
             let (stop, frames, shared, program, retired) = (stop.clone(), frames.clone(), shared.clone(), program.clone(), retired.clone());
             let (focused, covers) = (focused.clone(), covers.clone());
+            let (alone, iso_at) = (isos.clone(), iso_slots.clone());
             std::thread::Builder::new()
                 .name("cast-scene".into())
                 .spawn(move || {
@@ -1069,7 +1287,8 @@ impl SceneCapture {
                             return;
                         }
                     };
-                    compose(&outputs[..n], &shared, &retired, &program, &mut *sink, fps, &stop, &frames, Seen { focused, covers, cover: None });
+                    let seen = Seen { focused, covers, cover: None };
+                    compose(&outputs[..n], (&alone, &iso_at), &shared, &retired, &program, &mut *sink, fps, &stop, &frames, seen);
                 })
                 .map_err(|e| e.to_string())?
         };
@@ -1110,6 +1329,8 @@ impl SceneCapture {
             focus: None,
             covers,
             media_layers: Vec::new(),
+            isos,
+            iso_slots,
         };
         let layers = out.layers_of(&scene)?;
         *lock(&out.program) = Arc::new(Program { current: layers, ..Program::default() });
@@ -1133,12 +1354,53 @@ impl SceneCapture {
                 self.segment(*slot);
             }
         }
+        self.publish_isos();
+        for i in self.iso_blurs() {
+            self.segment(i);
+        }
         Ok(out.into())
     }
 
+    /// The captures of the sources drawn alone with their background blurred: their person is found all along, on the
+    /// air or not (never the background shown sharp in an ISO file).
+    fn iso_blurs(&self) -> Vec<usize> {
+        let at = lock(&self.iso_slots).clone();
+        self.isos.iter().zip(at).filter(|(iso, _)| iso.blur.is_some()).filter_map(|(_, at)| at).collect()
+    }
+
+    /// Tells the compositor the slot of each source drawn alone (a source's slot never changes once it has one: a
+    /// capture started again stays in it).
+    fn publish_isos(&self) {
+        if self.isos.is_empty() {
+            return;
+        }
+        let at: Vec<Option<usize>> = self
+            .isos
+            .iter()
+            .map(|i| {
+                let key = slot_key(&i.source);
+                self.slots.iter().position(|s| s.key == key)
+            })
+            .collect();
+        *lock(&self.iso_slots) = at;
+    }
+
     /// The size a media file's pictures are decoded at: the largest place a layer of the scenes on the air or kept shows
-    /// it at (never more than the scene's canvas), the canvas when none is known yet.
+    /// it at (never more than the scene's canvas), the canvas when none is known yet. A file drawn alone (its ISO file) is
+    /// decoded as big as that place fits in the canvas (its ISO file is not a small layer blown up).
     fn media_size(&self, source: &Source) -> (u32, u32) {
+        let (w, h) = self.media_place_size(source);
+        if !self.isos.iter().any(|i| &i.source == source) {
+            return (w, h);
+        }
+        let (cw, ch) = self.canvas;
+        let s = (f64::from(cw) / f64::from(w.max(1))).min(f64::from(ch) / f64::from(h.max(1)));
+        (((f64::from(w) * s).round() as u32).clamp(1, cw.max(1)), ((f64::from(h) * s).round() as u32).clamp(1, ch.max(1)))
+    }
+
+    /// The largest place a layer of the scenes on the air or kept shows a media file at (never more than the scene's
+    /// canvas), the canvas when none is known yet.
+    fn media_place_size(&self, source: &Source) -> (u32, u32) {
         let p = lock(&self.program).clone();
         let biggest = p
             .current
@@ -1209,6 +1471,7 @@ impl SceneCapture {
                 .chain(p.next.iter().flat_map(|(n, _, _)| n.iter()))
                 .filter(|(l, _)| l.blur_strength().is_some())
                 .map(|(_, i)| *i)
+                .chain(self.iso_blurs())
                 .collect()
         };
         let shared = lock(&self.shared).clone();
@@ -1274,6 +1537,10 @@ impl SceneCapture {
                 }
                 Err(e) => eprintln!("{} {:?}: {e}", tr("A source of the recording's scenes cannot be captured now:"), captured_of(&l.source)),
             }
+        }
+        self.publish_isos();
+        for i in self.iso_blurs() {
+            self.segment(i);
         }
     }
 
@@ -1849,6 +2116,59 @@ fn render_output(
     }
 }
 
+/// Draws `iso`'s source alone onto `target` (a canvas of `size`, cleared first) from this tick's frame of its capture
+/// (`slot`): the part of it every layer that shows it shows ([`IsoSource::shown`]; an area: of its part of the
+/// monitor), fitted with its proportions, cut to their shape and its background blurred as theirs are; the cover over
+/// the whole canvas while the recording covers it; nothing (black) while it has no frame (lost, over, never captured),
+/// no part of it is shown by all of them on this frame or (shown only with the focus) its window does not have the
+/// focus.
+fn render_iso(
+    gl: &mut GlContext,
+    iso: &IsoSource,
+    slot: Option<usize>,
+    frames: &[TickFrame],
+    target: u32,
+    size: (u32, u32),
+    seen: &Seen,
+) -> Result<(), String> {
+    let (w, h) = size;
+    gl.clear(target, w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0)?;
+    if !shown_with(&iso.source, iso.only_focused, &seen.focused) {
+        return Ok(());
+    }
+    let Some((b, person)) = slot.and_then(|s| frames.iter().find(|(i, _, _)| *i == s)).and_then(|(_, b, m)| Some(((*b)?, *m))) else {
+        return Ok(());
+    };
+    let whole = Place { x: 0, y: 0, width: w, height: h };
+    let drawn = if seen.covers.covers(&iso.source) {
+        let Some(cover) = seen.cover else { return Ok(()) };
+        gl.draw_layer(cover, COVER_SIDE, COVER_SIDE, None, target, w, h, whole, 1.0, &LayerEffects::NONE)
+    } else {
+        let Some(part) = iso.shown(b.width, b.height) else { return Ok(()) };
+        let place = fitted((part.width, part.height), size);
+        let effects = LayerEffects {
+            mask: iso.mask_at((place.width, place.height)),
+            picture_alpha: iso.source.is_file(),
+            background_blur: iso.blur,
+            ..LayerEffects::NONE
+        };
+        gl.draw_layer_with_person(b.tex, b.width, b.height, Some(part), target, w, h, place, 1.0, &effects, person)
+    };
+    if let Err(e) = drawn {
+        eprintln!("{}: {e}", tr("scene"));
+    }
+    Ok(())
+}
+
+/// Where a picture of size `src` goes on a canvas of `size`: as big as it fits with its proportions, centred.
+fn fitted(src: (u32, u32), size: (u32, u32)) -> Place {
+    let (sw, sh) = (f64::from(src.0.max(1)), f64::from(src.1.max(1)));
+    let s = (f64::from(size.0) / sw).min(f64::from(size.1) / sh);
+    let width = ((sw * s).round() as u32).clamp(1, size.0.max(1));
+    let height = ((sh * s).round() as u32).clamp(1, size.1.max(1));
+    Place { x: (size.0.saturating_sub(width) / 2) as i32, y: (size.1.saturating_sub(height) / 2) as i32, width, height }
+}
+
 /// A capture's person mask as the compositor holds it: its texture and the mask it holds.
 struct MaskTexture {
     slot: usize,
@@ -1950,12 +2270,79 @@ fn wait_first_frames(
     }
 }
 
+/// Where the captions' words are on each canvas, told to the sink at each change ([`SceneSink::burned`]): what a clip
+/// cut from the recording later covers. Placed again every tick (a few layers: nothing allocated while nothing changes).
+/// A captions picture's capture as last uploaded: its slot, the box of its words (None: none), its size.
+type Words = (usize, Option<[u32; 4]>, (u32, u32));
+
+struct Burn {
+    /// Each captions picture's capture as last uploaded (see [`Words`]).
+    words: Vec<Words>,
+    /// What each output's canvas shows, as last told.
+    shown: [Vec<cast_core::burned::Boxed>; 3],
+    /// This tick's boxes of one output (made once).
+    now: Vec<cast_core::burned::Boxed>,
+}
+
+impl Burn {
+    fn new() -> Burn {
+        Burn { words: Vec::with_capacity(8), shown: Default::default(), now: Vec::with_capacity(8) }
+    }
+
+    /// Slot `slot`'s picture was uploaded: a captions one with `words` (its words' box) or another one (None).
+    fn uploaded(&mut self, slot: usize, words: Option<Option<[u32; 4]>>, size: (u32, u32)) {
+        self.words.retain(|(s, _, _)| *s != slot);
+        if let Some(w) = words {
+            self.words.push((slot, w, size));
+        }
+    }
+
+    /// Places the words of the layers drawn this tick (`layers`, the scene on the air and, during a transition, the one
+    /// coming in: both are seen) in every output, and tells the sink what changed.
+    fn tell<'a>(
+        &mut self,
+        layers: impl Iterator<Item = &'a (Layer, usize)> + Clone,
+        drawn: impl Fn(&Layer) -> bool,
+        outputs: &[Output],
+        main: (u32, u32),
+        sink: &mut dyn SceneSink,
+        now: u64,
+    ) {
+        for (k, out) in outputs.iter().enumerate().take(self.shown.len()) {
+            self.now.clear();
+            if !self.words.is_empty() {
+                for (layer, slot) in layers.clone() {
+                    if !layer.shows_in(out.format) || layer.opacity <= 0.0 || !drawn(layer) {
+                        continue;
+                    }
+                    let Some(&(_, Some(w), size)) = self.words.iter().find(|(s, _, _)| s == slot) else { continue };
+                    let Some(crop) = layer_crop(&layer.source, layer.crop) else { continue };
+                    let place = layer.place_in(out.format, main);
+                    if let Some(b) = cast_core::burned::on_canvas(w, size, crop, place, layer.rotation, (out.width, out.height)) {
+                        self.now.push(b);
+                    }
+                }
+                self.now.sort_unstable();
+                self.now.dedup();
+            }
+            if self.now != self.shown[k] {
+                sink.burned(out.format, (out.width, out.height), &self.now, now);
+                std::mem::swap(&mut self.now, &mut self.shown[k]);
+            }
+        }
+    }
+}
+
+/// The sources drawn alone ([`IsoSource`]), and the slot of each one's capture (None while it has none).
+type Alone<'a> = (&'a [IsoSource], &'a Mutex<Vec<Option<usize>>>);
+
 /// The compositor's loop: the encoder's side learns the scene's canvas's format, then gets the canvases of every output
-/// (`outputs`: the scene's own first, then its other formats) every frame until `stop` (the scene on the air; during a
-/// transition, the two scenes mixed, at the same point in every format).
+/// (`outputs`: the scene's own first, then its other formats; then each source of `alone` by itself) every frame until
+/// `stop` (the scene on the air; during a transition, the two scenes mixed, at the same point in every format).
 #[allow(clippy::too_many_arguments)]
 fn compose(
     outputs: &[Output],
+    (isos, iso_slots): Alone<'_>,
     shared: &Mutex<Vec<Arc<Mutex<LayerShared>>>>,
     retired: &Mutex<Retired>,
     program: &Mutex<Arc<Program>>,
@@ -1968,11 +2355,16 @@ fn compose(
     let main = (outputs[0].width, outputs[0].height);
     sink.format(&StreamFormat { width: main.0, height: main.1, fourcc: fourcc::XRGB8888, modifier: None });
     let step = 1_000_000_000 / u64::from(fps.clamp(1, 240));
-    // per output: the canvas handed on, and the two scenes' own during a transition (made on first use)
-    let mut canvases: [[Option<u32>; 3]; 3] = [[None; 3]; 3];
+    // per output: the canvas handed on, and the two scenes' own during a transition (made on first use); a source drawn
+    // alone has one canvas
+    let mut canvases: Vec<[Option<u32>; 3]> = vec![[None; 3]; outputs.len() + isos.len()];
     // what is handed on each tick (an output not drawn keeps id 0)
-    let mut handed = [TextureFrame { id: 0, width: 0, height: 0 }; 3];
+    let mut handed = vec![TextureFrame { id: 0, width: 0, height: 0 }; outputs.len() + isos.len()];
+    // each source drawn alone: its slot this tick, and whether its canvas is wanted
+    let mut iso_at: Vec<Option<usize>> = vec![None; isos.len()];
+    let mut drawn_isos = vec![false; isos.len()];
     let mut scratch = Scratch::new();
+    let mut burn = Burn::new();
     wait_first_frames(program, shared, &mut scratch, stop, FIRST_FRAMES_WAIT_NS);
     let mut next = monotonic_ns();
     while !stop.load(Ordering::Acquire) {
@@ -2000,6 +2392,12 @@ fn compose(
         for (d, o) in drawn_formats.iter_mut().zip(outputs) {
             *d = sink.draws(o.format);
         }
+        for (k, d) in drawn_isos.iter_mut().enumerate() {
+            *d = sink.draws_iso(k);
+        }
+        if !isos.is_empty() {
+            iso_at.copy_from_slice(&lock(iso_slots)[..isos.len()]);
+        }
         sink.tick_begins();
         let Some(gl) = sink.gl() else {
             sink.failed(tr("The scene has no GPU context"));
@@ -2021,6 +2419,8 @@ fn compose(
         let Scratch { slots, used, this_tick, released, masks } = &mut scratch;
         used.clear();
         used.extend(p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i));
+        // (and the sources drawn alone, on the air or not)
+        used.extend(iso_at.iter().zip(&drawn_isos).filter_map(|(at, d)| at.filter(|_| *d)));
         used.sort_unstable();
         used.dedup();
         this_tick.clear();
@@ -2029,10 +2429,13 @@ fn compose(
             let Some(sh) = slots.get(i) else { continue };
             // a picture shown for the first time: uploaded now, once (its texture is then its frame for good); a picture
             // that changed (refreshed by the app) is written into the same texture when its size is the same
-            let (picture, held, media) = {
+            let (picture, words, held, media) = {
                 let mut l = lock(sh);
-                (l.picture.take(), l.bufs[0], l.media.clone())
+                (l.picture.take(), l.words.take(), l.bufs[0], l.media.clone())
             };
+            if let Some(pic) = picture.as_ref() {
+                burn.uploaded(i, words, (pic.width, pic.height));
+            }
             // a media file's newest picture, when it has a new one: written into its texture (the same one while the
             // size stays), and its buffer given back to the player (nothing is allocated per picture)
             if let Some(m) = media {
@@ -2118,7 +2521,9 @@ fn compose(
                         *g = Arc::new(Program { current: incoming.clone(), next: None, generation: p.generation });
                         for (l, i) in p.current.iter() {
                             let still = |(n, k): &(Layer, usize)| k == i && n.blur_strength().is_some();
-                            if l.blur_strength().is_some() && !incoming.iter().any(still) {
+                            // (a source drawn alone blurred keeps it)
+                            let alone = isos.iter().zip(iso_at.iter()).any(|(iso, at)| iso.blur.is_some() && *at == Some(*i));
+                            if l.blur_strength().is_some() && !incoming.iter().any(still) && !alone {
                                 if let Some(seg) = slots.get(*i).and_then(|sh| lock(sh).seg.take()) {
                                     seg.feed_off();
                                 }
@@ -2159,6 +2564,17 @@ fn compose(
             }
             handed[k] = TextureFrame { id: tex[0], width: out.width, height: out.height };
         }
+        // each source alone, from the same frames
+        for (j, iso) in isos.iter().enumerate() {
+            let k = outputs.len() + j;
+            if drawn.is_err() || !drawn_isos[j] {
+                handed[k] = TextureFrame { id: 0, width: main.0, height: main.1 };
+                continue;
+            }
+            let tex = *canvases[k][0].get_or_insert_with(|| gl.create_texture(main.0, main.1));
+            drawn = render_iso(gl, iso, iso_at[j], this_tick, tex, main, &seen);
+            handed[k] = TextureFrame { id: tex, width: main.0, height: main.1 };
+        }
         if let Err(e) = drawn {
             sink.failed(&e);
             return;
@@ -2175,8 +2591,11 @@ fn compose(
                 gl.drop_fence(o);
             }
         }
+        // where the captions' words are now in each canvas, said before the canvases that show them
+        let on_air = p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter()));
+        burn.tell(on_air, |l| l.shown_with(&seen.focused) && !seen.covers.covers(&l.source), outputs, main, sink, now);
         drop(p);
-        sink.canvases(&handed[..outputs.len()], now);
+        sink.canvases(&handed, now);
         frames.fetch_add(1, Ordering::Relaxed);
     }
     if let Some(gl) = sink.gl() {
@@ -2666,6 +3085,275 @@ mod tests {
         }
     }
 
+    /// On the GPU (skipped where there is none): a source alone (its ISO file) is the whole of what it captures, fitted
+    /// with its proportions (an area: its part); covered as the recording covers it, the cover over the whole canvas and
+    /// nothing of its frame (a camera is never covered); nothing at all while it has no frame (lost: never its last
+    /// picture) or, shown only with the focus, while its window does not have it.
+    #[test]
+    fn a_source_alone_is_drawn_whole_covered_or_not_at_all() {
+        let Ok(mut gl) = GlContext::new(None) else {
+            eprintln!("skipped: no GPU context");
+            return;
+        };
+        let covers = crate::privacy::Covers::default();
+        let cover = gl.create_texture(COVER_SIDE, COVER_SIDE);
+        gl.clear(cover, COVER_SIDE, COVER_SIDE, COVER).unwrap();
+        let focused = crate::focus::Focused::default();
+        let seen = Seen { focused: focused.clone(), covers: covers.clone(), cover: Some(cover) };
+        // a 4×4 picture: its left half red, its right half green
+        let rg: Vec<u8> = (0..16).flat_map(|i| if i % 4 < 2 { [255, 0, 0, 255] } else { [0, 255, 0, 255] }).collect();
+        let tex = gl.picture_texture(4, 4, &rg).unwrap();
+        let frames: Vec<TickFrame> = vec![(0, Some(Buf { tex, width: 4, height: 4 }), None), (1, None, None)];
+        let target = gl.create_texture(64, 32);
+        let mut px = Vec::new();
+        // the canvas read back: (red, green, blue) at (x, y)
+        let mut draw = |gl: &mut GlContext, source: Source, only_focused: bool, slot: Option<usize>| {
+            render_iso(gl, &IsoSource::whole(source, only_focused), slot, &frames, target, (64, 32), &seen).unwrap();
+            gl.read_bgra(target, 64, 32, &mut px);
+            let at = |x: usize, y: usize| (px[(y * 64 + x) * 4 + 2], px[(y * 64 + x) * 4 + 1], px[(y * 64 + x) * 4]);
+            (0..32).flat_map(|y| (0..64).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect::<Vec<_>>()
+        };
+        let at = |c: &[(u8, u8, u8)], x: usize, y: usize| c[y * 64 + x];
+        let screen = Source::Monitor { connector: "DP-1".into() };
+        // the square picture fitted: 32×32 in the middle, black beside it
+        let c = draw(&mut gl, screen.clone(), false, Some(0));
+        assert_eq!((at(&c, 20, 16), at(&c, 44, 16), at(&c, 4, 16), at(&c, 60, 16)), ((255, 0, 0), (0, 255, 0), (0, 0, 0), (0, 0, 0)));
+        // an area: its part only (the left half, red), fitted (16×32 in the middle)
+        let area = Source::Area { connector: "DP-1".into(), x: 0, y: 0, width: 2, height: 4 };
+        let c = draw(&mut gl, area.clone(), false, Some(0));
+        assert_eq!((at(&c, 26, 16), at(&c, 34, 16), at(&c, 20, 16)), ((255, 0, 0), (255, 0, 0), (0, 0, 0)), "the area alone");
+        // (its edge blends with the next pixel by less than half, as a layer's crop does: never the rest of the monitor)
+        assert!(c.iter().all(|p| p.1 < p.0 || *p == (0, 0, 0)), "nothing of the rest of the monitor");
+        // covered: the cover over the whole canvas, nothing of the frame; a camera is not a screen
+        covers.set_now(true);
+        for s in [screen.clone(), area, Source::Window { id: 3 }] {
+            let c = draw(&mut gl, s.clone(), false, Some(0));
+            assert!(c.iter().all(|p| p.0 < 20 && p.1 < 20), "{s:?} covered: nothing of it");
+            assert!(c.iter().all(|p| *p == c[0]) && c[0] != (0, 0, 0), "{s:?}: the cover, whole");
+        }
+        let c = draw(&mut gl, Source::Camera { node: "c".into() }, false, Some(0));
+        assert_eq!(at(&c, 20, 16), (255, 0, 0), "a camera as it is");
+        covers.set_now(false);
+        // no frame (lost), no capture, or a window without the focus that shows only with it: black
+        let black = vec![(0, 0, 0); 64 * 32];
+        assert!(draw(&mut gl, screen.clone(), false, Some(1)) == black, "lost: nothing");
+        assert!(draw(&mut gl, screen, false, None) == black, "never captured: nothing");
+        assert!(draw(&mut gl, Source::Window { id: 3 }, true, Some(0)) == black, "without the focus: nothing");
+        focused.set(Some(3));
+        assert_eq!(at(&draw(&mut gl, Source::Window { id: 3 }, true, Some(0)), 20, 16), (255, 0, 0), "with it: the window");
+        assert_eq!(fitted((1080, 1920), (1920, 1080)), Place { x: 656, y: 0, width: 608, height: 1080 });
+        assert_eq!(fitted((1920, 1080), (1920, 1080)), Place { x: 0, y: 0, width: 1920, height: 1080 });
+    }
+
+    /// On the GPU (skipped where there is none): drawn alone, a source never shows what a layer of the recording's scenes
+    /// that shows it hides, for each way a layer hides part of it (its crop, its trim, its shape, its background blur),
+    /// with one layer and with several layers of it hiding by different amounts (in different places, stretched): pixel
+    /// by pixel, what it shows alone is in the part every layer shows and no brighter than where each layer, drawn as the
+    /// recording draws it, shows it; and it is what the most hiding of them leaves (no less). Layers no one cut could
+    /// hide what each hides for (no part shown by all; a shape in a part another layer shows differently; two shapes)
+    /// are refused, with why.
+    #[test]
+    fn a_source_alone_shows_nothing_a_layer_of_it_hides() {
+        use cast_encode::gl::layer_src;
+        let Ok(mut gl) = GlContext::new(None) else {
+            eprintln!("skipped: no GPU context");
+            return;
+        };
+        let seen = Seen { focused: crate::focus::Focused::default(), covers: crate::privacy::Covers::default(), cover: None };
+        // a 32×32 frame whose every pixel says where it is: red 8·x, green 8·y, blue full
+        const S: u32 = 32;
+        let rgba: Vec<u8> = (0..S * S).flat_map(|i| [(i % S * 8) as u8, (i / S * 8) as u8, 255, 255]).collect();
+        let tex = gl.picture_texture(S, S, &rgba).unwrap();
+        let frames: Vec<TickFrame> = vec![(0, Some(Buf { tex, width: S, height: S }), None)];
+        const CANVAS: (u32, u32) = (160, 120);
+        let iso_tex = gl.create_texture(CANVAS.0, CANVAS.1);
+        let screen = Source::Monitor { connector: "DP-1".into() };
+        let mut px = Vec::new();
+        let read = |gl: &GlContext, t: u32, (w, h): (u32, u32), px: &mut Vec<u8>| -> Vec<[u8; 3]> {
+            gl.read_bgra(t, w, h, px);
+            px.chunks(4).map(|p| [p[2], p[1], p[0]]).collect()
+        };
+        let alone_of = |layers: &[Layer]| IsoSource::of(&screen, &layers.iter().collect::<Vec<_>>(), &[Format::Landscape], CANVAS);
+        let mut draw_alone = |gl: &mut GlContext, iso: &IsoSource, frames: &[TickFrame]| {
+            render_iso(gl, iso, Some(0), frames, iso_tex, CANVAS, &seen).unwrap();
+            read(gl, iso_tex, CANVAS, &mut px)
+        };
+        // each layer drawn as the recording draws it, alone on a canvas of its place's size
+        let mut lpx = Vec::new();
+        let mut draw_layer = |gl: &mut GlContext, l: &Layer| {
+            let (w, h) = (l.place.width, l.place.height);
+            let t = gl.create_texture(w, h);
+            gl.clear(t, w, h, [0.0, 0.0, 0.0, 1.0]).unwrap();
+            let crop = layer_crop(&l.source, l.crop).unwrap();
+            gl.draw_layer(tex, S, S, crop, t, w, h, Place { x: 0, y: 0, width: w, height: h }, 1.0, &l.effects()).unwrap();
+            let out = read(gl, t, (w, h), &mut lpx);
+            gl.delete_texture(t);
+            out
+        };
+        let place = |w: u32, h: u32| Place { x: 0, y: 0, width: w, height: h };
+        let layer = |p: Place| Layer::plain(screen.clone(), p);
+        let rect = |x: u32, y: u32, width: u32, height: u32| Rect { x, y, width, height };
+        let trim = |top: u32, right: u32, bottom: u32, left: u32| Some(Trim { top, right, bottom, left });
+        // alone: nothing outside a layer's part, nothing brighter than that layer shows it; something shown
+        let mut check = |gl: &mut GlContext, layers: &[Layer], what: &str| -> Vec<[u8; 3]> {
+            let iso = alone_of(layers).unwrap_or_else(|e| panic!("{what}: refused: {e}"));
+            let alone = draw_alone(gl, &iso, &frames);
+            let drawn: Vec<_> = layers.iter().map(|l| draw_layer(gl, l)).collect();
+            let mut shown = 0;
+            for (k, p) in alone.iter().enumerate() {
+                let b = f32::from(p[2]);
+                if b <= 24.0 {
+                    continue;
+                }
+                shown += 1;
+                // (the frame's point it shows, over black at its alpha)
+                let (u, v) = (f32::from(p[0]) * 255.0 / b / 8.0 + 0.5, f32::from(p[1]) * 255.0 / b / 8.0 + 0.5);
+                for (l, lp) in layers.iter().zip(&drawn) {
+                    let t = l.trim.unwrap_or_default();
+                    let crop = layer_crop(&l.source, l.crop).unwrap();
+                    let [u0, v0, u1, v1] = layer_src(S, S, crop, [t.top, t.right, t.bottom, t.left]).unwrap().map(|c| c * S as f32);
+                    let (x, y) = (k as u32 % CANVAS.0, k as u32 / CANVAS.0);
+                    assert!(
+                        u > u0 - 1.5 && u < u1 + 1.5 && v > v0 - 1.5 && v < v1 + 1.5,
+                        "{what}: ({x}, {y}) shows the frame's ({u:.1}, {v:.1}), out of a layer's part {:?}",
+                        [u0, v0, u1, v1]
+                    );
+                    // as bright as that layer shows it there at most (its nearest pixels)
+                    let (w, h) = (l.place.width as i32, l.place.height as i32);
+                    let lx = ((u - u0) / (u1 - u0) * w as f32) as i32;
+                    let ly = ((v - v0) / (v1 - v0) * h as f32) as i32;
+                    let near = (-1..=1)
+                        .flat_map(|dy| (-1..=1).map(move |dx| (dx, dy)))
+                        .map(|(dx, dy)| lp[((ly + dy).clamp(0, h - 1) * w + (lx + dx).clamp(0, w - 1)) as usize][2])
+                        .max()
+                        .unwrap();
+                    assert!(p[2] <= near.saturating_add(24), "{what}: ({x}, {y}) is {} bright, a layer shows it {near} at most", p[2]);
+                }
+            }
+            assert!(shown > 100, "{what}: something of it is shown ({shown} pixels)");
+            alone
+        };
+        let whole = place(64, 64);
+        // its crop: one layer's part; several layers' parts, only where all meet (as one layer of that part draws it)
+        check(&mut gl, &[Layer { crop: Some(rect(4, 6, 20, 16)), ..layer(whole) }], "a crop");
+        let two = check(
+            &mut gl,
+            &[
+                Layer { crop: Some(rect(4, 6, 20, 16)), ..layer(whole) },
+                Layer { crop: Some(rect(10, 2, 20, 26)), ..layer(place(40, 30)) },
+                layer(whole),
+            ],
+            "crops of several layers",
+        );
+        assert_eq!(
+            two,
+            check(&mut gl, &[Layer { crop: Some(rect(10, 6, 14, 16)), ..layer(whole) }], "where they meet"),
+            "only where all of them meet"
+        );
+        // its trim: each side as much as the layer that trims it most
+        check(&mut gl, &[Layer { trim: trim(2, 4, 6, 8), ..layer(whole) }], "a trim");
+        let trims = check(
+            &mut gl,
+            &[Layer { trim: trim(2, 9, 0, 3), ..layer(whole) }, Layer { trim: trim(7, 1, 5, 0), ..layer(place(30, 50)) }],
+            "trims of several layers",
+        );
+        assert_eq!(trims, check(&mut gl, &[Layer { trim: trim(7, 9, 5, 3), ..layer(whole) }], "the most of each side"));
+        // a crop with a trim, against another crop
+        check(
+            &mut gl,
+            &[
+                Layer { crop: Some(rect(2, 2, 26, 26)), trim: trim(3, 0, 0, 5), ..layer(whole) },
+                Layer { crop: Some(rect(0, 8, 32, 20)), ..layer(whole) },
+            ],
+            "a trimmed crop and a crop",
+        );
+        // an area of the monitor: its part, then the layer's crop inside it
+        let area = Source::Area { connector: "DP-1".into(), x: 4, y: 4, width: 24, height: 20 };
+        let iso =
+            IsoSource::of(&area, &[&Layer { crop: Some(rect(2, 2, 30, 30)), ..Layer::plain(area.clone(), whole) }], &[Format::Landscape], CANVAS)
+                .unwrap();
+        assert_eq!(iso.shown(S, S), Some(rect(6, 6, 22, 18)), "the area's part, cut by the layer's crop");
+        // its shape: a rounded rectangle, an ellipse, a fade; one layer, and several of different sizes (as cut on a
+        // bigger, a smaller, a stretched place), each of them hiding most somewhere
+        let masked = |m: Mask, p: Place| Layer { mask: Some(m), ..layer(p) };
+        for (m, n) in [
+            (Mask::Rect { radius: 12.0, feather: 3.0 }, Mask::Rect { radius: 4.0, feather: 9.0 }),
+            (Mask::Ellipse { feather: 2.0 }, Mask::Ellipse { feather: 10.0 }),
+            (Mask::Gradient { angle: 0.0, feather: 20.0 }, Mask::Gradient { angle: 0.0, feather: 6.0 }),
+            (Mask::Gradient { angle: 90.0, feather: 0.0 }, Mask::Gradient { angle: 90.0, feather: 30.0 }),
+        ] {
+            check(&mut gl, &[masked(m, whole)], &format!("{m:?}"));
+            check(&mut gl, &[masked(m, place(30, 30)), masked(n, place(90, 40)), layer(whole)], &format!("{m:?} and {n:?}"));
+            // the same part cut by the same shape, or whole: drawn alone as cut
+            let crop = Some(rect(3, 5, 22, 18));
+            check(
+                &mut gl,
+                &[Layer { crop, ..masked(m, place(44, 20)) }, Layer { crop, ..masked(n, place(20, 40)) }, Layer { crop, ..layer(whole) }],
+                &format!("{m:?} and {n:?} of one part"),
+            );
+        }
+        // its background blurred (here no person is found: all of it is background), as much as the most blurred one:
+        // a 256×256 frame of 8-pixel squares, black and white, whose squares a blur turns grey (the more, the stronger)
+        const Q: u32 = 256;
+        let squares: Vec<u8> = (0..Q * Q).flat_map(|i| if (i % Q / 8 + i / Q / 8).is_multiple_of(2) { [255; 4] } else { [0, 0, 0, 255] }).collect();
+        let squares = gl.picture_texture(Q, Q, &squares).unwrap();
+        let checked = vec![(0, Some(Buf { tex: squares, width: Q, height: Q }), None)];
+        let blurred = |strength: f32, p: Place| Layer { background_blur: Some(BackgroundBlur { on: true, strength }), ..layer(p) };
+        // (how far it is from black or white on the whole: 0 sharp, more the more it is blurred)
+        let grey =
+            |c: &[[u8; 3]]| c.iter().skip((62 * CANVAS.0) as usize).take(CANVAS.0 as usize).map(|p| u32::from(p[0].min(255 - p[0]))).sum::<u32>();
+        let sharp = draw_alone(&mut gl, &alone_of(&[layer(whole)]).unwrap(), &checked);
+        let soft = draw_alone(&mut gl, &alone_of(&[blurred(0.2, whole)]).unwrap(), &checked);
+        let strong = draw_alone(&mut gl, &alone_of(&[blurred(0.9, whole)]).unwrap(), &checked);
+        assert!(
+            grey(&sharp) < grey(&soft) && grey(&soft) < grey(&strong),
+            "blurred, as strongly as asked: {} {} {}",
+            grey(&sharp),
+            grey(&soft),
+            grey(&strong)
+        );
+        let both = alone_of(&[blurred(0.2, whole), layer(whole), blurred(0.9, place(20, 20))]).unwrap();
+        assert_eq!(both.blur, Some(0.9));
+        assert!(draw_alone(&mut gl, &both, &checked) == strong, "as blurred as the most blurred layer");
+        // with the person found (the left half): the right half blurred, the person sharp
+        let person = gl.create_mask_texture(SAMPLE_W, SAMPLE_H);
+        let half: Vec<u8> = (0..SAMPLE_W * SAMPLE_H).map(|i| if i % SAMPLE_W < SAMPLE_W / 2 { 255 } else { 0 }).collect();
+        gl.upload_mask(person, SAMPLE_W, SAMPLE_H, &half).unwrap();
+        let with_person = draw_alone(&mut gl, &both, &[(0, Some(Buf { tex: squares, width: Q, height: Q }), Some(person))]);
+        let near = |a: &[[u8; 3]], b: &[[u8; 3]], x: u32, y: u32| {
+            let k = (y * CANVAS.0 + x) as usize;
+            a[k].iter().zip(&b[k]).all(|(p, q)| p.abs_diff(*q) <= 3)
+        };
+        assert!(near(&with_person, &sharp, 52, 62) && !near(&with_person, &strong, 52, 62), "the person sharp");
+        assert!(near(&with_person, &strong, 110, 62) && !near(&with_person, &sharp, 110, 62), "the background blurred");
+        // refused, with why: no part shown by all; a shape in a part another layer shows differently; two shapes
+        let no_part = "no part of it is shown by every layer that shows it";
+        let shapes = "its layers cut it to different shapes, or to a shape in a part of it another layer shows differently: drawn alone, no one shape hides what each hides";
+        let ellipse = Mask::Ellipse { feather: 0.0 };
+        for (layers, why) in [
+            (vec![Layer { crop: Some(rect(0, 0, 10, 10)), ..layer(whole) }, Layer { crop: Some(rect(12, 0, 10, 10)), ..layer(whole) }], no_part),
+            (
+                vec![Layer { crop: Some(rect(0, 0, 10, 10)), ..masked(ellipse, whole) }, Layer { crop: Some(rect(4, 0, 10, 10)), ..layer(whole) }],
+                shapes,
+            ),
+            (vec![masked(ellipse, whole), Layer { trim: trim(1, 0, 0, 0), ..layer(whole) }], shapes),
+            (vec![masked(ellipse, whole), masked(Mask::Rect { radius: 3.0, feather: 0.0 }, whole)], shapes),
+            (vec![masked(Mask::Gradient { angle: 0.0, feather: 0.0 }, whole), masked(Mask::Gradient { angle: 90.0, feather: 0.0 }, whole)], shapes),
+            // (a slanted fade over a stretched place goes another way over the frame)
+            (
+                vec![
+                    masked(Mask::Gradient { angle: 45.0, feather: 0.0 }, whole),
+                    masked(Mask::Gradient { angle: 45.0, feather: 0.0 }, place(90, 30)),
+                ],
+                shapes,
+            ),
+        ] {
+            assert_eq!(alone_of(&layers).map(|_| ()), Err(why), "{layers:?}");
+        }
+        gl.delete_texture(person);
+        gl.delete_texture(squares);
+    }
+
     /// On the GPU (skipped where there is none), with no screen at all: two pictures read from their files and composed,
     /// the half-transparent one over the opaque one, then a scene without the second (its texture let go), and a bad
     /// file refused with its reason.
@@ -2830,6 +3518,65 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// On the GPU (skipped where there is none), with no screen at all: each source alone (its ISO file) is drawn every
+    /// tick after the formats, from the same frames, whether a scene on the air shows it or only a kept one does, the
+    /// whole of it fitted (never as a layer places it); the formats are drawn as without them, and every source is read
+    /// once.
+    #[test]
+    fn each_source_alone_is_drawn_every_tick_on_the_air_or_not() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-alone", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, rgba: [u8; 4]| {
+            let p = dir.join(name);
+            std::fs::write(&p, cast_core::picture::encode(4, 4, &rgba.repeat(16))).unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            p
+        };
+        let (red, blue) = (write("red.kci", [255, 0, 0, 255]), write("blue.kci", [0, 0, 255, 255]));
+        let r = |x, y, w, h| Rect { x, y, width: w, height: h };
+        // the red one on the air, in the left half; the blue one only in a scene it may switch to
+        let on_air = Scene { width: 64, height: 32, layers: vec![Layer::plain(Source::Image { path: red.clone() }, r(0, 0, 32, 32))] };
+        let kept = Scene { width: 64, height: 32, layers: vec![Layer::plain(Source::Image { path: blue.clone() }, r(0, 0, 8, 8))] };
+        let alone = |p: &std::path::Path| IsoSource::whole(Source::Image { path: p.to_path_buf() }, false);
+        let out: Arc<Mutex<Vec<Canvas>>> = Arc::default();
+        let ticks = Arc::new(AtomicU64::new(0));
+        let (o2, t2) = (out.clone(), ticks.clone());
+        let formats = Format::Landscape.bit() | Format::Vertical.bit();
+        let isos = vec![alone(&blue), alone(&red)];
+        let mut capture =
+            match SceneCapture::start_outputs(on_air, formats, isos, None, Approved::default(), 0, 30, LostSources::default(), move |gl| {
+                Ok(Box::new(ReadBackAll { gl, out: o2, ticks: t2 }) as Box<dyn SceneSink>)
+            }) {
+                Ok(c) => c,
+                Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                    eprintln!("no GPU here ({e}): skipped");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            };
+        capture.keep([&kept]);
+        let since = ticks.load(Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        while ticks.load(Ordering::Relaxed) < since + 3 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let canvases = lock(&out).clone();
+        // (red, blue) at a point of a canvas
+        let px = |c: &Canvas, x: u32, y: u32| {
+            let i = ((y * c.0 + x) * 4) as usize;
+            (c.2[i + 2], c.2[i])
+        };
+        assert_eq!(canvases.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(), [(64, 32), (1080, 1920), (64, 32), (64, 32)], "formats, then each alone");
+        assert_eq!((px(&canvases[0], 8, 16), px(&canvases[0], 48, 16)), ((255, 0), (0, 0)), "16:9: the scene as it is");
+        let (blue_alone, red_alone) = (&canvases[2], &canvases[3]);
+        assert_eq!((px(blue_alone, 32, 16), px(blue_alone, 4, 16)), ((0, 255), (0, 0)), "the kept scene's source alone, fitted");
+        assert_eq!((px(red_alone, 20, 2), px(red_alone, 44, 30), px(red_alone, 60, 16)), ((255, 0), (255, 0), (0, 0)), "the whole of it");
+        assert_eq!(capture.slots.len(), 2, "each source read once");
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// At most [`MAX_LAYERS`] drawn in each format: a layer drawn in one format only (the captions' picture of that
     /// format) counts there alone.
     #[test]
@@ -2942,6 +3689,130 @@ mod tests {
         capture.switch(&Scene { width: 64, height: 32, layers: vec![layer_of(&tall_pic)] }, Transition::Cut).unwrap();
         capture.prune();
         assert_eq!(capture.refresh_picture(&wide_again), Ok(0));
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The compositor's side of a test of the captions burned in: every canvas read back, and each change of where the
+    /// captions' words are, with the tick it came in.
+    /// Each change of where the captions' words are: the format, its canvas, the boxes, the tick it came in.
+    type Noted = Arc<Mutex<Vec<(Format, (u32, u32), Vec<cast_core::burned::Boxed>, u64)>>>;
+
+    struct Noting {
+        all: ReadBackAll,
+        burned: Noted,
+    }
+
+    impl VideoSink for Noting {
+        fn format(&mut self, _f: &StreamFormat) {}
+        fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) -> Option<u64> {
+            None
+        }
+    }
+
+    impl SceneSink for Noting {
+        fn gl(&mut self) -> Option<&mut GlContext> {
+            Some(&mut self.all.gl)
+        }
+
+        fn canvases(&mut self, canvases: &[TextureFrame], now_ns: u64) {
+            self.all.canvases(canvases, now_ns);
+        }
+
+        fn burned(&mut self, format: Format, canvas: (u32, u32), boxes: &[cast_core::burned::Boxed], now_ns: u64) {
+            lock(&self.burned).push((format, canvas, boxes.to_vec(), now_ns));
+        }
+    }
+
+    /// On the GPU (skipped where there is none): where the captions' words are drawn in each format's canvas is said at
+    /// each change, the box of exactly the pixels they cover there (read back from the canvas), from the very canvas that
+    /// shows them; their place cleared, that nothing is there.
+    #[test]
+    fn the_captions_words_are_told_where_each_canvas_shows_them() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-burned", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // a 64 × 16 captions picture, its words white from (8, 4) to (40, 12)
+        let write = |name: &str, words: bool| {
+            let (p, tmp) = (dir.join(name), dir.join("tmp.kci"));
+            let mut rgba = vec![0u8; 64 * 16 * 4];
+            for y in 4..12 {
+                for x in 8..40 {
+                    rgba[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].copy_from_slice(&[255, 255, 255, if words { 255 } else { 0 }]);
+                }
+            }
+            let spoken = words.then_some(cast_core::clock::Spoken { from_ns: 1, to_ns: 2 });
+            let mut bytes = cast_core::picture::captions_header(64, 16, spoken);
+            bytes.extend_from_slice(&rgba);
+            std::fs::write(&tmp, bytes).unwrap();
+            std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            std::fs::rename(&tmp, &p).unwrap();
+            p
+        };
+        let (wide_pic, tall_pic) = (write("wide.kcc", false), write("tall.kcc", false));
+        // the 16:9 one across the canvas's lower half, the 9:16 one in its own place, 15 times as big
+        let wide = Layer {
+            formats: vec![Format::Landscape],
+            ..Layer::plain(Source::Image { path: wide_pic.clone() }, Rect { x: 0, y: 16, width: 64, height: 16 })
+        };
+        let tall = Layer {
+            formats: vec![Format::Vertical],
+            places: FormatPlaces { vertical: Some(Rect { x: 60, y: 1500, width: 960, height: 240 }.into()), square: None },
+            ..Layer::plain(Source::Image { path: tall_pic.clone() }, Rect { x: 0, y: 0, width: 64, height: 32 })
+        };
+        let out: Arc<Mutex<Vec<Canvas>>> = Arc::default();
+        let ticks = Arc::new(AtomicU64::new(0));
+        let burned: Noted = Arc::default();
+        let (o2, t2, b2) = (out.clone(), ticks.clone(), burned.clone());
+        let formats = Format::Landscape.bit() | Format::Vertical.bit();
+        let scene = Scene { width: 64, height: 32, layers: vec![wide, tall] };
+        let mut capture = match SceneCapture::start_formats(scene, formats, None, Approved::default(), 0, 30, LostSources::default(), move |gl| {
+            Ok(Box::new(Noting { all: ReadBackAll { gl, out: o2, ticks: t2 }, burned: b2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        capture.set_speech(Speech::Here);
+        let after = |since: u64| {
+            let t = std::time::Instant::now();
+            while ticks.load(Ordering::Relaxed) < since + 2 && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            lock(&out).clone()
+        };
+        after(0);
+        assert!(lock(&burned).is_empty(), "no words yet: nothing to say");
+        // the words in both
+        write("wide.kcc", true);
+        write("tall.kcc", true);
+        assert_eq!(capture.refresh_picture(&wide_pic), Ok(1));
+        assert_eq!(capture.refresh_picture(&tall_pic), Ok(1));
+        let c = after(ticks.load(Ordering::Relaxed));
+        let told: Vec<_> = lock(&burned).iter().map(|(f, size, b, _)| (*f, *size, b.clone())).collect();
+        assert_eq!(told, [(Format::Landscape, (64, 32), vec![[8, 20, 32, 8]]), (Format::Vertical, (1080, 1920), vec![[180, 1560, 480, 120]])]);
+        // exactly the pixels the words cover on the canvases
+        let lit = |c: &Canvas| {
+            let on: Vec<(u32, u32)> =
+                (0..c.1).flat_map(|y| (0..c.0).map(move |x| (x, y))).filter(|&(x, y)| c.2[((y * c.0 + x) * 4) as usize] > 128).collect();
+            let (x0, y0) = (on.iter().map(|p| p.0).min().unwrap(), on.iter().map(|p| p.1).min().unwrap());
+            let (x1, y1) = (on.iter().map(|p| p.0).max().unwrap(), on.iter().map(|p| p.1).max().unwrap());
+            [x0 as i32, y0 as i32, (x1 + 1 - x0) as i32, (y1 + 1 - y0) as i32]
+        };
+        assert_eq!(lit(&c[0]), [8, 20, 32, 8]);
+        assert_eq!(lit(&c[1]), [180, 1560, 480, 120]);
+        // a tick with no change says nothing again; the 16:9 one cleared: nothing there from then on
+        let n = lock(&burned).len();
+        after(ticks.load(Ordering::Relaxed));
+        assert_eq!(lock(&burned).len(), n);
+        capture.read_picture(&wide_pic).unwrap().unwrap().places[0].clear();
+        after(ticks.load(Ordering::Relaxed));
+        let last = lock(&burned).last().cloned().unwrap();
+        assert_eq!((last.0, last.2), (Format::Landscape, vec![]));
+        assert_eq!(lock(&burned).len(), n + 1, "the 9:16 one did not change");
         capture.stop();
         std::fs::remove_dir_all(&dir).unwrap();
     }

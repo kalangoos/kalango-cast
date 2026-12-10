@@ -108,6 +108,9 @@ pub struct OutputStatus {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// A source recorded alone (video ISO): its name ("tela DP-1"); its file has no sound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// A lock that a panicking thread left poisoned still gives its data: a capture thread's panic must not hide the
@@ -199,6 +202,11 @@ pub struct Status {
     pub background_blur: Vec<crate::scene::BlurStatus>,
     /// Each file the recording writes: the main one, then each other format's (9:16, 1:1) with its own numbers.
     pub outputs: Vec<OutputStatus>,
+    /// With ISO on, each source of a scene recording recorded alone in a file of its own (its picture), with its numbers;
+    /// and why none is, when the scenes have too many.
+    pub iso_video: Vec<OutputStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iso_video_error: Option<String>,
 }
 
 /// What comes from a recording's microphone.

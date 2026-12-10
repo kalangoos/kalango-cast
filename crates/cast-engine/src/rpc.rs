@@ -3384,11 +3384,17 @@ fn source_text(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) ->
 /// records).
 fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) -> Facts {
     let source = source_text(o, window, found);
-    // each sound also in a file of its own: more files with the person's sound
-    let iso_audio = match (o.iso_audio, o.overwrite) {
-        (false, _) => String::new(),
-        (true, true) => tr("one per sound, next to the file (replacing the ones of the same name)").to_string(),
-        (true, false) => tr("one per sound, next to the file").to_string(),
+    // each sound also in a file of its own, and each video source of a scene: more files with the person's sound and
+    // pictures
+    let pictures = o.video_isos().0.len();
+    let iso_audio = match (o.iso_audio, o.overwrite, pictures) {
+        (false, ..) => String::new(),
+        (true, true, 0) => tr("one per sound, next to the file (replacing the ones of the same name)").to_string(),
+        (true, false, 0) => tr("one per sound, next to the file").to_string(),
+        (true, true, n) => {
+            trf("one per sound and one per video source ({n}), next to the file (replacing the ones of the same name)", &[("n", n.to_string())])
+        }
+        (true, false, n) => trf("one per sound and one per video source ({n}), next to the file", &[("n", n.to_string())]),
     };
     // the last seconds kept in memory: they can become a clip without another approval
     let replay = if o.replay_s > 0 {
@@ -3486,6 +3492,19 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool, 
     }
     if !iso_audio.is_empty() {
         facts.push((tr("ISO sound files"), iso_audio));
+    }
+    // each video source of the scenes alone in a file of its own: said whole, each with its file (and why one is not,
+    // or none is)
+    let (alone, why_not) = o.video_isos();
+    let list = alone
+        .iter()
+        .map(|(_, name, p)| {
+            trf("{format} in {file}", &[("format", name.clone()), ("file", quote(&p.file_name().unwrap_or_default().to_string_lossy()))])
+        })
+        .chain(why_not)
+        .collect::<Vec<_>>();
+    if !list.is_empty() {
+        facts.push((tr("Each source in its own file (ISO)"), list.join("; ")));
     }
     if !replay.is_empty() {
         facts.push((tr("Replay buffer"), replay));
@@ -8340,6 +8359,21 @@ mod tests {
         let paths = o.iso_paths(&["Microphone".into(), "Desktop".into()]);
         assert_eq!(paths.len(), 2);
         assert!(paths[0].to_string_lossy().ends_with(" · ISO microphone.mp4"), "{paths:?}");
+        // a scene's: each video source in a file of its own too, said with how many and each file
+        assert!(!describe(&o).contains(tr("Each source in its own file (ISO)")), "one source: the recording is it");
+        let r = cast_core::Rect { x: 0, y: 0, width: 640, height: 360 };
+        let layers =
+            [Source::Monitor { connector: "DP-1".into() }, Source::Camera { node: "c".into() }].map(|s| crate::scene::Layer::plain(s, r)).to_vec();
+        o.scene = Some(crate::scene::Scene { width: 1920, height: 1080, layers });
+        let text = describe(&o);
+        assert!(text.contains(&trf("one per sound and one per video source ({n}), next to the file", &[("n", "2".into())])), "{text}");
+        let files = text.lines().find(|l| l.starts_with(tr("Each source in its own file (ISO)"))).unwrap_or_else(|| panic!("{text}"));
+        for (_, name, p) in o.video_isos().0 {
+            let file = quote(&p.file_name().unwrap().to_string_lossy());
+            assert!(files.contains(&trf("{format} in {file}", &[("format", name), ("file", file)])), "{files}");
+        }
+        o.iso_audio = false;
+        assert!(!describe(&o).contains(tr("Each source in its own file (ISO)")), "ISO off: none");
     }
 
     #[test]

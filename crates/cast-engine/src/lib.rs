@@ -11,6 +11,7 @@
 
 pub mod bandwidth;
 pub mod blur;
+mod burned;
 pub mod focus;
 pub mod governor;
 pub mod grants;

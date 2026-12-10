@@ -355,7 +355,8 @@ pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// The files of the recording `main` in its folder: what its name is followed by in each (".mp4", ".vtt", ".en.vtt",
-/// ".mp4.marcadores.json", " · 9x16.mp4"…). Never another recording's ("aula 1.mp4" is not "aula"'s).
+/// ".mp4.marcadores.json", ".mp4.legendas-na-imagem.json", " · 9x16.mp4"…). Never another recording's ("aula 1.mp4" is not
+/// "aula"'s).
 fn family(main: &Path) -> std::io::Result<Vec<String>> {
     let (Some(dir), Some(stem)) = (main.parent(), main.file_stem().and_then(|s| s.to_str())) else { return Ok(Vec::new()) };
     let mut out = Vec::new();
@@ -366,7 +367,8 @@ fn family(main: &Path) -> std::io::Result<Vec<String>> {
         let language = |r: &str| {
             r.strip_suffix(".vtt").and_then(|l| l.strip_prefix('.')).is_some_and(|l| l.len() == 2 && l.chars().all(|c| c.is_ascii_lowercase()))
         };
-        let own = matches!(rest, ".mp4" | ".vtt" | ".mp4.marcadores.json") || language(rest) || rest.starts_with(" · ");
+        let own =
+            matches!(rest, ".mp4" | ".vtt" | ".mp4.marcadores.json" | ".mp4.legendas-na-imagem.json") || language(rest) || rest.starts_with(" · ");
         if own && e.file_type()?.is_file() {
             out.push(rest.to_string());
         }
@@ -617,7 +619,15 @@ mod tests {
         let d = cast_core::testing::path("cast-recap-rename");
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let mine = ["aula.mp4", "aula.vtt", "aula.en.vtt", "aula.mp4.marcadores.json", "aula · 9x16.mp4", "aula · 9x16.mp4.marcadores.json"];
+        let mine = [
+            "aula.mp4",
+            "aula.vtt",
+            "aula.en.vtt",
+            "aula.mp4.marcadores.json",
+            "aula.mp4.legendas-na-imagem.json",
+            "aula · 9x16.mp4",
+            "aula · 9x16.mp4.marcadores.json",
+        ];
         let others = ["aula 2.mp4", "aula.notas.txt", "aula.b.mp4", "aulas.mp4", "x.mp4"];
         for n in mine.iter().chain(&others) {
             std::fs::write(d.join(n), n).unwrap();
