@@ -1894,6 +1894,8 @@ impl Editor {
             Some(c) => {
                 let x = f64::from(c.width()) - 14.0;
                 let y = f64::from(c.height());
+                // (centred under the "+", at the column's right end)
+                pop.as_ref().set_halign(gtk::Align::Center);
                 popup_at(pop, &c, x, y);
             }
             None => popup_at(pop, &self.w.name, 40.0, 16.0),
@@ -2220,6 +2222,11 @@ fn popup_at(pop: &impl IsA<gtk::Popover>, w: &impl IsA<gtk::Widget>, x: f64, y: 
     let pop: gtk::Popover = pop.as_ref().clone();
     pop.set_parent(w);
     pop.set_has_arrow(false);
+    // as a menu at the pointer: from the point to the right (centred on it, a menu at the layers' column stood out over
+    // the rail), unless its caller placed it
+    if pop.halign() == gtk::Align::Fill {
+        pop.set_halign(gtk::Align::Start);
+    }
     pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
     pop.connect_closed(|p| {
         let p = p.clone();

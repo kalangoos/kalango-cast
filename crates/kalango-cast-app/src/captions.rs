@@ -3765,7 +3765,8 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
     more_box.set_margin_bottom(8);
     more_box.set_margin_start(8);
     more_box.set_margin_end(8);
-    let more_pop = gtk::Popover::new();
+    // (from the chip's left edge to the right: the chip wraps to the page's left on narrow windows)
+    let more_pop = gtk::Popover::builder().halign(gtk::Align::Start).build();
     more_pop.set_child(Some(&more_box));
     // (a label of its own: the button's own label comes with an arrow the design does not have)
     let more = gtk::MenuButton::builder().child(&label("+", &[])).css_classes(["cap-chip"]).popover(&more_pop).build();

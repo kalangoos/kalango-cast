@@ -324,7 +324,8 @@ pub fn permission() -> gtk::Box {
     let marked = gtk::MenuButton::builder().css_classes(["flat", "private-marked"]).halign(gtk::Align::Start).build();
     let marked_text = label("", &["t11", "accent-fg"]);
     marked.set_child(Some(&marked_text));
-    let pop = gtk::Popover::new();
+    // (from the button's left edge to the right: centred on it, at the page's left, the list stood out over the rail)
+    let pop = gtk::Popover::builder().halign(gtk::Align::Start).build();
     marked.set_popover(Some(&pop));
     root.append(&marked);
     let why = wrap(

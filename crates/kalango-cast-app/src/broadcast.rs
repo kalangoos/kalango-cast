@@ -839,13 +839,16 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
         });
         *add_row.borrow_mut() = Some(f);
     }
-    // the menu of platforms
+    // the menu of platforms: a menu as the app's others, opening from the button's left edge to the right (centred on
+    // the button at the page's left, it stood out past the page, over the rail, and was cut on the left where the
+    // screen or the window ends there)
     {
-        let pop = gtk::Popover::new();
+        let pop = gtk::Popover::builder().halign(gtk::Align::Start).css_classes(["app-menu"]).build();
         let items = vbox(2);
         for (name, url) in PRESETS {
-            let b =
-                gtk::Button::builder().label(if name == "RTMP" { tr("Another server (RTMP or RTMPS)") } else { name }).css_classes(["flat"]).build();
+            let text = label(if name == "RTMP" { tr("Another server (RTMP or RTMPS)") } else { name }, &["t12"]);
+            text.set_xalign(0.0);
+            let b = gtk::Button::builder().child(&text).css_classes(["flat", "app-menu-item"]).build();
             let (add_row, pop, save) = (add_row.clone(), pop.clone(), save.clone());
             b.connect_clicked(move |_| {
                 pop.popdown();
@@ -861,7 +864,13 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
             });
             items.append(&b);
         }
-        items.append(&wrap(tr("Kick, Instagram and others: copy the server address from the platform's dashboard."), &["t11", "muted"]));
+        let others = wrap(tr("Kick, Instagram and others: copy the server address from the platform's dashboard."), &["t11", "muted"]);
+        // (lined up with the items' text)
+        others.set_margin_start(12);
+        others.set_margin_end(12);
+        others.set_margin_top(4);
+        others.set_margin_bottom(4);
+        items.append(&others);
         pop.set_child(Some(&items));
         add.set_popover(Some(&pop));
     }
