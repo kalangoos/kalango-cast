@@ -636,7 +636,7 @@ fn toolbar_fit(w: i32) -> (i32, bool) {
 pub(crate) fn live_badge_text(v: &serde_json::Value) -> String {
     use crate::broadcast::Air;
     match Air::of(v) {
-        Air::OnAir => tr("On air"),
+        Air::Live => tr("On air"),
         Air::Reconnecting => tr("Reconnecting…"),
         Air::Connecting => tr("Connecting…"),
         Air::Off => tr("Off"),

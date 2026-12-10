@@ -194,7 +194,7 @@ fn call(method: &'static str, timeout: Duration) -> Result<Value, String> {
 /// air" with nothing on the air: round of the screens, the page said it while its only destination connected).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Air {
-    OnAir,
+    Live,
     Reconnecting,
     Connecting,
     Off,
@@ -204,7 +204,7 @@ impl Air {
     pub fn of(v: &Value) -> Air {
         let states: Vec<&str> = v["live"].as_array().map(|a| a.iter().filter_map(|d| d["state"].as_str()).collect()).unwrap_or_default();
         if states.contains(&"live") {
-            Air::OnAir
+            Air::Live
         } else if states.contains(&"reconnecting") {
             Air::Reconnecting
         } else if states.contains(&"connecting") {
@@ -217,7 +217,7 @@ impl Air {
     /// The page's chip.
     fn chip(self) -> &'static str {
         match self {
-            Air::OnAir => tr("On air"),
+            Air::Live => tr("On air"),
             Air::Reconnecting => tr("Reconnecting…"),
             Air::Connecting => tr("Connecting…"),
             Air::Off => tr("Off the air"),
@@ -227,7 +227,7 @@ impl Air {
     /// The page's line while the live is on (and the window's banner, when it was started from another page).
     fn note(self) -> Option<&'static str> {
         match self {
-            Air::OnAir => Some(tr("On the air with the recording. Ending the recording ends the live.")),
+            Air::Live => Some(tr("On the air with the recording. Ending the recording ends the live.")),
             Air::Reconnecting => Some(tr("Reconnecting to the destinations. Ending the recording ends the live.")),
             Air::Connecting => Some(tr("Connecting to the destinations. Ending the recording ends the live.")),
             Air::Off => None,
@@ -238,7 +238,7 @@ impl Air {
 /// Whether the page's line says how the live stands (it follows the live then), not something else (an error, why it
 /// ended) that stays.
 fn is_air_note(text: &str) -> bool {
-    text == tr("Going live…") || [Air::OnAir, Air::Reconnecting, Air::Connecting].iter().any(|a| a.note() == Some(text))
+    text == tr("Going live…") || [Air::Live, Air::Reconnecting, Air::Connecting].iter().any(|a| a.note() == Some(text))
 }
 
 /// Whether a `live.status` answer has a destination still on (connecting, live or reconnecting).
@@ -949,7 +949,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
             if live_on.get() {
                 let air = Air::of(v);
                 chip.set_label(if air == Air::Off { Air::Connecting.chip() } else { air.chip() });
-                if air == Air::OnAir {
+                if air == Air::Live {
                     chip.add_css_class("live");
                 } else {
                     chip.remove_css_class("live");
@@ -1246,17 +1246,17 @@ mod tests {
             (&["connecting"][..], Air::Connecting, tr("Connecting…")),
             (&["reconnecting"][..], Air::Reconnecting, tr("Reconnecting…")),
             (&["connecting", "reconnecting"][..], Air::Reconnecting, tr("Reconnecting…")),
-            (&["reconnecting", "live"][..], Air::OnAir, tr("On air")),
-            (&["stopped", "live"][..], Air::OnAir, tr("On air")),
+            (&["reconnecting", "live"][..], Air::Live, tr("On air")),
+            (&["stopped", "live"][..], Air::Live, tr("On air")),
             (&["stopped"][..], Air::Off, tr("Off the air")),
             (&[][..], Air::Off, tr("Off the air")),
         ] {
             assert_eq!(of(states), air, "{states:?}");
             assert_eq!(air.chip(), chip, "{states:?}");
-            assert_eq!(air.note() == Some(on_air), air == Air::OnAir, "{states:?}: {:?}", air.note());
+            assert_eq!(air.note() == Some(on_air), air == Air::Live, "{states:?}: {:?}", air.note());
             // the Studio's block follows the same rule
             let block = crate::studio::live_badge_text(&json!({"live": states.iter().map(|s| json!({"state": s})).collect::<Vec<_>>()}));
-            assert_eq!(block == tr("On air"), air == Air::OnAir, "{states:?}: {block}");
+            assert_eq!(block == tr("On air"), air == Air::Live, "{states:?}: {block}");
         }
         assert!(is_air_note(tr("Going live…")) && is_air_note(on_air) && is_air_note(Air::Connecting.note().unwrap()));
         assert!(!is_air_note("") && !is_air_note(tr("Start a recording first: the live goes out with it.")), "an error stays");
