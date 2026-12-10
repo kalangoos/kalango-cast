@@ -103,8 +103,10 @@ fn when(secs: i64) -> String {
     glib::DateTime::from_unix_local(secs).ok().and_then(|d| d.format("%d/%m %H:%M").ok()).map(|s| s.to_string()).unwrap_or_default()
 }
 
-/// What a file of the list is, said under its name (a highlight cut from a recording was "recording · MP4"): a
-/// recording, one of its other formats, an ISO track, or a clip cut from a recording that is in the list.
+/// What a file of the list is, said under its name (a highlight cut from a recording was "recording · MP4"; a project's
+/// sound track and an ISO picture were "highlight" and "ISO sound track"): a recording, one of its other formats, an
+/// ISO file (a sound or a source's picture), a sound track copied for its project, or a clip cut from a recording that
+/// is in the list.
 fn row_kind(path: &Path, all: &[Recording]) -> &'static str {
     let stem = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for f in cast_core::Format::ALL {
@@ -116,8 +118,12 @@ fn row_kind(path: &Path, all: &[Recording]) -> &'static str {
             };
         }
     }
+    // (its name does not say whether it is a sound or a picture: one alone in its own file, the ISO setting's name)
     if stem.contains(" · ISO ") {
-        return tr("ISO sound track · MP4");
+        return tr("ISO file · MP4");
+    }
+    if crate::otio_export::is_track_file(path) {
+        return tr("sound track of the project (.otio) · MP4");
     }
     let cut_from = stem.split_once(" · ").map(|(base, _)| path.with_file_name(format!("{base}.mp4")));
     if cut_from.is_some_and(|main| all.iter().any(|r| r.path == main)) {
@@ -1050,8 +1056,29 @@ mod tests {
         let kinds: Vec<&str> = all.iter().map(|r| row_kind(&r.path, &all)).collect();
         assert_eq!(
             kinds,
-            [tr("recording · MP4"), tr("highlight in 9:16 · MP4"), tr("recording in 9:16 · MP4"), tr("ISO sound track · MP4"), tr("recording · MP4"),]
+            [tr("recording · MP4"), tr("highlight in 9:16 · MP4"), tr("recording in 9:16 · MP4"), tr("ISO file · MP4"), tr("recording · MP4"),]
         );
+        // T49: the sound tracks the automatic .otio copies beside its recording are said for what they are (they were
+        // "highlight in 9:16"), whatever the recording's name; an ISO picture is no "sound track"
+        let main = d.join("Como montar · um teclado.mp4");
+        let sounds: Vec<Recording> = (1..=3)
+            .map(|k| Recording {
+                path: crate::otio_export::track_file(&main, k - 1, ["mistura", "Som do computador", "microfone"][k - 1]),
+                bytes: 1,
+                modified: 0,
+            })
+            .chain([
+                rec("Cast 1 · ISO tela Virtual-1.mp4"),
+                rec("Cast 1 · track 2 microphone.mp4"),
+                Recording { path: main.clone(), bytes: 1, modified: 0 },
+            ])
+            .collect();
+        let kinds: Vec<&str> = sounds.iter().map(|r| row_kind(&r.path, &sounds)).collect();
+        let track = tr("sound track of the project (.otio) · MP4");
+        assert_eq!(kinds, [track, track, track, tr("ISO file · MP4"), track, tr("recording · MP4")], "{sounds:?}");
+        // a highlight whose title only starts like a track is still a highlight
+        let titled = vec![rec("Cast 1.mp4"), rec(&format!("Cast 1 · {} da noite.mp4", tr("track")))];
+        assert_eq!(row_kind(&titled[1].path, &titled), tr("highlight in 9:16 · MP4"));
     }
 
     /// A recording just made is the one shown once it ends (the page kept the one shown before); a highlight or a format's

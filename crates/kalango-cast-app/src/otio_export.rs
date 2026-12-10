@@ -71,6 +71,20 @@ pub fn track_file(path: &Path, k: usize, name: &str) -> PathBuf {
     path.with_file_name(format!("{stem} · {} {} {name}.mp4", tr("track"), k + 1))
 }
 
+/// Whether `path` is a sound track copied for a project ([`track_file`]: `<name> · faixa 2 microfone.mp4`, named in this
+/// language or in English).
+pub fn is_track_file(path: &Path) -> bool {
+    let stem = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    [tr("track"), "track"].iter().any(|word| {
+        let mark = format!(" · {word} ");
+        stem.match_indices(&mark).any(|(i, _)| {
+            let after = &stem[i + mark.len()..];
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && after[digits..].starts_with(' ')
+        })
+    })
+}
+
 /// Sound track `k` of the recording at `path` (read as `info`) in a file of its own at `to`: the one there when it is
 /// that copy already (a file of ours, not a link, with that one sound, as many packets, to the same end), else copied
 /// anew, written whole beside it and renamed over it. It has the recording's time (a list of recordings, newest first,
