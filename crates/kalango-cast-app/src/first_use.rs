@@ -1158,6 +1158,8 @@ mod tests {
             }
             cards[0].1.set_active(true);
             let note = gtk::Label::new(None);
+            // the folder it names is one of the person's own that exists (importing checks it, as Choose folder does)
+            std::fs::create_dir_all(dir.join("Vídeos")).unwrap();
             let good = dir.join("a.kalcast.toml");
             let text = crate::control::to_toml(&crate::control::Choices {
                 profile: Profile::Podcast,
