@@ -119,7 +119,7 @@ pub fn os_error(code: i32) -> String {
         libc::ENOTDIR => crate::tr("a part of the path is not a folder"),
         libc::EISDIR => crate::tr("it is a folder, not a file"),
         libc::ENAMETOOLONG => crate::tr("the name is too long"),
-        libc::EFBIG => crate::tr("the file is too large for this disk"),
+        libc::EFBIG => crate::tr("the file reached the largest size allowed here (a limit of the disk, or one set for this program)"),
         libc::EMFILE | libc::ENFILE => crate::tr("too many files are open"),
         libc::ENOMEM => crate::tr("there is not enough memory"),
         libc::ETIMEDOUT => crate::tr("it took too long and was given up"),

@@ -458,6 +458,8 @@ fn not_allowed(reply: &serde_json::Value) -> Option<&'static str> {
 }
 
 fn main() {
+    // (`recover` and the replay's clips write files: past a `ulimit -f`, told, not killed: F7)
+    cast_core::no_death_by_file_size();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else { usage() };
     let rest = &args[1..];

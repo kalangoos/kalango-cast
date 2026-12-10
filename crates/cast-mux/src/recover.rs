@@ -392,8 +392,10 @@ fn finish_steps(f: &File, path: &Path, keep_dir: &Path, plan: &Plan, steps: usiz
         let d = keep_folder(keep_dir)?;
         // the whole tail is kept (its data: holes stay holes), or nothing is written
         let data: u64 = data_runs(f, plan.good, plan.len).iter().map(|(a, b)| b - a).sum();
-        if free_space(&d)? < data.saturating_add(SPARE_BYTES.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err(io::Error::new(io::ErrorKind::StorageFull, cast_core::tr("no room on the disk to keep the torn end")));
+        let (free, block) = free_space(&d)?;
+        let need = room_needed(data, plan.video.map_or(0, |v| mfra_box(v, &plan.keyframes).len() as u64), block);
+        if free < need {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, no_room_text(need, free)));
         }
         let name = format!("{}.cauda", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
         Some(create_kept(&d, keep_dir, &name)?)
@@ -733,8 +735,37 @@ fn copy_tail(f: &File, from: u64, to: u64, out: &File) -> io::Result<()> {
     out.set_len(to - from)
 }
 
-/// Bytes the filesystem holding `dir` has free for this user.
-fn free_space(dir: &File) -> io::Result<u64> {
+/// What finishing needs free on the disk: the kept tail's data and the seek index written at the file's end, each in
+/// whole blocks of the filesystem, and a little room left over ([`SPARE_BYTES`]) so the disk is never filled to its last
+/// byte. Only that: 64 MB more was asked before, so a disk a little short refused a tail of a few kB with "no room", and
+/// the person, who freed some space, could not tell why it still failed (F6).
+fn room_needed(tail: u64, index: u64, block: u64) -> u64 {
+    let blocks = |n: u64| n.div_ceil(block.max(1)).saturating_mul(block.max(1));
+    blocks(tail).saturating_add(blocks(index)).saturating_add(SPARE_BYTES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// "No room", with how much it needs, how much is free and how much more to free (F6).
+fn no_room_text(need: u64, free: u64) -> String {
+    cast_core::trf(
+        "no room on the disk to keep the torn end: it needs {need} and {free} are free; free {missing} more and try again",
+        &[("need", size_text(need)), ("free", size_text(free)), ("missing", size_text(need.saturating_sub(free).max(1)))],
+    )
+}
+
+/// A size as people read it (kB from 1 000 bytes, MB from 1 000 000, GB from 10⁹), rounded up: what is "missing" is never
+/// said smaller than it is.
+fn size_text(bytes: u64) -> String {
+    let up = |unit: u64| bytes.div_ceil(unit / 10) as f64 / 10.0;
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{:.1} kB", up(1_000)),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", up(1_000_000)),
+        _ => format!("{:.1} GB", up(1_000_000_000)),
+    }
+}
+
+/// Bytes the filesystem holding `dir` has free for this user, and its block size.
+fn free_space(dir: &File) -> io::Result<(u64, u64)> {
     let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: fstatvfs fills `st` from an open descriptor we own
     if unsafe { libc::fstatvfs(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
@@ -742,11 +773,12 @@ fn free_space(dir: &File) -> io::Result<u64> {
     }
     // SAFETY: fstatvfs succeeded: `st` is filled
     let st = unsafe { st.assume_init() };
-    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+    Ok((st.f_bavail.saturating_mul(st.f_frsize), st.f_frsize.max(1)))
 }
 
-/// Room left on the disk after keeping a tail, so the copy never fills it.
-static SPARE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(64 << 20);
+/// Room left on the disk after keeping a tail, so the copy never fills it to its last byte (and the filesystem has room
+/// for the kept file's own records).
+static SPARE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 20);
 
 /// Sets the room to leave on the disk: for the tests that show a tail the disk cannot hold is never cut.
 #[doc(hidden)]
@@ -1193,6 +1225,23 @@ fn unmark(keep_dir: &Path, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The room asked for is the tail and the index in whole blocks and 1 MiB, no more; "no room" says how much it needs,
+    /// how much is free and how much is missing (F6: 64 MB more was asked, and only "no room" said).
+    #[test]
+    fn the_room_asked_is_what_finishing_writes_and_its_lack_is_said() {
+        assert_eq!(room_needed(3_000, 200, 4096), 4096 + 4096 + (1 << 20));
+        assert_eq!(room_needed(0, 0, 4096), 1 << 20);
+        assert_eq!(room_needed(8192, 0, 0), 8192 + (1 << 20), "a block size of 0 is taken as 1");
+        // a tail of a few kB fits on a disk with 1.9 MB free (the F6 tmpfs) and on one with 4.9 MB
+        assert!(room_needed(6_000, 300, 4096) < 1_998_848);
+        assert_eq!(size_text(999), "999 B");
+        assert_eq!(size_text(1_000), "1.0 kB");
+        assert_eq!(size_text(1_000_001), "1.1 MB", "rounded up");
+        assert_eq!(size_text(68_000_000_000), "68.0 GB");
+        let t = no_room_text(1_056_768, 1_000_000);
+        assert!(t.contains("1.1 MB") && t.contains("1.0 MB") && t.contains("56.8 kB"), "{t}");
+    }
 
     /// The length is where the latest track ends: a track's end already counts where it starts (round 33: a sound
     /// starting 19.083 ms in and ending at 22.339083 s, the picture at 21.526 s, was said and written 22.358 s). The

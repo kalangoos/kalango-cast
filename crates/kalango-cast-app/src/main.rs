@@ -171,6 +171,8 @@ fn main() -> gtk::glib::ExitCode {
     // other programs of the same user must not be able to read this process (the consent secret lives in its memory)
     // SAFETY: prctl with PR_SET_DUMPABLE and a plain integer argument.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    // its exports write files: past a `ulimit -f`, told, not killed (F7)
+    cast_core::no_death_by_file_size();
     // the guard of the model servers this run's agents start: it ends them when the app ends, however it ends
     let args: Vec<std::ffi::OsString> = std::env::args_os().take(3).collect();
     if args.get(1).is_some_and(|a| a == model_servers::GUARD_ARG) {

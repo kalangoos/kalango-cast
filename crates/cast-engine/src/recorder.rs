@@ -799,6 +799,35 @@ fn unfinished_at_its_name(why: &str, f: &std::fs::File, path: &std::path::Path) 
         )
     })
 }
+/// The recording at `path`, which its writer gave up on (`why`), finished in place as `kalango-cast recover` does (its
+/// torn end kept in `.recuperação` beside it): what is said then. None when it cannot be (no room even for that, or its
+/// writer's last write still holds it): then [`unfinished_at_its_name`] says how to finish it. F7: a file size limit
+/// (`ulimit -f`) killed the service without a word; told now, the file stops where the limit is and opens.
+fn finished_in_place(why: &str, path: &std::path::Path) -> Option<String> {
+    let keep = path.parent()?.join(".recuperação");
+    // (the writer's last write, given up, may hold the file a moment longer)
+    for _ in 0..20 {
+        match cast_mux::recover::finish_interrupted(path, &keep) {
+            Ok(r) => {
+                return Some(trf(
+                    "{why}: the recording stopped there; what was recorded ({seconds} s) is finished and opens: {path}",
+                    &[
+                        ("why", why.to_string()),
+                        ("seconds", format!("{:.1}", r.duration_s)),
+                        ("path", cast_core::text::escape_unsafe(&path.display().to_string())),
+                    ],
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => {
+                eprintln!("{}: {}", tr("The recording could not be finished in place"), cast_core::text::humane(&e.to_string()));
+                return None;
+            }
+        }
+    }
+    None
+}
+
 /// Where the mux thread hands the live its frames.
 struct LiveTap {
     tx: SyncSender<crate::live::LiveIn>,
@@ -3693,7 +3722,9 @@ impl Recorder {
                 // what was recorded is at its name but not finished (a full disk after it took its place): said so
                 if let Err(why) = &summary {
                     if let Some(said) = unfinished_at_its_name(why, f, &self.view.options.path) {
-                        return Err(said);
+                        // finished here when it can be (a file size limit, a disk full with a little room left): it opens
+                        // at once (F7); else said with what finishes it
+                        return Err(finished_in_place(why, &self.view.options.path).unwrap_or(said));
                     }
                 }
             }
@@ -6838,6 +6869,14 @@ mod tests {
         assert!(mux.join().unwrap().is_err(), "the writer's end is the failure");
         assert!(std::fs::metadata(&path).unwrap().len() <= LIMIT, "what was written stays");
         println!("TOLD: {}", told[0]);
+        // finished in place, under the same limit (F7): it opens, its torn end kept apart
+        let said = finished_in_place(&told[0], &path).expect("finished where it stopped");
+        assert!(said.contains(&told[0]) && said.contains(&path.display().to_string()), "{said}");
+        assert!(cast_mux::recover::ends_finished(&std::fs::File::open(&path).unwrap()), "finished");
+        assert!(std::fs::metadata(&path).unwrap().len() <= LIMIT);
+        let i = cast_mux::inspect::inspect_file(&path).unwrap();
+        assert!(i.video().is_some_and(|v| v.samples >= 60), "the first fragment's frames play: {i:?}");
+        assert!(dir.join(".recuperação").is_dir(), "the torn end is kept beside it");
     }
 
     /// Not published: neither the sound (a still screen) nor the end puts a replacement in the old one's place; ended

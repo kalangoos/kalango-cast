@@ -5246,6 +5246,14 @@ pub fn request(socket: &Path, method: &str, params: Value) -> std::io::Result<Va
     write_line(&mut s, &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line)?;
+    // the service ended with the question unanswered (it was killed, or crashed): said so, never a JSON parser's words
+    // in English (F7: "EOF while parsing a value at line 1 column 0")
+    if line.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            tr("kalango-castd closed the connection without answering: it stopped (its log may say why)"),
+        ));
+    }
     serde_json::from_str(&line).map_err(std::io::Error::other)
 }
 
