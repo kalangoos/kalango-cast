@@ -640,6 +640,36 @@ fn an_interrupted_iso_sound_track_is_recovered() {
     assert!(std::fs::read(&other).unwrap() == b, "another program's file was changed");
 }
 
+/// A source alone's file (a video ISO file: one picture track, no sound) cut short is ours and is finished like any
+/// other, to its last complete fragment (a keyframe every 2 s).
+#[test]
+fn an_interrupted_iso_picture_is_recovered() {
+    let keep = test_root().join("cast-mux").join("keep-iso-picture");
+    let p = scratch("aula · ISO tela DP-1.mp4");
+    let config = Config { audio: Vec::new(), ..config() };
+    let mut w = Writer::create(&p, &config, true).unwrap();
+    let mut sample = Vec::new();
+    for i in 0..7 * 60u64 {
+        let key = i % 120 == 0;
+        let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+        au.extend(std::iter::repeat_n((i % 251) as u8, if key { 20_000 } else { 3_000 }));
+        avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, i * 1_000_000_000 / 60, key).unwrap();
+    }
+    drop(w);
+    released(&p);
+    let before = inspect_file(&p).unwrap();
+    assert!(before.is_ours() && before.audio().next().is_none() && before.is_unfinished(), "{before:?}");
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    assert!((r.duration_s - 6.0).abs() < 0.1, "the complete fragments: {r:?}");
+    let i = inspect_file(&p).unwrap();
+    assert!(i.movie_duration_ms > 0 && !i.is_unfinished() && i.video().is_some_and(|v| v.samples == 360), "{i:?}");
+    if let Some((ok, packets, duration)) = ffprobe_packets(&p, "v:0") {
+        assert!(ok && packets == 360, "{packets} packets");
+        assert!((duration - 6.0).abs() < 0.1, "ffprobe duration {duration}");
+    }
+}
+
 /// A recording the writer made before its first sound track was the one played (every track enabled, no group) is
 /// still its own: one cut short is finished like any other. A new one says its first sound track is the one played.
 #[test]

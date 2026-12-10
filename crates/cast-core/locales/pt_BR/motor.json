@@ -356,5 +356,15 @@
   "The captions burned into the video could not be noted": "As legendas queimadas no vídeo não puderam ser anotadas",
   "not a recording of Kalango Cast": "não é uma gravação do Kalango Cast",
   "the recording has no such sound track": "a gravação não tem essa faixa de som",
-  "the sound track has nothing in it": "a faixa de som não tem nada gravado"
+  "the sound track has nothing in it": "a faixa de som não tem nada gravado",
+  "screen {name}": "tela {name}",
+  "area {w}×{h} of {name}": "área {w}×{h} de {name}",
+  "window {name}": "janela {name}",
+  "camera {n}": "câmera {n}",
+  "media {name}": "mídia {name}",
+  "The scenes have {n} video sources: at most {max} are recorded each in a file of its own, so none is (the sound's ISO files are)": "As cenas têm {n} fontes de vídeo: no máximo {max} são gravadas cada uma num arquivo próprio, então nenhuma é (os arquivos ISO do som são)",
+  "a source alone is encoded only by the GPU's encoder (NVENC), which this recording does not use": "uma fonte sozinha só é codificada pelo encoder da placa de vídeo (NVENC), que esta gravação não usa",
+  "one per sound and one per video source ({n}), next to the file (replacing the ones of the same name)": "um por som e um por fonte de vídeo ({n}), ao lado do arquivo (substituindo os de mesmo nome)",
+  "one per sound and one per video source ({n}), next to the file": "um por som e um por fonte de vídeo ({n}), ao lado do arquivo",
+  "Each source in its own file (ISO)": "Cada fonte em arquivo próprio (ISO)"
 }

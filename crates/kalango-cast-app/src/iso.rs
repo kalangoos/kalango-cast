@@ -1,7 +1,7 @@
 //! "Gravação ISO" (page "34 · Kalango Cast"): the Recording page while the engine records. The engine writes one
 //! fragmented MP4 with the program (video) and the sound tracks on the same clock, and, when asked, each sound in an ISO
-//! file of its own beside it; those are the tracks shown, with the live numbers of `record.status`, the file's size and
-//! the disk's room. The replay buffer's clip (`record.replay`, F9) is saved and followed here, as the pause and the
+//! file of its own beside it, and each video source of a scene alone in one too (`iso_video`); those are the tracks
+//! shown, with the live numbers of `record.status`, the file's size and the disk's room. The replay buffer's clip (`record.replay`, F9) is saved and followed here, as the pause and the
 //! markers are.
 
 use std::path::{Path, PathBuf};
@@ -348,6 +348,15 @@ pub fn view(
     tracks.append(&t_prog);
     tracks.append(&t_desk);
     tracks.append(&t_mic);
+    // each source of the scene alone (its ISO file), as the engine lists them; and why none is, when the scenes have
+    // too many
+    let alone_rows = vbox(0);
+    tracks.append(&alone_rows);
+    let alone_subs: Rc<std::cell::RefCell<Vec<gtk::Label>>> = Rc::default();
+    let alone_note = wrap("", &["t11", "gold-fg"]);
+    alone_note.set_margin_top(8);
+    alone_note.set_visible(false);
+    tracks.append(&alone_note);
     let note =
         wrap(tr("Each piece of the file is closed about every 2 s: if the system goes down, at most the last piece is lost."), &["t11", "muted"]);
     note.set_margin_top(10);
@@ -493,6 +502,36 @@ pub fn view(
         });
         desk_sub.set_label(&audio_sub);
         mic_sub.set_label(&audio_sub);
+        let alone: Vec<Value> = st.get("iso_video").and_then(Value::as_array).cloned().unwrap_or_default();
+        if alone_subs.borrow().len() != alone.len() {
+            while let Some(c) = alone_rows.first_child() {
+                alone_rows.remove(&c);
+            }
+            let mut subs = alone_subs.borrow_mut();
+            subs.clear();
+            for o in &alone {
+                let (row, sub, _, _) = track("video", &cast_core::text::escape_unsafe(&s(o, "source")), "iso-fill-video");
+                alone_rows.append(&row);
+                subs.push(sub);
+            }
+        }
+        for (sub, o) in alone_subs.borrow().iter().zip(&alone) {
+            let text = match o.get("error").and_then(Value::as_str) {
+                Some(e) => cast_core::text::escape_unsafe(e),
+                None => trf(
+                    "{w}×{h} · {encoder} · picture only, in its own ISO file",
+                    &[
+                        ("w", (f(o, "width") as u32).to_string()),
+                        ("h", (f(o, "height") as u32).to_string()),
+                        ("encoder", crate::first_use::encoder_name(&s(o, "encoder"))),
+                    ],
+                ),
+            };
+            sub.set_label(&text);
+        }
+        let why_none = st.get("iso_video_error").and_then(Value::as_str).map(cast_core::text::escape_unsafe);
+        alone_note.set_label(why_none.as_deref().unwrap_or_default());
+        alone_note.set_visible(why_none.is_some());
         let list: Vec<(f64, String)> = st
             .get("markers")
             .and_then(Value::as_array)
