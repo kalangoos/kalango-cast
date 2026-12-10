@@ -98,7 +98,8 @@ fn niri_session_end_to_end() {
     assert!(v.samples > 100, "frames: {}", v.samples);
     assert!((v.end_s() - 3.0).abs() < 0.35, "video ends at {}", v.end_s());
     let audio: Vec<_> = i.audio().collect();
-    assert_eq!(audio.len(), 2, "desktop and microphone tracks");
+    assert_eq!(audio.len(), 3, "the mix, then the desktop and microphone tracks");
+    assert!(audio[0].enabled && audio[1..].iter().all(|a| !a.enabled), "the mix is the one played");
     for a in &audio {
         assert!(a.samples >= 100, "{}: {} packets", a.name, a.samples);
         assert!((a.end_s() - 3.0).abs() < 0.35, "{} ends at {}", a.name, a.end_s());

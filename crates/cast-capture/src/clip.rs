@@ -259,9 +259,10 @@ pub fn read_pictures(
     }
 }
 
-/// Reads every sound track of `path` from `from` to `to`, mixed: 48 kHz stereo, interleaved, as long as the stretch
-/// (silence where there is none); empty when the file has no sound. Never louder than full.
-pub fn read_sound(path: &Path, (from, to): (Duration, Duration), cancel: &AtomicBool) -> Result<Vec<f32>, Stopped> {
+/// Reads the sound of `path` from `from` to `to`: 48 kHz stereo, interleaved, as long as the stretch (silence where there
+/// is none); empty when the file has no sound. Never louder than full. With `track` (a track's id: a recording's mix,
+/// which has every sound in it), that track alone; without, or when no stream is that track, every sound track mixed.
+pub fn read_sound(path: &Path, (from, to): (Duration, Duration), track: Option<u32>, cancel: &AtomicBool) -> Result<Vec<f32>, Stopped> {
     gst::init().map_err(err)?;
     let caps = gst::Caps::builder("audio/x-raw")
         .field("format", "F32LE")
@@ -269,7 +270,8 @@ pub fn read_sound(path: &Path, (from, to): (Duration, Duration), cancel: &Atomic
         .field("rate", RATE as i32)
         .field("channels", CHANNELS as i32)
         .build();
-    let sinks: std::sync::Arc<Mutex<Vec<gst_app::AppSink>>> = Default::default();
+    // each sound track's sink, and its stream's id (the demuxer's, ending in its track's: "…/002", "…/002:<uid>")
+    let sinks: std::sync::Arc<Mutex<Vec<(gst_app::AppSink, Option<String>)>>> = Default::default();
     let reading = {
         let sinks = sinks.clone();
         open(path, move |pipeline, pad, video| {
@@ -278,19 +280,25 @@ pub fn read_sound(path: &Path, (from, to): (Duration, Duration), cancel: &Atomic
             }
             let sink = gst_app::AppSink::builder().caps(&caps).sync(false).build();
             attach(pipeline, pad, &[&element("queue")?, &element("audioconvert")?, &element("audioresample")?, sink.upcast_ref()])?;
-            lock(&sinks).push(sink);
+            lock(&sinks).push((sink, pad.stream_id().map(|s| s.to_string())));
             Ok(())
         })?
     };
     reading.go(from, to, cancel)?;
-    let sinks: Vec<gst_app::AppSink> = lock(&sinks).clone();
+    let sinks: Vec<(gst_app::AppSink, Option<String>)> = lock(&sinks).clone();
     if sinks.is_empty() {
         return Ok(Vec::new());
     }
+    // what is summed: the track asked for, when a stream is it; every one otherwise (the others are read all the same,
+    // so that nothing waits on them)
+    let track_of = |id: &str| id.rsplit('/').next().and_then(|t| t.split(':').next()).and_then(|n| n.parse::<u32>().ok());
+    let is = |id: &Option<String>| track.is_some() && id.as_deref().and_then(track_of) == track;
+    let any = sinks.iter().any(|(_, id)| is(id));
+    let sinks: Vec<(gst_app::AppSink, bool)> = sinks.into_iter().map(|(s, id)| (s, !any || is(&id))).collect();
     let frames = (to.saturating_sub(from).as_secs_f64() * f64::from(RATE)).round() as usize;
     let mut out = vec![0f32; frames * CHANNELS];
     let mut last = Instant::now();
-    let mut open: Vec<&gst_app::AppSink> = sinks.iter().collect();
+    let mut open: Vec<&(gst_app::AppSink, bool)> = sinks.iter().collect();
     while !open.is_empty() {
         if cancel.load(Ordering::Acquire) {
             return Err(Stopped::Cancelled);
@@ -298,7 +306,11 @@ pub fn read_sound(path: &Path, (from, to): (Duration, Duration), cancel: &Atomic
         if let Some(e) = reading.failed() {
             return Err(Stopped::Failed(err(e).0));
         }
-        open.retain(|sink| match sink.try_pull_sample(gst::ClockTime::from_mseconds(20)) {
+        open.retain(|(sink, summed)| match sink.try_pull_sample(gst::ClockTime::from_mseconds(20)) {
+            Some(_) if !summed => {
+                last = Instant::now();
+                true
+            }
             Some(sample) => {
                 last = Instant::now();
                 let at = moment(&sample, from).map(|ns| (ns as f64 * f64::from(RATE) / 1e9).round() as usize * CHANNELS);
@@ -395,15 +407,50 @@ mod tests {
     #[test]
     fn the_sound_of_a_stretch_is_as_long_as_it() {
         let Some(p) = made("sound") else { return };
-        let s = read_sound(&p, (S(1.0), S(3.5)), &AtomicBool::new(false)).unwrap();
+        let s = read_sound(&p, (S(1.0), S(3.5)), None, &AtomicBool::new(false)).unwrap();
         assert_eq!(s.len(), 2 * 120_000);
         let loud = |from: usize| (s[from..from + 9600].iter().map(|x| x * x).sum::<f32>() / 9600.0).sqrt();
         for k in [0, 100_000, 220_000] {
             assert!(loud(k) > 0.2, "a tone all along ({k}): {}", loud(k));
         }
         // past its end: silence
-        let s = read_sound(&p, (S(5.0), S(8.0)), &AtomicBool::new(false)).unwrap();
+        let s = read_sound(&p, (S(5.0), S(8.0)), None, &AtomicBool::new(false)).unwrap();
         assert_eq!(s.len(), 2 * 144_000);
         assert!(s[2 * 96_000..].iter().all(|x| *x == 0.0));
+    }
+
+    /// A file of two sound tracks (440 Hz and 880 Hz): one asked for is read alone; none asked for, or one that is not
+    /// there, both mixed.
+    #[test]
+    fn one_sound_track_is_read_alone() {
+        let d = cast_core::testing::path("cast-clip-tracks");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("a.mkv");
+        let tone = |f: u32| {
+            format!(
+                "audiotestsrc num-buffers=150 samplesperbuffer=960 freq={f} volume=0.4 ! audio/x-raw,rate=48000,channels=2 ! opusenc ! queue ! m."
+            )
+        };
+        let what = format!("{} {} matroskamux name=m ! filesink location={}", tone(440), tone(880), p.display());
+        let made = std::process::Command::new("timeout").args(["20", "gst-launch-1.0", "-q"]).args(what.split_whitespace()).status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("skipped: this machine cannot make the test's file");
+            return;
+        }
+        // the zero crossings and the loudness (RMS) of a second of the middle, left channel
+        let heard = |track: Option<u32>| {
+            let s = read_sound(&p, (S(0.5), S(2.5)), track, &AtomicBool::new(false)).unwrap();
+            let left: Vec<f32> = s.iter().step_by(2).skip(24_000).take(48_000).copied().collect();
+            let crossings = left.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count() as i64;
+            (crossings, (left.iter().map(|x| x * x).sum::<f32>() / left.len() as f32).sqrt())
+        };
+        // (which tone is track 1 is the muxer's choice); a tone of 0.4 alone: 0.28 RMS; both: 0.4
+        let (first, second) = (heard(Some(1)), heard(Some(2)));
+        let (low, high) = (first.0.min(second.0), first.0.max(second.0));
+        assert!((low - 880).abs() < 20 && (high - 1760).abs() < 20, "each tone alone: {first:?}, {second:?}");
+        assert!([first.1, second.1].iter().all(|r| (r - 0.283).abs() < 0.03), "alone: {first:?}, {second:?}");
+        let (both, unknown) = (heard(None), heard(Some(9)));
+        assert!((both.1 - 0.4).abs() < 0.04 && (unknown.1 - both.1).abs() < 1e-6, "both: {both:?}, {unknown:?}");
     }
 }

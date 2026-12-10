@@ -201,7 +201,8 @@ pub fn cut(clip: &Clip, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<P
     let span = (Duration::from_secs_f64(from), Duration::from_secs_f64(to));
     let length = span.1.saturating_sub(span.0).as_nanos() as u64;
     // the sound first (quick to read): it goes in between the pictures
-    let sound = clip::read_sound(&clip.recording, span, cancel)?;
+    // (a recording's mix, which has every sound: its other tracks are the same sounds apart)
+    let sound = clip::read_sound(&clip.recording, span, info.mix().map(|t| t.id), cancel)?;
     let bands = bands(&clip.captions, from, to).map_err(failed)?;
     let (mut enc, track) = encoder(fps).map_err(failed)?;
     let mut opus = match sound.is_empty() {
