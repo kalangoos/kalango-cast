@@ -1414,5 +1414,6 @@
   "{request} is not answered by Kalango Cast.": "O Kalango Cast não responde a {request}.",
   "the program that asked has disconnected": "o programa que pediu se desconectou",
   "The program connected by obs-websocket that asked has disconnected: nothing was done.": "O programa conectado pelo obs-websocket que pediu se desconectou: nada foi feito.",
+  "Too many tries from here: try again later.": "Tentativas demais daqui: tente de novo mais tarde.",
   "Imported, but not its folder: {why} The Studio keeps saving in {dir}.": "Importado, menos a pasta: {why} O Estúdio continua salvando em {dir}."
 }

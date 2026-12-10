@@ -5,7 +5,7 @@
 //! approval is asked as always. Status, chapters (markers), pause and replay go to the engine; resuming goes on the
 //! app's registered connection (the engine takes it from there only).
 
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -423,7 +423,8 @@ impl Drop for Server {
     }
 }
 
-/// Clients at once, at most (a Stream Deck, a macro, a companion app; never hundreds).
+/// Clients at once, at most (a Stream Deck, a macro, a companion app; never hundreds): the person's own programs, and
+/// as many again of all the others together ([`Limits`]).
 pub const MAX_CLIENTS: usize = 8;
 /// A client that has not identified (the password) by then is closed.
 #[cfg(not(test))]
@@ -524,67 +525,310 @@ pub fn asks_person(action: &Action, recording: bool, paused: bool) -> Option<&'s
     }
 }
 
-/// Wrong passwords of an address answered at once; after them, each wrong one is answered only after a wait.
-const FREE_TRIES: u32 = 3;
-/// The first wait; each wrong password after it doubles it, up to [`LONGEST_WAIT`].
-#[cfg(not(test))]
-const FIRST_WAIT: Duration = Duration::from_secs(1);
-#[cfg(test)]
-const FIRST_WAIT: Duration = Duration::from_millis(300);
-#[cfg(not(test))]
-const LONGEST_WAIT: Duration = Duration::from_secs(600);
-#[cfg(test)]
-const LONGEST_WAIT: Duration = Duration::from_secs(3);
-/// An address with no wrong password for this long starts over.
-const FORGOTTEN_AFTER: Duration = Duration::from_secs(3600);
+/// Who is on the other end, for the limits on tries ([`Limits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Peer {
+    /// A program of the person's own user: not limited.
+    Own,
+    /// A program of another user of this computer, by its UID (None: its UID could not be found).
+    OtherUser(Option<u32>),
+    /// A device of the local network, by its address (an IPv6 one by its /64: one device has many).
+    Device(IpAddr),
+}
 
-/// The wrong passwords of each address (an IPv6 one by its /64: one device has many): after [`FREE_TRIES`], a wrong
-/// password is answered only after [`FIRST_WAIT`], twice that after one more, and so on up to [`LONGEST_WAIT`]. The
-/// password is looked at first and the right one always enters at once, without clearing the count (the wrong ones may
-/// be another program's): a program that guesses from the same address (127.0.0.1 is every program here) never locks
-/// the person's Stream Deck out, and its guesses stay slow (one try per connection, the wrong answer after the wait).
-#[derive(Default)]
-struct Fails(std::sync::Mutex<std::collections::HashMap<IpAddr, (u32, std::time::Instant)>>);
-
-impl Fails {
-    fn key(ip: IpAddr) -> IpAddr {
-        match ip {
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => IpAddr::V4(v4),
-                None => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
-            },
+/// Who `peer`, connected to us at `local`, is: a program of this computer by the user that owns its socket, a device by
+/// its address. A connection from this computer whose socket is not found is another user's. (One from this computer
+/// arrives from 127.0.0.1 or from the very address it reached; one from another address of this computer is taken for
+/// a device, limited all the same.)
+fn peer_of(peer: SocketAddr, local: SocketAddr) -> Peer {
+    let ip = peer.ip().to_canonical();
+    if !ip.is_loopback() && ip != local.ip().to_canonical() {
+        return Peer::Device(match ip {
+            IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
             v4 => v4,
-        }
+        });
     }
-
-    fn list(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<IpAddr, (u32, std::time::Instant)>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    match socket_owner(peer, local) {
+        // SAFETY: geteuid has no preconditions and cannot fail
+        Some(uid) if uid == unsafe { libc::geteuid() } => Peer::Own,
+        Some(uid) => Peer::OtherUser(Some(uid)),
+        None => Peer::OtherUser(None),
     }
+}
 
-    /// The wait after `n` wrong passwords.
-    fn wait_after(n: u32) -> Duration {
-        match n.checked_sub(FREE_TRIES + 1) {
-            None => Duration::ZERO,
-            Some(k) => FIRST_WAIT.saturating_mul(1u32 << k.min(20)).min(LONGEST_WAIT),
+/// The kernel's name for one TCP socket by its two ends (`struct inet_diag_sockid`): ports and addresses in network
+/// order, an IPv4 address in the first word.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DiagSocket {
+    sport: u16,
+    dport: u16,
+    src: [u32; 4],
+    dst: [u32; 4],
+    interface: u32,
+    cookie: [u32; 2],
+}
+
+/// A question to sock_diag: one socket (`struct nlmsghdr` + `struct inet_diag_req_v2`).
+#[repr(C)]
+struct DiagAsk {
+    header: libc::nlmsghdr,
+    family: u8,
+    protocol: u8,
+    ext: u8,
+    pad: u8,
+    states: u32,
+    id: DiagSocket,
+}
+
+/// Its answer (`struct inet_diag_msg`, after the header).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DiagAnswer {
+    family: u8,
+    state: u8,
+    timer: u8,
+    retrans: u8,
+    id: DiagSocket,
+    expires: u32,
+    rqueue: u32,
+    wqueue: u32,
+    uid: u32,
+    inode: u32,
+}
+
+/// `SOCK_DIAG_BY_FAMILY`, from linux/sock_diag.h.
+const SOCK_DIAG_BY_FAMILY: u16 = 20;
+
+/// The user that owns the socket at `peer` connected to `local` (its UID, as `ss -e` shows it); None when the kernel
+/// has no such socket. Asked of the kernel's sock_diag by the socket's two ends, the one it finds at once: the table in
+/// /proc/net/tcp says the same, but reading it took 0.3 s with 28 000 sockets (an attack's closed connections), and
+/// every connection would wait that long.
+fn socket_owner(peer: SocketAddr, local: SocketAddr) -> Option<u32> {
+    let words = |ip: IpAddr| -> [u32; 4] {
+        match ip {
+            IpAddr::V4(v4) => [u32::from_ne_bytes(v4.octets()), 0, 0, 0],
+            IpAddr::V6(v6) => {
+                let o = v6.octets();
+                std::array::from_fn(|i| u32::from_ne_bytes([o[i * 4], o[i * 4 + 1], o[i * 4 + 2], o[i * 4 + 3]]))
+            }
         }
+    };
+    let ask = |family: i32, src: IpAddr, dst: IpAddr| -> Option<u32> {
+        let id = DiagSocket {
+            sport: peer.port().to_be(),
+            dport: local.port().to_be(),
+            src: words(src),
+            dst: words(dst),
+            interface: 0,
+            // INET_DIAG_NOCOOKIE: any socket with these ends
+            cookie: [!0, !0],
+        };
+        let question = DiagAsk {
+            header: libc::nlmsghdr {
+                nlmsg_len: std::mem::size_of::<DiagAsk>() as u32,
+                nlmsg_type: SOCK_DIAG_BY_FAMILY,
+                nlmsg_flags: libc::NLM_F_REQUEST as u16,
+                nlmsg_seq: 1,
+                nlmsg_pid: 0,
+            },
+            family: family as u8,
+            protocol: libc::IPPROTO_TCP as u8,
+            ext: 0,
+            pad: 0,
+            states: !0,
+            id,
+        };
+        // SAFETY: a netlink socket of ours, closed by the OwnedFd; the question is plain data of its own size, the
+        // answer is read into a buffer of its length and only read back as plain data within what was received
+        unsafe {
+            use std::os::fd::{AsRawFd as _, FromRawFd as _};
+            let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::NETLINK_SOCK_DIAG);
+            if fd < 0 {
+                return None;
+            }
+            let fd = std::os::fd::OwnedFd::from_raw_fd(fd);
+            let wait = libc::timeval { tv_sec: 1, tv_usec: 0 };
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw const wait).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+            let size = std::mem::size_of::<DiagAsk>();
+            if libc::send(fd.as_raw_fd(), (&raw const question).cast(), size, 0) != size as isize {
+                return None;
+            }
+            let mut buf = [0u8; 1024];
+            let n = libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0);
+            let header_size = std::mem::size_of::<libc::nlmsghdr>();
+            if n < (header_size + std::mem::size_of::<DiagAnswer>()) as isize {
+                return None;
+            }
+            let header = std::ptr::read_unaligned(buf.as_ptr().cast::<libc::nlmsghdr>());
+            if header.nlmsg_type != SOCK_DIAG_BY_FAMILY {
+                return None;
+            }
+            Some(std::ptr::read_unaligned(buf.as_ptr().add(header_size).cast::<DiagAnswer>()).uid)
+        }
+    };
+    let (src, dst) = (peer.ip().to_canonical(), local.ip().to_canonical());
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            // an IPv4 socket, or an IPv6 one that reached us through an IPv4 address
+            ask(libc::AF_INET, src, dst).or_else(|| ask(libc::AF_INET6, IpAddr::V6(s.to_ipv6_mapped()), IpAddr::V6(d.to_ipv6_mapped())))
+        }
+        _ => ask(libc::AF_INET6, peer.ip(), local.ip()),
     }
+}
 
-    /// A wrong password from `ip`: how long its answer waits.
-    fn failed(&self, ip: IpAddr) -> Duration {
-        let mut list = self.list();
-        // (a table that cannot grow without end: the forgotten go)
-        if list.len() > 4096 {
-            list.retain(|_, (_, last)| last.elapsed() < FORGOTTEN_AFTER);
-        }
+/// Tries a limited peer has in reserve ([`Limits`]), and how often one more comes.
+#[cfg(not(test))]
+const TRIES: f64 = 5.0;
+#[cfg(test)]
+const TRIES: f64 = 3.0;
+#[cfg(not(test))]
+const ONE_TRY_EVERY: Duration = Duration::from_secs(12);
+#[cfg(test)]
+const ONE_TRY_EVERY: Duration = Duration::from_secs(5);
+/// How long a limited peer's Identify takes until its answer, right or wrong.
+#[cfg(not(test))]
+const ANSWER_AFTER: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const ANSWER_AFTER: Duration = Duration::from_millis(300);
+/// Connections a limited peer holds at once.
+const PLACES_EACH: usize = 2;
+
+/// The limits on tries. A program of the person's own user has none: it can read the password's file anyway, and a
+/// limit would only lock the person out (127.0.0.1 is every program here). Every other peer — another user of this
+/// computer by its UID, a device by its address — has its own: at most [`PLACES_EACH`] connections, one Identify at a
+/// time, and a try of a bucket of [`TRIES`] (one more each [`ONE_TRY_EVERY`]) taken before the password is looked at;
+/// without a try, or with another Identify of it being answered, the connection closes and nothing is compared. Its
+/// answer, right or wrong, comes [`ANSWER_AFTER`] the Identify, its place held meanwhile: many connections at once learn
+/// nothing faster, and the time says nothing of the password. No peer's limits touch another's: a program of another
+/// user never locks the person, or a device, out.
+#[derive(Default)]
+struct Limits {
+    /// The places of the person's own programs.
+    own: std::sync::atomic::AtomicUsize,
+    others: std::sync::Mutex<Others>,
+}
+
+/// The limited peers' places (all of them, at most [`MAX_CLIENTS`]) and buckets.
+#[derive(Default)]
+struct Others {
+    places: usize,
+    each: std::collections::HashMap<Peer, Bucket>,
+}
+
+struct Bucket {
+    tries: f64,
+    at: std::time::Instant,
+    places: usize,
+    answering: bool,
+}
+
+impl Bucket {
+    fn refill(&mut self) {
         let now = std::time::Instant::now();
-        let e = list.entry(Self::key(ip)).or_insert((0, now));
-        // (an address quiet for long starts over)
-        if now.duration_since(e.1) >= FORGOTTEN_AFTER {
-            e.0 = 0;
+        self.tries = (self.tries + now.duration_since(self.at).as_secs_f64() / ONE_TRY_EVERY.as_secs_f64()).min(TRIES);
+        self.at = now;
+    }
+}
+
+impl Limits {
+    fn others(&self) -> std::sync::MutexGuard<'_, Others> {
+        self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A place for a connection of `peer`; None when it has its share, or [`MAX_CLIENTS`] of its kind are connected.
+    fn place(self: &Arc<Self>, peer: Peer) -> Option<Place> {
+        if peer == Peer::Own {
+            self.own.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CLIENTS).then_some(n + 1)).ok()?;
+        } else {
+            let mut o = self.others();
+            if o.places >= MAX_CLIENTS {
+                return None;
+            }
+            // (a table that cannot grow without end: a peer with no connection and a full bucket is as a new one)
+            if o.each.len() > 4096 {
+                o.each.retain(|_, b| {
+                    b.refill();
+                    b.places > 0 || b.tries < TRIES
+                });
+            }
+            let b = o.each.entry(peer).or_insert_with(|| Bucket { tries: TRIES, at: std::time::Instant::now(), places: 0, answering: false });
+            if b.places >= PLACES_EACH {
+                return None;
+            }
+            b.places += 1;
+            o.places += 1;
         }
-        e.0 = e.0.saturating_add(1);
-        e.1 = now;
-        Self::wait_after(e.0)
+        Some(Place { limits: self.clone(), peer })
+    }
+
+    /// The turn of an Identify of `peer`, a try taken from its bucket; None (nothing is compared) without a try, or with
+    /// another Identify of it being answered.
+    fn turn(self: &Arc<Self>, peer: Peer) -> Option<Turn> {
+        let mut o = self.others();
+        let b = o.each.get_mut(&peer)?;
+        b.refill();
+        if b.answering || b.tries < 1.0 {
+            return None;
+        }
+        b.tries -= 1.0;
+        b.answering = true;
+        Some(Turn { limits: self.clone(), peer, since: std::time::Instant::now() })
+    }
+}
+
+/// A connection's place ([`Limits::place`]), given back when it ends.
+struct Place {
+    limits: Arc<Limits>,
+    peer: Peer,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if self.peer == Peer::Own {
+            self.limits.own.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        let mut o = self.limits.others();
+        o.places -= 1;
+        if let Some(b) = o.each.get_mut(&self.peer) {
+            b.places -= 1;
+        }
+    }
+}
+
+/// A limited peer's Identify being answered ([`Limits::turn`]).
+struct Turn {
+    limits: Arc<Limits>,
+    peer: Peer,
+    since: std::time::Instant,
+}
+
+impl Turn {
+    /// Waits until [`ANSWER_AFTER`] the Identify (or the server stops).
+    fn wait(&self, stop: &AtomicBool) {
+        let until = self.since + ANSWER_AFTER;
+        while !stop.load(Ordering::Acquire) {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some(b) = self.limits.others().each.get_mut(&self.peer) {
+            b.answering = false;
+        }
     }
 }
 
@@ -598,22 +842,13 @@ fn peer_left(s: &TcpStream) -> bool {
     n > 0 && pfd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
 }
 
-/// Wrong passwords whose answer waits at once, at most. They hold no client's place meanwhile, and one more is answered
-/// at once: places held by wrong passwords would lock the right one out. (Many guesses at once from a program that does
-/// not wait for its answers are stopped by the password: 144 random bits, [`new_password`].)
-const MAX_WAITING: usize = 32;
-
-/// Counts a client while it is connected.
-struct Client(Arc<std::sync::atomic::AtomicUsize>);
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Starts listening (this machine, or the local network when allowed).
 pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<Server> {
+    start_with(s, ask, peer_of)
+}
+
+/// [`start`], with who each peer is told by `who` (the tests' other users and devices).
+fn start_with(s: &Settings, ask: async_channel::Sender<Ask>, who: fn(SocketAddr, SocketAddr) -> Peer) -> std::io::Result<Server> {
     if s.password.len() < 12 {
         return Err(std::io::Error::other(cast_core::tr("there is no password (this computer gave no randomness)")));
     }
@@ -643,23 +878,20 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let (stop2, password, lan) = (stop.clone(), s.password.clone(), s.lan);
-    let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (fails, waiting) = (Arc::new(Fails::default()), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let limits = Arc::new(Limits::default());
     let accept = std::thread::Builder::new().name("cast-obsws".into()).spawn(move || {
         while !stop2.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((conn, peer)) => {
-                    // a peer from elsewhere, or one too many: closed at once (no thread for it)
-                    if !peer_allowed(peer.ip(), lan) || clients.load(Ordering::Acquire) >= MAX_CLIENTS {
+                    // a peer from elsewhere, or one too many of its kind: closed at once (no thread for it)
+                    if !peer_allowed(peer.ip(), lan) {
                         continue;
                     }
-                    clients.fetch_add(1, Ordering::AcqRel);
-                    let guard = Client(clients.clone());
-                    let (password, ask, stop3, fails, waiting) = (password.clone(), ask.clone(), stop2.clone(), fails.clone(), waiting.clone());
+                    let Ok(local) = conn.local_addr() else { continue };
+                    let Some(place) = limits.place(who(peer, local)) else { continue };
+                    let (password, ask, stop3) = (password.clone(), ask.clone(), stop2.clone());
                     let _ = std::thread::Builder::new().name("cast-obsws-client".into()).spawn(move || {
-                        let place = Place { client: guard, waiting };
-                        let _ =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(conn, peer.ip(), &password, &ask, &stop3, &fails, place)));
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(conn, &password, &ask, &stop3, place)));
                     });
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -673,36 +905,6 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
         #[cfg(test)]
         ip,
     })
-}
-
-/// A client's place, and where a wrong password's answer waits without it.
-struct Place {
-    client: Client,
-    waiting: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl Place {
-    /// Waits `wait` (or until the server stops) in a waiting place, the client's given up; none when all
-    /// [`MAX_WAITING`] are taken.
-    fn wait(self, wait: Duration, stop: &AtomicBool) {
-        if wait.is_zero() {
-            return;
-        }
-        let taken = self.waiting.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_WAITING).then_some(n + 1));
-        if taken.is_err() {
-            return;
-        }
-        let _waiting = Client(self.waiting.clone());
-        drop(self.client);
-        let until = std::time::Instant::now() + wait;
-        while !stop.load(Ordering::Acquire) {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            std::thread::sleep(left.min(Duration::from_millis(100)));
-        }
-    }
 }
 
 /// Whether the opening request may come in: one a web page made is refused (a page someone opened is not to reach the
@@ -737,10 +939,21 @@ fn random_text() -> Option<String> {
     random_bytes::<24>().map(|b| base64::engine::general_purpose::STANDARD.encode(b))
 }
 
-/// One client (from `ip`, in `place`): Hello, Identify (authenticated: one try; a wrong one answered after its
-/// address's wait, [`Fails`]), then requests until it leaves or the server stops. What it asked and is still unanswered
-/// when it leaves is withdrawn. An opening from a web page is refused.
-fn serve(conn: TcpStream, ip: IpAddr, password: &str, ask: &async_channel::Sender<Ask>, stop: &AtomicBool, fails: &Fails, place: Place) {
+/// Closes `ws` with obs-websocket's "authentication failed" and `reason`.
+fn refuse(ws: &mut tungstenite::WebSocket<Deadlined>, reason: &str) {
+    let frame = tungstenite::protocol::CloseFrame {
+        code: tungstenite::protocol::frame::coding::CloseCode::Library(4009),
+        // (a close frame's reason is at most 123 bytes)
+        reason: reason.char_indices().take_while(|(i, c)| i + c.len_utf8() <= 123).map(|(_, c)| c).collect::<String>().into(),
+    };
+    let _ = ws.close(Some(frame));
+    let _ = ws.flush();
+}
+
+/// One client, in its `place`: Hello, Identify (authenticated, one try, within the [`Limits`] of who it is), then
+/// requests until it leaves or the server stops. What it asked and is still unanswered when it leaves is withdrawn. An
+/// opening from a web page is refused.
+fn serve(conn: TcpStream, password: &str, ask: &async_channel::Sender<Ask>, stop: &AtomicBool, place: Place) {
     let _ = conn.set_nonblocking(false);
     let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
     // (a second handle on the connection, to see the client leave while a request of it waits for the studio)
@@ -776,16 +989,21 @@ fn serve(conn: TcpStream, ip: IpAddr, password: &str, ask: &async_channel::Sende
         match (v["op"].as_u64(), identified) {
             (Some(1), false) => {
                 let given = v["d"]["authentication"].as_str().unwrap_or_default();
-                // the password first: the right one always enters; a wrong one is answered after its address's wait
-                if !same(given, &expected) {
-                    place.wait(fails.failed(ip), stop);
-                    let frame = tungstenite::protocol::CloseFrame {
-                        code: tungstenite::protocol::frame::coding::CloseCode::Library(4009),
-                        reason: "Authentication failed".into(),
-                    };
-                    let _ = ws.close(Some(frame));
-                    let _ = ws.flush();
-                    return;
+                // a limited peer: a try of its own first (without one, nothing is compared), and the answer at the same
+                // moment whether the password is right or not
+                let turn = match place.peer {
+                    Peer::Own => None,
+                    peer => match place.limits.turn(peer) {
+                        Some(turn) => Some(turn),
+                        None => return refuse(&mut ws, cast_core::tr("Too many tries from here: try again later.")),
+                    },
+                };
+                let right = same(given, &expected);
+                if let Some(turn) = &turn {
+                    turn.wait(stop);
+                }
+                if !right {
+                    return refuse(&mut ws, "Authentication failed");
                 }
                 identified = true;
                 ws.get_mut().until = None;
@@ -1201,116 +1419,203 @@ mod tests {
         assert_eq!(decide(true, false, &paused, Some(false)), Ok(AfterYes::Nothing), "resumed a moment ago");
     }
 
-    /// F23: wrong passwords from one address are answered later and later (the first three at once, then after 1 s, 2,
-    /// 4… up to 10 min), an IPv6 device by its /64 and an IPv4 one written as IPv6 as itself.
+    /// The kernel says whose a socket is: the owner of a real connection of this test (this user: the person, not
+    /// limited); nobody for ends no socket has (another user, limited); a device by its address, an IPv6 one by its /64.
     #[test]
-    fn wrong_passwords_wait_longer_each_time() {
-        let f = Fails::default();
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        for _ in 0..FREE_TRIES {
-            assert_eq!(f.failed(ip), Duration::ZERO, "the first tries are answered at once");
+    fn the_kernel_says_whose_socket_it_is() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let here = listener.local_addr().unwrap();
+        let client = TcpStream::connect(here).unwrap();
+        let (_server_end, peer) = listener.accept().unwrap();
+        // SAFETY: geteuid has no preconditions
+        assert_eq!(socket_owner(peer, here), Some(unsafe { libc::geteuid() }));
+        assert_eq!(peer_of(peer, here), Peer::Own);
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 {
+            socket_owner(peer, here);
         }
-        assert_eq!(f.failed(ip), FIRST_WAIT);
-        assert_eq!(f.failed(ip), FIRST_WAIT * 2);
-        assert_eq!(f.failed("::ffff:127.0.0.1".parse().unwrap()), FIRST_WAIT * 4, "the same IPv4 address written as IPv6");
-        assert_eq!(Fails::wait_after(200), LONGEST_WAIT, "never longer than the longest");
-        assert_eq!(f.failed("127.0.0.2".parse().unwrap()), Duration::ZERO, "another address has its own count");
-        let (a, b): (IpAddr, IpAddr) = ("2001:db8:1:2::10".parse().unwrap(), "2001:db8:1:2:ffff::99".parse().unwrap());
-        for _ in 0..FREE_TRIES {
-            f.failed(a);
-        }
-        assert_eq!(f.failed(b), FIRST_WAIT, "the same /64: the same device");
-        assert_eq!(f.failed("2001:db8:1:3::10".parse().unwrap()), Duration::ZERO);
+        assert!(t0.elapsed() < Duration::from_millis(500), "at once, however many sockets there are: {:?}", t0.elapsed());
+        let gone: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert_eq!(socket_owner(gone, here), None);
+        assert_eq!(peer_of(gone, here), Peer::OtherUser(None), "this computer, nobody found: another user");
+        let lan: SocketAddr = "192.168.0.5:4455".parse().unwrap();
+        assert_eq!(peer_of("192.0.2.7:5000".parse().unwrap(), lan), Peer::Device("192.0.2.7".parse().unwrap()));
+        assert_eq!(peer_of("[::ffff:192.0.2.7]:5000".parse().unwrap(), lan), Peer::Device("192.0.2.7".parse().unwrap()));
+        assert_eq!(peer_of("[2001:db8:1:2:ffff::99]:5000".parse().unwrap(), lan), Peer::Device("2001:db8:1:2::".parse().unwrap()));
+        drop(client);
     }
 
-    /// Identifies on the server at `port` with `password`, as `origin` when given: Identified, or the close frame's code
-    /// and reason (or the refused opening's status), and how long the answer took.
-    fn identify_as(port: u16, password: &str, origin: Option<&str>) -> (Result<(), (u16, String)>, Duration) {
+    /// Each limited peer has its places and its bucket; the person's own programs have theirs, which no other peer's
+    /// connections take.
+    #[test]
+    fn each_peer_has_its_own_limits() {
+        let limits = Arc::new(Limits::default());
+        let (other, device) = (Peer::OtherUser(Some(4242)), Peer::Device("192.0.2.1".parse().unwrap()));
+        let held: Vec<Place> = (0..PLACES_EACH).map(|_| limits.place(other).unwrap()).collect();
+        assert!(limits.place(other).is_none(), "{PLACES_EACH} places each");
+        let more: Vec<Place> =
+            (0..MAX_CLIENTS - PLACES_EACH).map(|i| limits.place(Peer::Device(IpAddr::from([192, 0, 2, 100 + i as u8]))).unwrap()).collect();
+        assert!(limits.place(device).is_none(), "{MAX_CLIENTS} of the limited at most");
+        let own: Vec<Place> = (0..MAX_CLIENTS).map(|_| limits.place(Peer::Own).expect("the person's places are their own")).collect();
+        assert!(limits.place(Peer::Own).is_none());
+        drop((own, more));
+        // the bucket: a try per Identify, one at a time
+        for _ in 0..TRIES as usize {
+            let turn = limits.turn(other).unwrap();
+            assert!(limits.turn(other).is_none(), "one Identify at a time");
+            drop(turn);
+        }
+        assert!(limits.turn(other).is_none(), "no try left");
+        limits.others().each.get_mut(&other).unwrap().at -= ONE_TRY_EVERY;
+        assert!(limits.turn(other).is_some(), "one more after a while");
+        let _device = limits.place(device).unwrap();
+        assert!(limits.turn(device).is_some(), "another peer's bucket is its own");
+        assert!(limits.turn(Peer::Device("192.0.2.200".parse().unwrap())).is_none(), "none for a peer with no place");
+        drop(held);
+    }
+
+    /// What a client got for its Identify ([`identify_from`]).
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Entered,
+        /// Compared, and wrong.
+        Wrong,
+        /// Closed without comparing: no try left, or another being answered.
+        TooMany,
+        /// No place for it: closed before the opening.
+        TurnedAway,
+        /// The opening refused with this HTTP status.
+        Refused(u16),
+    }
+
+    /// A connection to 127.0.0.1:`port` from `from` (127.0.0.2 is as much this computer as 127.0.0.1).
+    fn connect_from(from: std::net::Ipv4Addr, port: u16) -> std::io::Result<TcpStream> {
+        use std::os::fd::FromRawFd as _;
+        let at = |ip: std::net::Ipv4Addr, port: u16| libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr { s_addr: u32::from(ip).to_be() },
+            sin_zero: [0; 8],
+        };
+        let (me, to, len) = (at(from, 0), at(std::net::Ipv4Addr::LOCALHOST, port), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t);
+        // SAFETY: a new socket, owned by the TcpStream at once; two addresses of the right type and length
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let s = TcpStream::from_raw_fd(fd);
+            if libc::bind(fd, (&raw const me).cast(), len) != 0 || libc::connect(fd, (&raw const to).cast(), len) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(s)
+        }
+    }
+
+    /// Identifies on the server at `port`, from `from`, with `password` (and `origin`, when given): what it got, and how
+    /// long the Identify took to be answered.
+    fn identify_from(from: std::net::Ipv4Addr, port: u16, password: &str, origin: Option<&str>) -> (Outcome, Duration) {
         use tungstenite::client::IntoClientRequest as _;
-        let t0 = std::time::Instant::now();
         let mut req = format!("ws://127.0.0.1:{port}").into_client_request().unwrap();
         if let Some(o) = origin {
             req.headers_mut().insert("Origin", o.parse().unwrap());
         }
-        // (a place may be taken for a moment by another try's opening)
-        let mut ws = loop {
-            match tungstenite::connect(req.clone()) {
-                Ok((ws, _)) => break ws,
-                Err(tungstenite::Error::Http(r)) => return (Err((r.status().as_u16(), String::new())), t0.elapsed()),
-                Err(e) if t0.elapsed() > Duration::from_secs(5) => panic!("{e}"),
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
+        let stream = connect_from(from, port).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut ws = match tungstenite::client::client(req, stream) {
+            Ok((ws, _)) => ws,
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r))) => return (Outcome::Refused(r.status().as_u16()), Duration::ZERO),
+            Err(_) => return (Outcome::TurnedAway, Duration::ZERO),
         };
-        let Ok(tungstenite::Message::Text(t)) = ws.read() else { panic!("Hello") };
-        let hello: Value = serde_json::from_str(&t).unwrap();
+        let hello: Value = match ws.read() {
+            Ok(tungstenite::Message::Text(t)) => serde_json::from_str(&t).unwrap(),
+            _ => return (Outcome::TurnedAway, Duration::ZERO),
+        };
         let (salt, challenge) = (hello["d"]["authentication"]["salt"].as_str().unwrap(), hello["d"]["authentication"]["challenge"].as_str().unwrap());
         let auth = auth_string(password, salt, challenge);
         let t0 = std::time::Instant::now();
         ws.send(tungstenite::Message::text(json!({"op": 1, "d": {"rpcVersion": 1, "authentication": auth}}).to_string())).unwrap();
-        let answer = match ws.read() {
-            Ok(tungstenite::Message::Text(t)) if serde_json::from_str::<Value>(&t).unwrap()["op"] == 2 => Ok(()),
-            Ok(tungstenite::Message::Close(Some(f))) => Err((f.code.into(), f.reason.to_string())),
-            Ok(tungstenite::Message::Close(None)) | Err(_) => Err((0, String::new())),
+        let outcome = match ws.read() {
+            Ok(tungstenite::Message::Text(t)) if serde_json::from_str::<Value>(&t).unwrap()["op"] == 2 => Outcome::Entered,
+            Ok(tungstenite::Message::Close(Some(f))) if f.reason == "Authentication failed" => Outcome::Wrong,
+            Ok(tungstenite::Message::Close(Some(f))) if f.reason == cast_core::tr("Too many tries from here: try again later.") => Outcome::TooMany,
             other => panic!("{other:?}"),
         };
-        (answer, t0.elapsed())
+        (outcome, t0.elapsed())
     }
 
-    /// F23, the class: a program guessing without end from the same address (127.0.0.1 is every program here) and the
-    /// person's Stream Deck with the right password coming in meanwhile. The right one always enters at once, also while
-    /// many guesses wait for their answers; the guesses stay slow (each answered after its wait, which the right one
-    /// does not shorten). Before, after three wrong ones the right one was refused for up to 10 min.
-    #[test]
-    fn the_right_password_enters_while_another_program_guesses() {
-        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
-        let (tx, _rx) = async_channel::unbounded();
-        let server = start(&settings, tx).unwrap();
-        let port = server.port();
-        let right = || {
-            let (answer, took) = identify_as(port, "a-password-long-enough", None);
-            assert_eq!(answer, Ok(()), "the right password enters");
-            assert!(took < FIRST_WAIT / 2, "at once: {took:?}");
-        };
-        // one after another, each waiting for its answer
-        let (said, heard) = std::sync::mpsc::channel();
-        let guesser = std::thread::spawn(move || {
-            for _ in 0..FREE_TRIES + 3 {
-                let (answer, took) = identify_as(port, "wrong", None);
-                assert_eq!(answer, Err((4009, "Authentication failed".into())));
-                said.send(took).unwrap();
-            }
-        });
-        let mut took: Vec<Duration> = (0..FREE_TRIES + 1).map(|_| heard.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
-        right();
-        right();
-        took.extend((0..2).map(|_| heard.recv_timeout(Duration::from_secs(10)).unwrap()));
-        guesser.join().unwrap();
-        let n = FREE_TRIES as usize;
-        assert!(took[..n].iter().all(|t| *t < FIRST_WAIT / 2), "the first ones at once: {took:?}");
-        for (k, t) in took[n..].iter().enumerate() {
-            assert!(*t >= FIRST_WAIT * (1 << k), "each wrong one later than the one before, the right ones between them too: {took:?}");
+    /// The tests' peers: 127.0.0.2 is a program of another user, 127.0.0.3 and .4 two devices; the rest is who it is
+    /// (this test's own connections: the person).
+    fn test_peer(peer: SocketAddr, local: SocketAddr) -> Peer {
+        match peer.ip().to_string().as_str() {
+            "127.0.0.2" => Peer::OtherUser(Some(4242)),
+            "127.0.0.3" => Peer::Device("192.0.2.1".parse().unwrap()),
+            "127.0.0.4" => Peer::Device("192.0.2.2".parse().unwrap()),
+            _ => peer_of(peer, local),
         }
-        // many at once: the ones beyond MAX_WAITING are answered at once; the right one still enters, and the waiting
-        // ones are not answered before their wait
-        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let many: Vec<_> = (0..MAX_WAITING + 4)
+    }
+
+    const PERSON: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 1);
+    const OTHER_USER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 2);
+    const DEVICE_A: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 3);
+    const DEVICE_B: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 4);
+    const RIGHT: &str = "a-password-long-enough";
+
+    /// F23, the class: a program of another user guessing with many connections at once, the person's Stream Deck
+    /// coming in meanwhile, and devices of the network. The guesses never go past the bucket and their answers take the
+    /// same time right or wrong; the person always enters at once; a device is limited by its own bucket only; with no
+    /// try left, or another Identify being answered, nothing is compared (the right password too is turned away).
+    /// Before, after three wrong passwords from 127.0.0.1 the right one was refused for up to 10 min; then, a right one
+    /// was answered at once and a wrong one later, and parallel connections guessed without limit.
+    #[test]
+    fn another_user_guessing_never_locks_the_person_out() {
+        let settings = Settings { enabled: true, port: 0, password: RIGHT.into(), lan: false };
+        let (tx, _rx) = async_channel::unbounded();
+        let server = start_with(&settings, tx, test_peer).unwrap();
+        let port = server.port();
+        // the attack: 12 connections at once, again and again, for 2.5 s
+        let t0 = std::time::Instant::now();
+        let attack: Vec<_> = (0..12)
             .map(|_| {
-                let answered = answered.clone();
                 std::thread::spawn(move || {
-                    assert!(identify_as(port, "wrong", None).0.is_err());
-                    answered.fetch_add(1, Ordering::AcqRel);
+                    let mut got = Vec::new();
+                    while t0.elapsed() < Duration::from_millis(2500) {
+                        got.push(identify_from(OTHER_USER, port, "wrong", None));
+                    }
+                    got
                 })
             })
             .collect();
-        let t0 = std::time::Instant::now();
-        while answered.load(Ordering::Acquire) < 4 && t0.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(20));
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(300));
+            let (outcome, took) = identify_from(PERSON, port, RIGHT, None);
+            assert_eq!(outcome, Outcome::Entered, "the person enters during the attack");
+            assert!(took < ANSWER_AFTER, "at once: {took:?}");
         }
-        right();
-        assert_eq!(answered.load(Ordering::Acquire), 4, "the {MAX_WAITING} others still wait for their answers");
-        for t in many {
-            t.join().unwrap();
+        let got: Vec<(Outcome, Duration)> = attack.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        let compared: Vec<&Duration> = got.iter().filter(|(o, _)| *o == Outcome::Wrong).map(|(_, t)| t).collect();
+        let most = TRIES + t0.elapsed().as_secs_f64() / ONE_TRY_EVERY.as_secs_f64();
+        assert!(!compared.is_empty() && compared.len() as f64 <= most, "{} compared of {} tries, {most:.1} at most", compared.len(), got.len());
+        assert!(compared.iter().all(|t| **t >= ANSWER_AFTER), "{compared:?}");
+        assert!(got.iter().all(|(o, _)| matches!(o, Outcome::Wrong | Outcome::TooMany | Outcome::TurnedAway)), "never in");
+        // a device: right or wrong, the answer comes at the same moment
+        let (right, wrong) = (identify_from(DEVICE_A, port, RIGHT, None), identify_from(DEVICE_A, port, "wrong", None));
+        assert_eq!((&right.0, &wrong.0), (&Outcome::Entered, &Outcome::Wrong));
+        for took in [right.1, wrong.1] {
+            assert!(took >= ANSWER_AFTER && took < ANSWER_AFTER + Duration::from_millis(150), "{right:?} {wrong:?}");
         }
+        // its last try, then nothing is compared: the right password is turned away at once
+        assert_eq!(identify_from(DEVICE_A, port, "wrong", None).0, Outcome::Wrong);
+        let (outcome, took) = identify_from(DEVICE_A, port, RIGHT, None);
+        assert_eq!(outcome, Outcome::TooMany, "no try left: not compared");
+        assert!(took < ANSWER_AFTER, "{took:?}");
+        // another device is limited by its own bucket only; while one Identify of it is answered, a second is not
+        // compared
+        let first = std::thread::spawn(move || identify_from(DEVICE_B, port, RIGHT, None));
+        std::thread::sleep(ANSWER_AFTER / 3);
+        assert_eq!(identify_from(DEVICE_B, port, RIGHT, None).0, Outcome::TooMany, "one at a time: not compared");
+        assert_eq!(first.join().unwrap().0, Outcome::Entered);
+        assert_eq!(identify_from(PERSON, port, RIGHT, None).0, Outcome::Entered);
         let mut server = server;
         server.stop();
     }
@@ -1337,13 +1642,13 @@ mod tests {
         assert!(!opening_allowed(&req(Some("http://site.example:4455"), "site.example:4455")), "DNS rebinding");
         assert!(!opening_allowed(&req(Some("http://127.0.0.1:4455"), "")), "no Host");
         // through the server
-        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
+        let settings = Settings { enabled: true, port: 0, password: RIGHT.into(), lan: false };
         let (tx, _rx) = async_channel::unbounded();
         let server = start(&settings, tx).unwrap();
         let port = server.port();
-        assert_eq!(identify_as(port, "a-password-long-enough", Some("https://site.example")).0, Err((403, String::new())));
-        assert_eq!(identify_as(port, "a-password-long-enough", Some(&format!("http://127.0.0.1:{port}"))).0, Ok(()));
-        assert_eq!(identify_as(port, "a-password-long-enough", None).0, Ok(()));
+        assert_eq!(identify_from(PERSON, port, RIGHT, Some("https://site.example")).0, Outcome::Refused(403));
+        assert_eq!(identify_from(PERSON, port, RIGHT, Some(&format!("http://127.0.0.1:{port}"))).0, Outcome::Entered);
+        assert_eq!(identify_from(PERSON, port, RIGHT, None).0, Outcome::Entered);
         let mut server = server;
         server.stop();
     }
