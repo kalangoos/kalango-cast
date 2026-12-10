@@ -61,24 +61,38 @@ fn hevc_type(nal: &[u8]) -> u8 {
 /// after the first frames this does not allocate). Parameter sets and access unit delimiters are left out (they
 /// live in the sample description). Returns whether the access unit is a random access point (IDR / IRAP).
 pub fn annexb_to_sample(codec: VideoCodec, annexb: &[u8], out: &mut Vec<u8>) -> bool {
+    to_sample(codec, annexb, |_| false, out)
+}
+
+/// [`annexb_to_sample`] for a track whose description was made from `described` (the encoder's parameter sets, Annex
+/// B): a parameter set of the access unit that is not byte for byte one of those stays in the sample, so slices that
+/// name it still decode. The file never depends on the encoder giving every IDR the very sets of the description (F27:
+/// OpenH264 gave each IDR new ids, the description had id 0, and no frame of the file decoded). Allocates nothing.
+pub fn annexb_to_sample_described(codec: VideoCodec, annexb: &[u8], described: &[u8], out: &mut Vec<u8>) -> bool {
+    to_sample(codec, annexb, |nal| !nal_units(described).any(|d| d == nal), out)
+}
+
+/// The access unit's NAL units behind their lengths; parameter sets only when `keep` says so (AUDs never).
+fn to_sample(codec: VideoCodec, annexb: &[u8], keep: impl Fn(&[u8]) -> bool, out: &mut Vec<u8>) -> bool {
     out.clear();
     let mut key = false;
     for nal in nal_units(annexb) {
         if nal.is_empty() {
             continue;
         }
-        let skip = match codec {
+        let (param, aud) = match codec {
             VideoCodec::H264 => {
                 let t = h264_type(nal);
                 key |= t == 5;
-                matches!(t, 7..=9)
+                (matches!(t, 7 | 8), t == 9)
             }
             VideoCodec::Hevc => {
                 let t = hevc_type(nal);
                 key |= (16..=23).contains(&t);
-                matches!(t, 32..=35)
+                (matches!(t, 32..=34), t == 35)
             }
         };
+        let skip = aud || (param && !keep(nal));
         if !skip {
             out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             out.extend_from_slice(nal);
@@ -245,6 +259,30 @@ mod tests {
         let p_frame = [0, 0, 0, 1, 0x41, 0x9a, 0x00, 0x10];
         assert!(!annexb_to_sample(VideoCodec::H264, &p_frame, &mut out));
         assert_eq!(out, [0, 0, 0, 4, 0x41, 0x9a, 0x00, 0x10]);
+    }
+
+    /// Parameter sets that are the description's stay out of the samples; others (new ids from an encoder that changes
+    /// them, F27) stay in, before the slice that names them.
+    #[test]
+    fn parameter_sets_not_in_the_description_stay_in_the_sample() {
+        let described: &[u8] = &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0x8c, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80];
+        let same: &[u8] =
+            &[0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0x8c, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88];
+        let mut out = Vec::new();
+        assert!(annexb_to_sample_described(VideoCodec::H264, same, described, &mut out));
+        assert_eq!(out, vec![0, 0, 0, 2, 0x65, 0x88], "the description's own sets and the AUD left out");
+        // the same IDR with sets of other ids (another PPS byte): kept, in order, behind their lengths
+        let other: &[u8] = &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0x8d, 0, 0, 0, 1, 0x68, 0xcf, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88];
+        assert!(annexb_to_sample_described(VideoCodec::H264, other, described, &mut out));
+        assert_eq!(out, vec![0, 0, 0, 5, 0x67, 0x42, 0xc0, 0x1f, 0x8d, 0, 0, 0, 4, 0x68, 0xcf, 0x3c, 0x80, 0, 0, 0, 2, 0x65, 0x88]);
+        // the plain form leaves every set out, whatever it is
+        assert!(annexb_to_sample(VideoCodec::H264, other, &mut out));
+        assert_eq!(out, vec![0, 0, 0, 2, 0x65, 0x88]);
+        // HEVC: a VPS/SPS/PPS not described stays; the AUD (35) never
+        let hevc_described: &[u8] = &[0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0xc1];
+        let hevc: &[u8] = &[0, 0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1, 0x44, 0x01, 0xc2, 0, 0, 0, 1, 0x26, 0x01, 0xaf];
+        assert!(annexb_to_sample_described(VideoCodec::Hevc, hevc, hevc_described, &mut out));
+        assert_eq!(out, vec![0, 0, 0, 3, 0x44, 0x01, 0xc2, 0, 0, 0, 3, 0x26, 0x01, 0xaf]);
     }
 
     #[test]

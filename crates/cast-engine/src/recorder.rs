@@ -1682,7 +1682,8 @@ impl VideoState {
             return Some((pts, forced));
         }
         let mut sample = self.pool.get();
-        let key = avc::annexb_to_sample(self.codec, &self.out.data, &mut sample) || self.out.keyframe;
+        // (the encoder's parameter sets are the track's description: the main encoder is never reconfigured)
+        let key = avc::annexb_to_sample_described(self.codec, &self.out.data, enc.parameter_sets(), &mut sample) || self.out.keyframe;
         if key {
             self.last_key_pts = Some(pts);
         }
@@ -1722,7 +1723,7 @@ impl VideoState {
                 continue;
             }
             let mut sample = self.pool.get();
-            let k_key = avc::annexb_to_sample(self.codec, &e.out.data, &mut sample) || e.out.keyframe;
+            let k_key = avc::annexb_to_sample_described(self.codec, &e.out.data, enc.parameter_sets(), &mut sample) || e.out.keyframe;
             if k_key {
                 e.last_key_pts = Some(pts);
             }
@@ -3282,10 +3283,8 @@ impl Recorder {
         let t0 = std::time::Instant::now();
         let caps = cast_encode::probe();
         timing("start: encoders probed", t0);
-        let kind = cast_encode::choose(&caps, options.encoder, options.codec).ok_or_else(|| {
-            let why: Vec<String> = caps.iter().filter_map(|c| c.reason.as_ref().map(|r| format!("{}: {r}", c.kind.name()))).collect();
-            format!("{} ({})", tr("No encoder available for this codec"), why.join("; "))
-        })?;
+        let kind =
+            cast_encode::choose(&caps, options.encoder, options.codec).ok_or_else(|| cast_encode::why_none(&caps, options.encoder, options.codec))?;
         let cursor = if options.cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         // a scene opens a stream per layer (its compositor's job); one source opens its own here
         let stream = match (&options.scene, &options.source) {
