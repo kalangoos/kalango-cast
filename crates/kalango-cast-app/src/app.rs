@@ -2924,11 +2924,25 @@ impl App {
             row.append(&ic);
             let l = label(&cast_core::text::humane(&b.text), &["t12", "semibold"]);
             l.set_hexpand(true);
+            // (the whole row's width: the page's labels start at their own)
+            l.set_halign(gtk::Align::Fill);
             l.set_wrap(true);
             l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
             l.set_max_width_chars(1);
             l.set_xalign(0.0);
             row.append(&l);
+            // a recording saved opens its folder from its own banner too
+            if b.close == Some(BannerClose::Saved) {
+                let open = gtk::Button::builder().label(tr("Show in folder")).css_classes(["banner-ok"]).valign(gtk::Align::Start).build();
+                let app = self.clone();
+                open.connect_clicked(move |_| {
+                    let path = app.model.borrow().saved_path.clone();
+                    if let Some(p) = path {
+                        crate::dialogs::reveal(app.w.window.upcast_ref(), crate::dialogs::Reveal::FileIn(p.into()));
+                    }
+                });
+                row.append(&open);
+            }
             if let Some(msg) = b.close.and_then(|c| c.msg()) {
                 let x = gtk::Button::builder()
                     .child(&crate::ui::widgets::icon("close", 14, &["text2"]))
