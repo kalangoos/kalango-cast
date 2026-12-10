@@ -713,8 +713,10 @@ programa que a iniciou com a aprovação da pessoa (ou um processo seguinte do m
 e para a janela — pausar e retomar seguem a mesma regra, então quem pausou pode retomar e uma gravação nunca fica presa
 na pausa sem a janela; começar a transmissão, só a janela; qualquer outro recebe -32009 ou -32003 (num serviço com
 `consent = "allow"` não há essa restrição). `record.start` confere a pasta e o arquivo (a pasta existe e dá para
-gravar nela, o arquivo não existe — ou `overwrite`) antes de perguntar à pessoa, e um pedido novo apaga o
-`last_error` da gravação anterior do `record.status`.
+gravar nela, o arquivo não existe — ou `overwrite`) antes de perguntar à pessoa. O `last_error` do `record.status` é o
+erro mais novo para quem lê: a falha da última gravação (só some quando outra gravação começa de fato) ou, para o
+programa que pediu, o fim do seu próprio último pedido que não gravou nada (recusado, negado, expirado), quando é mais
+novo. Um pedido nunca apaga nem esconde a falha de outra gravação para os demais.
 
 ## Peças
 
