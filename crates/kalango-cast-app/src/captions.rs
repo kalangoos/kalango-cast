@@ -5352,9 +5352,9 @@ mod tests {
     fn spanish_stays_picked_while_the_agent_has_it_and_falls_back_when_it_goes() {
         use gtk::prelude::*;
         crate::gtk_thread::on_gtk(|| {
-            let dir = std::env::temp_dir().join(format!("kalango-cast-spanish-stays-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            // (its own choices from a first start, and the kalango-agente put back however it ends)
+            let t = crate::gtk_thread::PageTest::new("spanish-stays");
+            let dir = t.dir().to_path_buf();
             let agent = |name: &str, languages: &str| {
                 let p = dir.join(name);
                 let caps = format!("{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}}{languages}}}");
@@ -5382,10 +5382,8 @@ mod tests {
                 }
                 None
             }
-            let before = std::env::var_os("KALANGO_AGENTE");
             let bin = agent("com", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]");
-            // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
-            unsafe { std::env::set_var("KALANGO_AGENTE", &bin) };
+            t.use_agente(&bin);
             let page = super::page(&mic_on());
             spin(1.5);
             let es = find(page.upcast_ref(), "es").expect("the Español button");
@@ -5413,14 +5411,6 @@ mod tests {
             assert!(es.is_sensitive(), "back: on again");
             assert!(pt.has_css_class("on"), "the choice stays Portuguese until picked again");
             drop(page);
-            // SAFETY: as above
-            unsafe {
-                match &before {
-                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
-                    None => std::env::remove_var("KALANGO_AGENTE"),
-                }
-            }
-            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 
@@ -5431,9 +5421,9 @@ mod tests {
     fn the_spanish_choice_follows_the_kalango_agente() {
         use gtk::prelude::*;
         crate::gtk_thread::on_gtk(|| {
-            let dir = std::env::temp_dir().join(format!("kalango-cast-spanish-page-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            // (its own choices from a first start, and the kalango-agente put back however it ends)
+            let t = crate::gtk_thread::PageTest::new("spanish-page");
+            let dir = t.dir().to_path_buf();
             let agent = |name: &str, languages: &str| {
                 let p = dir.join(name);
                 let caps = format!("{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}}{languages}}}");
@@ -5474,13 +5464,11 @@ mod tests {
                 }
                 false
             }
-            let before = std::env::var_os("KALANGO_AGENTE");
             let why = tr("This kalango-agente does not transcribe in Spanish: update it.");
             // `capacidades` that hangs: off at once and while it hangs (never clickable before it answered)
             let hangs = dir.join("trava");
             cast_core::fork::write_program(&hangs, "#!/bin/sh\n# kalango-agente:comando:capacidades\nsleep 30\n").unwrap();
-            // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
-            unsafe { std::env::set_var("KALANGO_AGENTE", &hangs) };
+            t.use_agente(&hangs);
             let page = super::page(&mic_on());
             let es = find(page.upcast_ref(), "es").expect("the Español button");
             assert!(!es.is_sensitive(), "off at once");
@@ -5489,8 +5477,7 @@ mod tests {
             drop(page);
             // one without Spanish, updated in place to one with it: the page looks again and turns it on
             let updated = agent("atualizado", ",\"transcrever_idiomas\":[\"pt\",\"en\"]");
-            // SAFETY: as above
-            unsafe { std::env::set_var("KALANGO_AGENTE", &updated) };
+            t.use_agente(&updated);
             let page = super::page(&mic_on());
             spin(1.5);
             let es = find(page.upcast_ref(), "es").expect("the Español button");
@@ -5519,8 +5506,7 @@ mod tests {
                 ("com-espanhol", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]", true),
             ] {
                 let bin = agent(name, languages);
-                // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
-                unsafe { std::env::set_var("KALANGO_AGENTE", &bin) };
+                t.use_agente(&bin);
                 let page = super::page(&mic_on());
                 spin(2.0);
                 let es = find(page.upcast_ref(), "es").expect("the Español button");
@@ -5529,14 +5515,6 @@ mod tests {
                 drop(page);
                 spin(0.2);
             }
-            // SAFETY: as above
-            unsafe {
-                match &before {
-                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
-                    None => std::env::remove_var("KALANGO_AGENTE"),
-                }
-            }
-            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 

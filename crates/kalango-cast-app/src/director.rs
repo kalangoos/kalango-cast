@@ -2405,16 +2405,18 @@ mod tests {
     }
 
     /// The page with a kalango-agente like KalangoOS's published one (no `diretor`; an unknown word goes to the general
-    /// agent): built at start it is off and keeps nothing; captions come during a recording; the person turns it on
-    /// ("Proposes"): it stays off and says why; more captions come. That kalango-agente is never called. With one that
-    /// has the command, turning it on asks it.
+    /// agent): at a first start (nothing kept) it is off and keeps nothing; captions come during a recording; the person
+    /// turns it on ("Proposes", then "Acts within limits"): it stays off and says why; more captions come. That
+    /// kalango-agente is never called, not even by a page that comes back with the person's choice kept (on, at "Acts
+    /// within limits"). With one that has the command, a first start is off too (nothing asked while captions come) and
+    /// turning it on asks it; a choice left on comes back on at its level, asking it.
     #[test]
     #[ignore = "needs a display: DISPLAY (the page is built)"]
     fn the_director_never_calls_a_kalango_agente_without_it() {
         on_gtk(move || {
-            let dir = std::env::temp_dir().join(format!("kalango-cast-director-page-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            // (its own choices from a first start, and the kalango-agente put back however it ends)
+            let t = crate::gtk_thread::PageTest::new("director-page");
+            let dir = t.dir().to_path_buf();
             let ctx = glib::MainContext::default();
             let spin = |secs: f64| {
                 let t0 = Instant::now();
@@ -2434,10 +2436,9 @@ mod tests {
                 all.join(" | ")
             };
             let (plain, log) = logging_agente(&dir, "publicado", false);
-            let before = std::env::var_os("KALANGO_AGENTE");
-            // SAFETY: the page tests run one at a time on the GTK thread (on_gtk), and set the variable before reading it
-            unsafe { std::env::set_var("KALANGO_AGENTE", &plain) };
+            t.use_agente(&plain);
             let page = super::page();
+            assert_eq!(picked(&page), vec![tr("Manual").to_string()], "Manual is the level picked at a first start");
             assert!(page_text(&page).contains(off_note()), "off at start");
             say(0, 12);
             spin(3.0);
@@ -2453,20 +2454,34 @@ mod tests {
             assert!(!log.exists(), "turned on twice: still never called ({:?})", std::fs::read_to_string(&log));
             // the page goes (nothing of it keeps listening or asking)
             drop(page);
-            // one with the command: the page still starts off (Manual picked, nothing asked while captions come); turning
-            // it on asks it
-            let (marked, marked_log) = logging_agente(&dir, "integracao", true);
-            // SAFETY: as above
-            unsafe { std::env::set_var("KALANGO_AGENTE", &marked) };
+            spin(0.5);
+            // the person's choice is kept as left (on, at the last level picked), though the Director could not turn on
+            let kept = crate::settings::prefs().director;
+            assert!(kept.on && kept.level == Autonomy::Acts, "the choice as left: {kept:?}");
+            // a page that comes back with that choice, with the same kalango-agente: off, it says why, never calls it
             let page = super::page();
-            assert_eq!(picked(&page), vec![tr("Manual").to_string()], "Manual is the level picked at start");
+            spin(2.0);
+            assert_eq!(picked(&page), vec![tr("Manual").to_string()], "off: {}", page_text(&page));
+            assert!(page_text(&page).contains(no_director()), "it says why: {}", page_text(&page));
+            say(36, 12);
+            spin(3.0);
+            assert!(!log.exists(), "the choice kept never calls it ({:?})", std::fs::read_to_string(&log));
+            drop(page);
+            spin(0.5);
+            // one with the command, at a first start (nothing kept): off (Manual picked, nothing asked while captions
+            // come); turning it on asks it
+            let (marked, marked_log) = logging_agente(&dir, "integracao", true);
+            t.use_agente(&marked);
+            t.choices_in("primeira.json");
+            let page = super::page();
+            assert_eq!(picked(&page), vec![tr("Manual").to_string()], "Manual is the level picked at a first start");
             assert!(page_text(&page).contains(off_note()), "off at start");
-            say(28, 12);
+            say(48, 12);
             spin(3.0);
             assert!(!marked_log.exists(), "off at start, with a kalango-agente that has the command too: never asked");
             press(&page, tr("Proposes"));
             spin(2.0);
-            say(40, 12);
+            say(60, 12);
             spin(5.0);
             let calls = std::fs::read_to_string(&marked_log).unwrap_or_default();
             assert!(calls.lines().any(|l| l == "diretor"), "asked: {calls:?}");
@@ -2474,14 +2489,21 @@ mod tests {
             press(&page, tr("Manual"));
             drop(page);
             spin(1.0);
-            // SAFETY: as above (the real-model test after this one reads the person's own)
-            unsafe {
-                match &before {
-                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
-                    None => std::env::remove_var("KALANGO_AGENTE"),
-                }
-            }
-            let _ = std::fs::remove_dir_all(&dir);
+            assert!(!crate::settings::prefs().director.on, "Manual picked last: kept off");
+            // the first choices again (left on, at "Acts within limits"): with this one the page comes back on at that
+            // level, once it has shown it answers, and asks it only the command
+            std::fs::remove_file(&marked_log).unwrap();
+            t.choices_in("ajustes.json");
+            let page = super::page();
+            spin(2.0);
+            assert_eq!(picked(&page), vec![tr("Acts within limits").to_string()], "back on, as left: {}", page_text(&page));
+            assert!(!page_text(&page).contains(off_note()), "{}", page_text(&page));
+            say(80, 12);
+            spin(5.0);
+            let calls = std::fs::read_to_string(&marked_log).unwrap_or_default();
+            assert!(calls.lines().any(|l| l == "diretor") && calls.lines().all(|l| l == "diretor"), "asked the command: {calls:?}");
+            drop(page);
+            spin(1.0);
         });
     }
 
@@ -2492,9 +2514,9 @@ mod tests {
     #[ignore = "needs a display: DISPLAY (the page is built)"]
     fn a_scene_named_aloud_is_proposed_and_switched_once_approved() {
         on_gtk(move || {
-            let dir = std::env::temp_dir().join(format!("kalango-cast-director-scenes-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            // (its own choices from a first start, and the kalango-agente put back however it ends)
+            let t = crate::gtk_thread::PageTest::new("director-scenes");
+            let dir = t.dir().to_path_buf();
             let ctx = glib::MainContext::default();
             let spin = |secs: f64| {
                 let t0 = Instant::now();
@@ -2508,10 +2530,8 @@ mod tests {
                 texts(page.upcast_ref(), &mut all);
                 all.join(" | ")
             };
-            let before = std::env::var_os("KALANGO_AGENTE");
             let (marked, _log) = logging_agente(&dir, "cenas", true);
-            // SAFETY: the page tests run one at a time on the GTK thread (on_gtk), and set the variable before reading it
-            unsafe { std::env::set_var("KALANGO_AGENTE", &marked) };
+            t.use_agente(&marked);
             let switched = Rc::new(RefCell::new(Vec::new()));
             let recording = Rc::new(Cell::new(true));
             {
@@ -2615,14 +2635,6 @@ mod tests {
             assert_eq!(switched.borrow().len(), 1, "none of it switched anything");
             drop(page);
             spin(0.5);
-            // SAFETY: as above
-            unsafe {
-                match &before {
-                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
-                    None => std::env::remove_var("KALANGO_AGENTE"),
-                }
-            }
-            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 
@@ -2632,9 +2644,9 @@ mod tests {
     #[ignore = "needs a display: DISPLAY (the page is built)"]
     fn a_late_look_never_turns_the_director_on_against_the_person() {
         on_gtk(move || {
-            let dir = std::env::temp_dir().join(format!("kalango-cast-director-latest-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            // (its own choices from a first start, and the kalango-agente put back however it ends)
+            let t = crate::gtk_thread::PageTest::new("director-latest");
+            let dir = t.dir().to_path_buf();
             let ctx = glib::MainContext::default();
             let spin = |secs: f64| {
                 let t0 = Instant::now();
@@ -2653,10 +2665,8 @@ mod tests {
                 texts(page.upcast_ref(), &mut all);
                 all.join(" | ")
             };
-            let before = std::env::var_os("KALANGO_AGENTE");
             let (marked, log) = logging_agente(&dir, "integracao", true);
-            // SAFETY: the page tests run one at a time on the GTK thread (on_gtk), and set the variable before reading it
-            unsafe { std::env::set_var("KALANGO_AGENTE", &marked) };
+            t.use_agente(&marked);
             let page = super::page();
             // both clicks before the look's answer can come (it comes through this thread's main loop)
             press(&page, tr("Proposes"));
@@ -2669,8 +2679,7 @@ mod tests {
             drop(page);
             // found without the command, then updated in place: picking a level again sees the new one
             let (plain, _) = logging_agente(&dir, "atualiza", false);
-            // SAFETY: as above
-            unsafe { std::env::set_var("KALANGO_AGENTE", &plain) };
+            t.use_agente(&plain);
             let page = super::page();
             press(&page, tr("Proposes"));
             spin(2.0);
@@ -2692,14 +2701,6 @@ mod tests {
             spin(4.0);
             let after = std::fs::read_to_string(&newer_log).unwrap_or_default().lines().count();
             assert_eq!(after, asked, "a page that is gone asked again");
-            // SAFETY: as above
-            unsafe {
-                match &before {
-                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
-                    None => std::env::remove_var("KALANGO_AGENTE"),
-                }
-            }
-            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 
@@ -2856,6 +2857,9 @@ mod tests {
     #[ignore = "needs a display and the real local model: DISPLAY, KALANGO_AGENTE and KALANGO_LLAMA_SERVER"]
     fn the_page_proposes_a_chapter_where_the_subject_changes() {
         on_gtk(move || {
+            // its own choices from a first start (none left by a test before it: a level, the permissions); the page
+            // tests before it put the person's kalango-agente back however they end
+            let _t = crate::gtk_thread::PageTest::new("director-chapter");
             let page = super::page();
             // (off until turned on)
             press(&page, tr("Proposes"));
