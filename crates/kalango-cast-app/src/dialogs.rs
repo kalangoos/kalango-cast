@@ -288,7 +288,7 @@ pub fn reveal(parent: &gtk::Window, what: Reveal) {
         if e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled) || e.matches(gio::IOErrorEnum::Cancelled) {
             return;
         }
-        let portal = cast_core::trf("the portal: {why}", &[("why", e.message().to_string())]);
+        let portal = cast_core::trf("the portal: {why}", &[("why", portal_words(&e))]);
         let folder = asked.folder();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
@@ -309,6 +309,29 @@ pub fn reveal(parent: &gtk::Window, what: Reveal) {
     }
 }
 
+/// Why the desktop's portal did not open the folder, in the person's words: its own message is the D-Bus's, in English
+/// ("The name org.freedesktop.FileManager1 was not provided by any .service files").
+fn portal_words(e: &glib::Error) -> String {
+    use gio::IOErrorEnum as Io;
+    let dbus = e.domain() == gio::DBusError::domain() || e.matches(Io::DbusError) || e.message().starts_with("GDBus.Error:");
+    if dbus {
+        return tr("no file manager answered").to_string();
+    }
+    let code = [
+        (Io::NotFound, libc::ENOENT),
+        (Io::PermissionDenied, libc::EACCES),
+        (Io::NotDirectory, libc::ENOTDIR),
+        (Io::TimedOut, libc::ETIMEDOUT),
+        (Io::NoSpace, libc::ENOSPC),
+    ]
+    .into_iter()
+    .find(|(k, _)| e.matches(*k));
+    match code {
+        Some((_, code)) => cast_core::text::os_error(code),
+        None => tr("it could not open it").to_string(),
+    }
+}
+
 /// Runs each of `openers` on `folder` until one does (`dir`, when not empty, is where they are looked for instead of the
 /// PATH: the tests' own): one that ends well, or is still running after `wait`, did. Otherwise what each said.
 fn open_with(openers: &[Opener], dir: &std::ffi::OsStr, folder: &std::path::Path, wait: Duration) -> Result<(), String> {
@@ -325,7 +348,7 @@ fn open_with(openers: &[Opener], dir: &std::ffi::OsStr, folder: &std::path::Path
                 continue;
             }
             Err(e) => {
-                said.push(format!("{}: {e}", o.program));
+                said.push(format!("{}: {}", o.program, cast_core::text::humane(&e.to_string())));
                 continue;
             }
         };
@@ -344,7 +367,7 @@ fn open_with(openers: &[Opener], dir: &std::ffi::OsStr, folder: &std::path::Path
                     return Ok(());
                 }
                 Err(e) => {
-                    said.push(format!("{}: {e}", o.program));
+                    said.push(format!("{}: {}", o.program, cast_core::text::humane(&e.to_string())));
                     break;
                 }
             }
@@ -488,6 +511,24 @@ mod tests {
         assert!(why.starts_with(&format!("gio: {}", cast_core::trf("stopped by signal {signal}", &[("signal", "9".to_string())]))), "{why}");
         assert_eq!(Reveal::FileIn("/a/b/c.mp4".into()).folder(), std::path::PathBuf::from("/a/b"));
         assert_eq!(Reveal::Folder("/a/b".into()).folder(), std::path::PathBuf::from("/a/b"));
+    }
+
+    /// Why the portal did not open it is said in the person's words, never the D-Bus's English (R-sem-ingles: "The name
+    /// org.freedesktop.FileManager1 was not provided by any .service files").
+    #[test]
+    fn the_portals_failure_is_said_in_the_persons_words() {
+        let english =
+            "GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.FileManager1 was not provided by any .service files";
+        for e in [glib::Error::new(gio::DBusError::ServiceUnknown, english), glib::Error::new(gio::IOErrorEnum::DbusError, english)] {
+            assert_eq!(portal_words(&e), tr("no file manager answered"));
+        }
+        let gone = glib::Error::new(gio::IOErrorEnum::NotFound, "No such file or directory");
+        assert_eq!(portal_words(&gone), cast_core::text::os_error(libc::ENOENT));
+        let other = glib::Error::new(gio::IOErrorEnum::Failed, "Operation failed for some English reason");
+        assert_eq!(portal_words(&other), tr("it could not open it"));
+        for e in [gone, other] {
+            assert!(!portal_words(&e).contains(e.message()), "{}", e.message());
+        }
     }
 
     /// Every place that shows a folder goes through [`reveal`] (its fallbacks and its message): GTK's launcher is used

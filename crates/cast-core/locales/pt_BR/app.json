@@ -1418,6 +1418,8 @@
   "Path copied": "Caminho copiado",
   "not installed": "não instalado",
   "the portal: {why}": "o portal: {why}",
+  "no file manager answered": "nenhum gerenciador de arquivos respondeu",
+  "it could not open it": "ele não conseguiu abri-la",
   "ended with code {code}": "terminou com o código {code}",
   "stopped by signal {signal}": "parou pelo sinal {signal}",
   "that address is not one of this computer's": "esse endereço não é deste computador",
