@@ -287,6 +287,10 @@ struct App {
     dialog_enter: Rc<Cell<bool>>,
 }
 
+/// How long the window waits for the service to start a recording (its `deadline_ms`: past it the service never starts
+/// it).
+const START_WAIT: Duration = Duration::from_secs(40);
+
 /// How long the scene's changes rest before the preview is asked for again.
 const PREVIEW_AFTER: Duration = Duration::from_millis(250);
 
@@ -1364,7 +1368,12 @@ impl App {
                         return;
                     }
                     let t0 = Instant::now();
-                    let answer = client::call(&socket, "record.start", params, Duration::from_secs(40));
+                    // the service never starts it once this window stopped waiting (a service stopped and come back
+                    // later used to start what the window had said failed): the deadline goes with it, and the answer
+                    // is waited for a little past it, so what the service decides by then always arrives here
+                    let mut params = params;
+                    params["deadline_ms"] = json!(cast_core::clock::monotonic_ns() / 1_000_000 + START_WAIT.as_millis() as u64);
+                    let answer = client::call(&socket, "record.start", params, START_WAIT + Duration::from_secs(5));
                     // (measured, not guessed: how long the engine took to start, when asked for)
                     if std::env::var_os("KALANGO_CASTD_TIMING").is_some() {
                         eprintln!("kalango-cast-app: timing record.start answered: {} ms", t0.elapsed().as_millis());

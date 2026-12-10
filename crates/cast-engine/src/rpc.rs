@@ -2667,6 +2667,52 @@ pub const EXPIRED: i64 = -32011;
 pub const REPLACED: i64 = -32012;
 /// The error code of a request asked again that its program withdrew (`consent.cancel`).
 pub const WITHDRAWN: i64 = -32013;
+/// The error code of a start nobody waits for any more: past the deadline its program gave (`deadline_ms`), or its
+/// program's connection closed. Nothing was recorded.
+pub const NOBODY_WAITS: i64 = -32014;
+
+/// Who still waits for a start's answer: its program, until the deadline it gave (`deadline_ms`, milliseconds on
+/// `CLOCK_MONOTONIC`, the clock of every process on this computer: when it stops waiting) and while its connection is
+/// open. A start nobody waits for any more never records (a service that was stopped — `kill -STOP` — and came back
+/// later used to start the recording the window had already said failed).
+struct Waiting {
+    deadline_ms: Option<u64>,
+    /// The connection the request came on (its descriptor stays open while the request is handled).
+    conn: Option<std::os::fd::RawFd>,
+}
+
+impl Waiting {
+    fn of(ctx: Option<&ConnCtx>, params: &Value) -> Result<Waiting, RpcError> {
+        let deadline_ms = match params.get("deadline_ms") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| (-32602, format!("deadline_ms: {}", tr("expected milliseconds"))))?),
+        };
+        Ok(Waiting { deadline_ms, conn: ctx.map(|c| lock(&c.out).as_raw_fd()) })
+    }
+
+    /// Err when nobody waits for the answer any more: what the start answers then (nothing was recorded).
+    fn check(&self) -> Result<(), RpcError> {
+        if self.deadline_ms.is_some_and(|d| cast_core::clock::monotonic_ns() / 1_000_000 >= d) {
+            return Err((
+                NOBODY_WAITS,
+                tr("The program that asked had stopped waiting for this start when the service got to it: nothing was recorded").to_string(),
+            ));
+        }
+        if self.conn.is_some_and(hung_up) {
+            return Err((NOBODY_WAITS, tr("The program that asked is gone (its connection closed): nothing was recorded").to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// Whether the other end of connection `fd` closed it (`POLLHUP`: both ways shut; a program that only shut its
+/// writing side still reads the answer).
+fn hung_up(fd: std::os::fd::RawFd) -> bool {
+    let mut p = libc::pollfd { fd, events: 0, revents: 0 };
+    // SAFETY: one pollfd that lives through the call; a zero timeout never blocks.
+    let n = unsafe { libc::poll(&mut p, 1, 0) };
+    n > 0 && p.revents & libc::POLLHUP != 0
+}
 
 /// How a held request ended without being used: what the program that asks again by its id is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4416,6 +4462,10 @@ impl Daemon {
             "consent.cancel" => self.cancel(params, requester_of(ctx)),
             "record.start" => {
                 let t0 = Instant::now();
+                // a start its program stopped waiting for (or whose connection closed) is answered at once, and never
+                // records: looked at here, again before the slow part, and once more before it is published
+                let waiting = Waiting::of(ctx, params)?;
+                waiting.check()?;
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
                 // the live picture goes to the region only the person's app receives
@@ -4592,6 +4642,9 @@ impl Daemon {
                     self.restore_approval(fp, what, facts, used);
                     return Err(e);
                 }
+                // nobody waits for it any more (the window gave up while this service was stopped): nothing starts,
+                // and the approval is not given back (nobody would use it)
+                waiting.check()?;
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
                     let mut slot = self.core.slot.lock();
@@ -4652,8 +4705,11 @@ impl Daemon {
                     _ => None,
                 };
                 let cancelled = cancel.load(Ordering::Acquire);
+                // nobody waits for it any more (its deadline passed during the slow part, or its program is gone):
+                // undone as a cancelled start, before anything is published
+                let abandoned = if cancelled { None } else { waiting.check().err() };
                 let out = match started {
-                    Ok((rec, live, _)) if cancelled => {
+                    Ok((rec, live, _)) if cancelled || abandoned.is_some() => {
                         // the place stays taken while it is undone (the daemon's end waits for it)
                         *slot = Slot::Stopping { id };
                         drop(slot);
@@ -4661,7 +4717,7 @@ impl Daemon {
                         let back = BackToIdle { core: &self.core, id };
                         rec.cancel();
                         drop(back);
-                        Err(app(tr("The start was cancelled").into()))
+                        Err(abandoned.unwrap_or_else(|| app(tr("The start was cancelled").into())))
                     }
                     Ok((rec, live, published)) => {
                         published.store(true, Ordering::Release);
@@ -4687,7 +4743,7 @@ impl Daemon {
                         drop(slot);
                         // the environment failed (the encoder, the compositor), not the request: the approval stands, so
                         // a retry does not ask the person again
-                        if !cancelled && e.environment {
+                        if !cancelled && abandoned.is_none() && e.environment {
                             self.restore_approval(fp, what, facts, used);
                         }
                         Err(app(e.message))
@@ -6991,6 +7047,66 @@ mod tests {
         (Arc::new(d), log)
     }
 
+    /// A start nobody waits for any more never records (round "serviço congelado": with the service stopped by
+    /// `kill -STOP`, the window gave up on Record and said it failed; when the service came back, the recording started
+    /// anyway). Past its program's deadline (`deadline_ms`) when it is read, it is refused before anything is asked or
+    /// started; past it at the end of the slow start, what started is undone before it is published; a start whose
+    /// program closed its connection is refused too. A deadline still ahead starts as always.
+    #[test]
+    fn a_start_nobody_waits_for_never_records() {
+        let dir = scratch("nobody-waits");
+        let now_ms = || cast_core::clock::monotonic_ns() / 1_000_000;
+        let params = |deadline: Option<u64>| {
+            let mut p = json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": dir.join("a.mp4")});
+            if let Some(d) = deadline {
+                p["deadline_ms"] = json!(d);
+            }
+            p
+        };
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: dir.join("a.mp4").display().to_string(), cancels: cancels.clone(), ..Fake::default() };
+        let daemon = |delay: Duration| {
+            let (calls, fake) = (Arc::new(AtomicUsize::new(0)), fake.clone());
+            let c2 = calls.clone();
+            let d = Daemon::default().with_consent(Consent::Allow).with_starter(Arc::new(move |_, _| {
+                c2.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(delay);
+                Ok(Box::new(fake.clone()) as Box<dyn Running>)
+            }));
+            (d, calls)
+        };
+        let gave_up = |r: &Value| r["error"]["code"] == NOBODY_WAITS;
+        // read after its deadline (the service was stopped meanwhile): refused, nothing started
+        let (d, calls) = daemon(Duration::ZERO);
+        let r = call(&d, "record.start", params(Some(now_ms().saturating_sub(1))));
+        assert!(gave_up(&r), "{r}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing was started");
+        assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], false);
+        // its deadline passes during the slow start: undone, never published
+        let (d, calls) = daemon(Duration::from_millis(400));
+        let r = call(&d, "record.start", params(Some(now_ms() + 150)));
+        assert!(gave_up(&r), "{r}");
+        assert_eq!((calls.load(Ordering::SeqCst), cancels.load(Ordering::SeqCst)), (1, 1), "started, then undone");
+        assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], false);
+        // its program closed the connection before the service read it: refused, nothing started
+        let (d, calls) = daemon(Duration::ZERO);
+        let (gone, peer) = conn(1, my_uid());
+        drop(peer);
+        let r = call_from(&d, &gone, "record.start", params(None));
+        assert!(gave_up(&r), "{r}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // a deadline still ahead (and a connection open): recorded as always
+        let (d, calls) = daemon(Duration::ZERO);
+        let (here, _peer) = conn(2, my_uid());
+        let r = call_from(&d, &here, "record.start", params(Some(now_ms() + 60_000)));
+        assert!(r.get("result").is_some(), "{r}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], true);
+        let _ = call(&d, "record.stop", json!({}));
+        assert!(call(&d, "record.start", json!({"deadline_ms": "soon"}))["error"]["code"] == -32602, "a deadline is a number");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn status_and_stop_answer_while_a_start_is_under_way() {
         let (stopped, cancels, published) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
@@ -9113,6 +9229,14 @@ mod tests {
         conn_of(id, uid, Some((10_000 + id as u32, 1)))
     }
 
+    /// A connection `id` whose other end stays open for good, for a test that builds its own [`ConnCtx`] from it (a
+    /// connection its program closed is one nobody waits on: a start on it never records).
+    fn open_conn(id: u64, uid: u32) -> ConnCtx {
+        let (c, peer) = conn(id, uid);
+        std::mem::forget(peer);
+        c
+    }
+
     /// A connection `id` from `process` (its pid and start; None: a process the kernel did not name).
     fn conn_of(id: u64, uid: u32, process: Option<(u32, u64)>) -> (ConnCtx, BufReader<UnixStream>) {
         watch();
@@ -9602,7 +9726,7 @@ mod tests {
         let me = my_uid();
         let (stranger, _s) = conn(1, me.wrapping_add(1));
         assert_eq!(call_from(&d, &stranger, "consent.handler.register", json!({"secret": SECRET}))["error"]["code"], NOT_HANDLER);
-        let unknown = ConnCtx { uid: None, ..conn(3, me).0 };
+        let unknown = ConnCtx { uid: None, ..open_conn(3, me) };
         assert_eq!(call_from(&d, &unknown, "consent.handler.register", json!({"secret": SECRET}))["error"]["code"], NOT_HANDLER);
         assert_eq!(d.handle(r#"{"jsonrpc":"2.0","id":1,"method":"consent.handler.register"}"#).unwrap()["error"]["code"], NOT_HANDLER);
         assert_eq!(call_from(&d, &stranger, "capabilities", json!({}))["result"]["consent_handler"], false, "nothing registered");
@@ -9878,7 +10002,7 @@ mod tests {
         }));
         assert!(call_from(&d, &ui, "live.stop", json!({})).get("error").is_none());
         ending_rx.recv_timeout(Duration::from_secs(3)).expect("the first watcher saw its live over");
-        let (d2, ui2) = (d.clone(), conn(1, my_uid()).0);
+        let (d2, ui2) = (d.clone(), open_conn(1, my_uid()));
         let started = std::thread::spawn(move || call_from(&d2, &ui2, "live.start", dest));
         assert!(started.join().unwrap().get("error").is_none());
         // the app no longer asks: the new live, watched, ends
@@ -10202,7 +10326,7 @@ mod tests {
         // asking again for the held one is not a new question
         assert_eq!(call_from(&d, &flooder, "record.start", start_params(&dir.join("f0.mp4")))["error"]["code"], CONSENT_REQUIRED);
         // the window asks: at once, whatever the flood did
-        let window = ConnCtx { id: 9, uid: Some(my_uid()), pid: ui.pid, start: ui.start, exe: None, pidfd: None, out: conn(9, my_uid()).0.out };
+        let window = ConnCtx { id: 9, uid: Some(my_uid()), pid: ui.pid, start: ui.start, exe: None, pidfd: None, out: open_conn(9, my_uid()).out };
         let mine = call_from(&d, &window, "record.start", start_params(&dir.join("mine.mp4")));
         assert_eq!(mine["error"]["code"], CONSENT_REQUIRED, "{mine}");
         assert_eq!(next_event(&mut ui_in)["type"], "consent_superseded");
@@ -10332,7 +10456,7 @@ mod tests {
         let start = process_start(me).unwrap();
         let mine = exe_of(me).unwrap();
         let (base, _b) = conn(1, my_uid());
-        let accepted = |exe: Option<Exe>| ConnCtx { pid: Some(me), start: Some(start), exe, ..conn(1, my_uid()).0 };
+        let accepted = |exe: Option<Exe>| ConnCtx { pid: Some(me), start: Some(start), exe, ..open_conn(1, my_uid()) };
         // it connected as python3 and runs this test binary now
         let python = Exe { path: "/usr/bin/python3".into(), dev: mine.dev, ino: mine.ino.wrapping_add(1) };
         let r = call_from(&d, &accepted(Some(python)), "record.start", start_params(&dir.join("a.mp4")));
@@ -10488,7 +10612,7 @@ mod tests {
         let pidfd = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
         let start = process_start(pid).unwrap_or(1);
         child.wait().unwrap();
-        let gone = ConnCtx { pid: Some(pid), start: Some(start), exe: None, pidfd: Some(pidfd), ..conn(1, my_uid()).0 };
+        let gone = ConnCtx { pid: Some(pid), start: Some(start), exe: None, pidfd: Some(pidfd), ..open_conn(1, my_uid()) };
         let r = call_from(&d, &gone, "record.start", start_params(&dir.join("a.mp4")));
         assert_eq!(r["error"]["code"], -32000, "{r}");
         assert!(r["error"]["message"]
@@ -10499,7 +10623,7 @@ mod tests {
         // this process, known without a pidfd: asked, and said not verified
         let me = std::process::id();
         let exe = exe_of(me);
-        let unverified = ConnCtx { pid: Some(me), start: process_start(me), exe: exe.clone(), pidfd: None, ..conn(2, my_uid()).0 };
+        let unverified = ConnCtx { pid: Some(me), start: process_start(me), exe: exe.clone(), pidfd: None, ..open_conn(2, my_uid()) };
         assert_eq!(call_from(&d, &unverified, "record.start", start_params(&dir.join("b.mp4")))["error"]["code"], CONSENT_REQUIRED);
         let expected = trf("pid {pid} · {exe} (not verified)", &[("exe", quote_short(&exe.unwrap().path)), ("pid", me.to_string())]);
         assert!(matches!(log.lock().unwrap().last(), Some(Event::ConsentRequested { facts, .. }) if facts.program == expected));
@@ -10921,8 +11045,8 @@ mod tests {
     fn who_asks_is_known_only_by_pid_and_start() {
         let (c, _r) = conn(1, my_uid());
         assert_eq!(requester_of(Some(&c)), Some((10_001, 1)));
-        assert_eq!(requester_of(Some(&ConnCtx { pid: Some(0), ..conn(2, my_uid()).0 })), None, "pid 0");
-        assert_eq!(requester_of(Some(&ConnCtx { start: None, ..conn(3, my_uid()).0 })), None, "no start");
+        assert_eq!(requester_of(Some(&ConnCtx { pid: Some(0), ..open_conn(2, my_uid()) })), None, "pid 0");
+        assert_eq!(requester_of(Some(&ConnCtx { start: None, ..open_conn(3, my_uid()) })), None, "no start");
         assert_eq!(requester_of(None), Some((0, 0)));
         let mine = process_start(std::process::id()).expect("this process's start");
         assert_eq!(process_start(std::process::id()), Some(mine), "the same each time");
@@ -11484,7 +11608,7 @@ mod tests {
         assert!(fd >= 0, "pidfd_open");
         // SAFETY: `fd` was just opened for us above.
         let pidfd = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
-        ConnCtx { pid: Some(pid), start: process_start(pid), exe: exe_of(pid), pidfd: Some(pidfd), ..conn(id, my_uid()).0 }
+        ConnCtx { pid: Some(pid), start: process_start(pid), exe: exe_of(pid), pidfd: Some(pidfd), ..open_conn(id, my_uid()) }
     }
 
     /// The last question's code and facts.
