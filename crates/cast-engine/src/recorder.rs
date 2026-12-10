@@ -1882,11 +1882,10 @@ impl VideoSink for VideoState {
 
 struct AudioTrackState {
     timeline: AudioTimeline,
-    encoder: OpusEncoder,
-    /// Samples waiting to fill a 20 ms frame.
-    pending: Vec<f32>,
-    /// Media time of the next packet.
-    packets: u64,
+    /// The sample (of media time, at 48 kHz) of its next one, once it gave its first.
+    at: Option<u64>,
+    /// It gave something (what it gives before the recording's start is not).
+    given: bool,
     /// Muted (`audio.mute`): its samples are made silent before they are encoded and offered to the live.
     mutes: MuteSwitch,
     /// Not the microphone: the computer's sound, a program's or a media file's (muted with the computer's sound).
@@ -1894,20 +1893,22 @@ struct AudioTrackState {
 }
 
 /// The file's sound track of the mix: the first ([`crate::mixdown`]). Each source's is after it, in order.
-const MIX_TRACK: usize = 0;
+const MIX_TRACK: usize = crate::mixdown::MIX;
 
 /// The mix's bitrate: what players, sites and the live hear.
 const MIX_BITRATE: i32 = 160_000;
 
-/// The mix's own track: what sums it and its encoder.
+/// What lets every sound track out ([`crate::mixdown`]): the mix's encoder and each source's.
 struct MixTrack {
     mixdown: crate::mixdown::Mixdown,
     encoder: OpusEncoder,
+    sources: Vec<OpusEncoder>,
 }
 
-/// Where the mix's 20 ms go: its track in the file, and the live, which carries the mix alone.
+/// Where the 20 ms of each sound track go: its track in the file, and for the mix the live too, which carries it alone.
 struct MixOut<'a> {
     encoder: &'a mut OpusEncoder,
+    sources: &'a mut [OpusEncoder],
     pool: &'a Pool,
     mux: &'a SyncSender<MuxMsg>,
     counters: &'a Counters,
@@ -1917,10 +1918,16 @@ struct MixOut<'a> {
 }
 
 impl MixOut<'_> {
-    fn send(&mut self, pts: u64, pcm: &[f32]) {
+    fn send(&mut self, track: usize, pts: u64, pcm: &[f32]) {
         #[cfg(test)]
         if let Some(h) = self.heard {
-            let _ = h.send((MIX_TRACK, pts, pcm.to_vec()));
+            let _ = h.send((track, pts, pcm.to_vec()));
+        }
+        if track != MIX_TRACK {
+            if let Some(enc) = self.sources.get_mut(track - MIX_TRACK - 1) {
+                send_sound(enc, pcm, track, pts, self.pool, self.mux, self.counters);
+            }
+            return;
         }
         send_sound(self.encoder, pcm, MIX_TRACK, pts, self.pool, self.mux, self.counters);
         // (a reused buffer; never waits: a busy live loses it)
@@ -1958,6 +1965,8 @@ struct AudioState {
     tracks: Vec<AudioTrackState>,
     /// The mix (none without a source).
     mix: Option<MixTrack>,
+    /// The sample of media time the clock was last at ([`AudioSink::tick`]): where every track ends at the least.
+    now: u64,
     pool: Pool,
     mux: SyncSender<MuxMsg>,
     counters: Arc<Counters>,
@@ -1985,23 +1994,25 @@ impl AudioState {
         notify: FailNotify,
     ) -> Result<(AudioState, Vec<AudioTrack>), String> {
         let mut audio_tracks = Vec::new();
-        let mix = match targets.is_empty() {
+        let mut mix = match targets.is_empty() {
             true => None,
             false => {
                 let encoder = OpusEncoder::new(2, MIX_BITRATE).map_err(|e| e.0)?;
                 audio_tracks.push(AudioTrack { channels: 2, pre_skip: encoder.pre_skip, input_sample_rate: 48_000, name: tr("Mix").to_string() });
-                Some(MixTrack { mixdown: crate::mixdown::Mixdown::new(crate::mixdown::summed(targets)), encoder })
+                Some(MixTrack { mixdown: crate::mixdown::Mixdown::new(crate::mixdown::summed(targets)), encoder, sources: Vec::new() })
             }
         };
         let mut tracks = Vec::new();
         for (target, name) in targets {
             let enc = OpusEncoder::new(2, 128_000).map_err(|e| e.0)?;
             audio_tracks.push(AudioTrack { channels: 2, pre_skip: enc.pre_skip, input_sample_rate: 48_000, name: name.clone() });
+            if let Some(m) = mix.as_mut() {
+                m.sources.push(enc);
+            }
             tracks.push(AudioTrackState {
                 timeline: AudioTimeline::new(48_000, 10_000_000),
-                encoder: enc,
-                pending: Vec::with_capacity(FRAME_SAMPLES * 2),
-                packets: 0,
+                at: None,
+                given: false,
                 mutes: mutes.clone(),
                 desktop: is_computer_sound(target),
             });
@@ -2012,6 +2023,7 @@ impl AudioState {
             pauses,
             tracks,
             mix,
+            now: 0,
             pool,
             mux,
             counters,
@@ -2023,48 +2035,28 @@ impl AudioState {
         Ok((state, audio_tracks))
     }
 
-    /// Source `index`'s samples, placed: each whole 20 ms (made silent while it is muted) goes to its own track and,
-    /// the very same samples, into the mix.
+    /// Source `index`'s samples, placed (made silent while it is muted): on the grid of every track, where its own
+    /// track and the mix take them, the very same samples ([`crate::mixdown`]).
     fn push(&mut self, index: usize, samples: &[f32]) {
         let AudioState { tracks, mix, live, pool, mux, counters, .. } = self;
         #[cfg(test)]
         let heard = self.heard.as_ref();
-        let Some(t) = tracks.get_mut(index) else { return };
+        let (Some(t), Some(m)) = (tracks.get_mut(index), mix.as_mut()) else { return };
+        let Some(at) = t.at.as_mut() else { return };
         let ch = cast_capture::audio::CHANNELS;
-        let frame_len = FRAME_SAMPLES * ch;
-        let mut rest = samples;
-        while !rest.is_empty() {
-            let take = (frame_len - t.pending.len()).min(rest.len());
-            // muted: silence in the samples' place (the track keeps its time; the file, the mix and the live get the
-            // same), and in what waited to fill this frame
-            if t.mutes.is_muted(t.desktop) {
-                t.pending.fill(0.0);
-                t.pending.resize(t.pending.len() + take, 0.0);
-            } else {
-                t.pending.extend_from_slice(&rest[..take]);
-            }
-            rest = &rest[take..];
-            if t.pending.len() == frame_len {
-                let start = t.timeline.start_ns().unwrap_or(0).max(0) as u64;
-                let pts = start + t.packets * 20_000_000;
-                #[cfg(test)]
-                if let Some(h) = heard {
-                    let _ = h.send((index + 1, pts, t.pending.clone()));
-                }
-                if send_sound(&mut t.encoder, &t.pending, index + 1, pts, pool, mux, counters) {
-                    t.packets += 1;
-                }
-                // the mix sums these very samples (what is muted on the track is muted in it)
-                if let Some(m) = mix.as_mut() {
-                    #[cfg(test)]
-                    let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live, heard };
-                    #[cfg(not(test))]
-                    let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live };
-                    m.mixdown.add(index, pts, &t.pending, &mut |p, s| out.send(p, s));
-                }
-                t.pending.clear();
-            }
+        let MixTrack { mixdown, encoder, sources } = m;
+        #[cfg(test)]
+        let mut out = MixOut { encoder, sources, pool, mux, counters, live, heard };
+        #[cfg(not(test))]
+        let mut out = MixOut { encoder, sources, pool, mux, counters, live };
+        // muted: silence in the samples' place (the track keeps its time; the file, the mix and the live get the same)
+        let muted = t.mutes.is_muted(t.desktop);
+        for part in samples.chunks(SILENCE.len()) {
+            let pcm = if muted { &SILENCE[..part.len()] } else { part };
+            mixdown.add(index, *at, pcm, &mut |k, p, s| out.send(k, p, s));
+            *at += (part.len() / ch) as u64;
         }
+        t.given |= !samples.is_empty();
     }
 }
 
@@ -2075,15 +2067,15 @@ impl Drop for AudioState {
         if self.counters.failed.load(Ordering::Acquire) {
             return;
         }
-        let AudioState { mix, live, pool, mux, counters, .. } = self;
+        let AudioState { mix, live, pool, mux, counters, now, .. } = self;
         #[cfg(test)]
         let heard = self.heard.as_ref();
-        if let Some(m) = mix.as_mut() {
+        if let Some(MixTrack { mixdown, encoder, sources }) = mix.as_mut() {
             #[cfg(test)]
-            let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live, heard };
+            let mut out = MixOut { encoder, sources, pool, mux, counters, live, heard };
             #[cfg(not(test))]
-            let mut out = MixOut { encoder: &mut m.encoder, pool, mux, counters, live };
-            m.mixdown.finish(&mut |p, s| out.send(p, s));
+            let mut out = MixOut { encoder, sources, pool, mux, counters, live };
+            mixdown.finish(*now, &mut |k, p, s| out.send(k, p, s));
         }
     }
 }
@@ -2106,6 +2098,26 @@ static SILENCE: [f32; FRAME_SAMPLES * 2] = [0.0; FRAME_SAMPLES * 2];
 impl AudioSink for AudioState {
     fn failed(&mut self, why: &str) {
         fail_capture(why, &self.counters, &self.error, &*self.notify);
+    }
+
+    /// The recording's clock: every track goes on to it (a while behind), silent where no sound came, even with none.
+    fn tick(&mut self, now_ns: u64) {
+        if self.counters.failed.load(Ordering::Acquire) {
+            return;
+        }
+        // (in a pause the media's time stands still)
+        let Some(media) = self.pauses.media_ns(&self.clock, now_ns) else { return };
+        self.now = self.now.max(crate::mixdown::sample_at(media.max(0) as u64));
+        let AudioState { mix, live, pool, mux, counters, now, .. } = self;
+        #[cfg(test)]
+        let heard = self.heard.as_ref();
+        if let Some(MixTrack { mixdown, encoder, sources }) = mix.as_mut() {
+            #[cfg(test)]
+            let mut out = MixOut { encoder, sources, pool, mux, counters, live, heard };
+            #[cfg(not(test))]
+            let mut out = MixOut { encoder, sources, pool, mux, counters, live };
+            mixdown.tick(*now, &mut |k, p, s| out.send(k, p, s));
+        }
     }
 
     fn samples(&mut self, index: usize, pcm: &[f32], frames: usize, first_ns: i64) {
@@ -2131,21 +2143,24 @@ impl AudioSink for AudioState {
         };
         let Some(t) = self.tracks.get_mut(index) else { return };
         let ch = cast_capture::audio::CHANNELS;
-        match t.timeline.place(media, frames as u64) {
+        let placed = t.timeline.place(media, frames as u64);
+        // its first sample's place: every one after follows on, counted
+        if t.at.is_none() {
+            t.at = t.timeline.start_ns().map(|s| crate::mixdown::sample_at(s.max(0) as u64));
+        }
+        match placed {
             Placement::Append => self.push(index, pcm),
             Placement::Silence(n) => {
                 self.counters.audio_corrections.fetch_add(1, Ordering::Relaxed);
-                let mut left = n as usize * ch;
-                while left > 0 {
-                    let k = left.min(SILENCE.len());
-                    self.push(index, &SILENCE[..k]);
-                    left -= k;
+                // (nothing there: silence on its track, and in the mix)
+                if let Some(at) = t.at.as_mut() {
+                    *at += n;
                 }
                 self.push(index, pcm);
             }
             Placement::Skip(n) => {
                 let skip = (n as usize * ch).min(pcm.len());
-                if self.tracks[index].timeline.start_ns().is_some() && n > 0 && self.tracks[index].packets > 0 {
+                if t.timeline.start_ns().is_some() && n > 0 && t.given {
                     self.counters.audio_corrections.fetch_add(1, Ordering::Relaxed);
                 }
                 self.push(index, &pcm[skip..]);
@@ -4117,26 +4132,32 @@ mod tests {
         Nothing,
         /// Nothing from [`DROP_FROM`] to [`DROP_TO`] (unplugged a while), longer than the mix waits.
         Drops,
+        /// Nothing from [`DROP_FROM`] to [`GONE_TO`]: longer than a source is waited for at all ([`crate::mixdown::GONE`]),
+        /// then back.
+        Gone,
+        /// Nothing from [`DROP_FROM`] on: unplugged for good.
+        Unplugged,
     }
 
     const ACT_FROM: u64 = 600_000_000;
     const ACT_TO: u64 = 1_200_000_000;
     const DROP_FROM: u64 = 500_000_000;
     const DROP_TO: u64 = 1_300_000_000;
+    const GONE_TO: u64 = 2_900_000_000;
     /// The sources of the class, in the recorder's order (the computer's, the microphone, a media file, a program), each
     /// with its level: a power of two, so that a sum says exactly which are in it (far under the limiter's ceiling: the
     /// mix is the plain sum), and the capture time of its first sample (they never line up).
     const SIG: [f32; 4] = [0.125, 0.0625, 0.03125, 0.015625];
     const OFFSET_NS: [u64; 4] = [0, 3_000_000, 7_000_000, 11_000_000];
-    const RUN_NS: u64 = 2_000_000_000;
+    const RUN_NS: u64 = 3_600_000_000;
 
     /// One run of the class: what each track of the file was given (by sample, NaN where nothing), the file's tracks,
-    /// and how far the mix had gone before the end (with the sources' end then).
+    /// and how far the mix had gone before the end (with the end of what the sources had given then, in samples).
     struct Run {
         tracks: Vec<Vec<f32>>,
         names: Vec<String>,
         mix_before_end: usize,
-        sources_before_end: usize,
+        given_before_end: usize,
     }
 
     fn class_targets() -> [(AudioTarget, String); 4] {
@@ -4209,39 +4230,57 @@ mod tests {
             }
         };
         let buffers: Vec<Vec<f32>> = SIG.iter().map(|s| vec![*s; 480 * 2]).collect();
+        // the end of what was given, in media time (a pause takes its time out of it)
+        let mut given_ns = 0u64;
         for step in 0..RUN_NS / 10_000_000 {
             let t = step * 10_000_000;
             if t == ACT_FROM || t == ACT_TO {
                 set(t == ACT_FROM);
             }
+            AudioSink::tick(&mut st, t);
             for j in 0..picked.len() {
                 let i = (j + step as usize) % picked.len();
                 let (kind, at) = (picked[i], t + OFFSET_NS[picked[i]]);
-                if kind == 1 && (mic == MicGives::Nothing || (mic == MicGives::Drops && (DROP_FROM..DROP_TO).contains(&at))) {
+                if kind == 1 && !mic_gives(mic, at) {
                     continue;
                 }
                 AudioSink::samples(&mut st, i, &buffers[kind], 480, at as i64);
+                let media = match act {
+                    Act::Pause if at >= ACT_TO => Some(at - (ACT_TO - ACT_FROM)),
+                    Act::Pause if at >= ACT_FROM => None,
+                    _ => Some(at),
+                };
+                given_ns = given_ns.max(media.map_or(0, |m| m + 10_000_000));
             }
         }
         let mut tracks = Vec::new();
         by_sample(&rx, &mut tracks, what);
         let mix_before_end = tracks.first().map_or(0, Vec::len);
-        let sources_before_end = tracks.iter().skip(1).map(Vec::len).max().unwrap_or(0);
         drop(st);
         by_sample(&rx, &mut tracks, what);
-        Run { tracks, names: file.iter().map(|t| t.name.clone()).collect(), mix_before_end, sources_before_end }
+        let given_before_end = crate::mixdown::sample_at(given_ns) as usize;
+        Run { tracks, names: file.iter().map(|t| t.name.clone()).collect(), mix_before_end, given_before_end }
+    }
+
+    /// Whether the microphone gives its sound at capture time `t` in a run of the class.
+    fn mic_gives(mic: MicGives, t: u64) -> bool {
+        match mic {
+            MicGives::Sound => true,
+            MicGives::Nothing => false,
+            MicGives::Drops => !(DROP_FROM..DROP_TO).contains(&t),
+            MicGives::Gone => !(DROP_FROM..GONE_TO).contains(&t),
+            MicGives::Unplugged => t < DROP_FROM,
+        }
     }
 
     /// Whether source `kind` is heard at capture time `t` in a run of the class (None: too close to a moment something
     /// changes, where a mute takes the 20 ms it falls in).
     fn class_heard(kind: usize, t: u64, act: Act, mic: MicGives) -> Option<bool> {
-        let edges = [OFFSET_NS[kind], ACT_FROM, ACT_TO, DROP_FROM, DROP_TO, RUN_NS + OFFSET_NS[kind]];
+        let edges = [OFFSET_NS[kind], ACT_FROM, ACT_TO, DROP_FROM, DROP_TO, GONE_TO, RUN_NS + OFFSET_NS[kind]];
         if edges.iter().any(|e| t.abs_diff(*e) < 30_000_000) {
             return None;
         }
-        let given = t >= OFFSET_NS[kind]
-            && t < RUN_NS + OFFSET_NS[kind]
-            && (kind != 1 || mic == MicGives::Sound || (mic == MicGives::Drops && !(DROP_FROM..DROP_TO).contains(&t)));
+        let given = t >= OFFSET_NS[kind] && t < RUN_NS + OFFSET_NS[kind] && (kind != 1 || mic_gives(mic, t));
         let acting = (ACT_FROM..ACT_TO).contains(&t);
         let muted = acting
             && match act {
@@ -4255,17 +4294,20 @@ mod tests {
 
     /// The class of the recording's sound (the model in [`crate::mixdown`]): every combination of the sounds allowed (the
     /// computer's, the microphone, a media file, a program) × nothing, a mute of the microphone, of the computer's sound,
-    /// the panic key or a pause × a microphone that gives sound, gives nothing or stops a while. The file's first track is
-    /// the mix: at each sample, exactly the sounds summed that are heard then on their own tracks (a mute or a pause takes
-    /// a voice out of both at once), and it goes on while a microphone gives nothing; every other track holds its own
-    /// sound alone, heard when it is allowed, given and not muted; a sound not allowed is in no track.
+    /// the panic key or a pause × a microphone that gives sound, gives nothing, stops a while, goes for longer than it is
+    /// waited for and comes back, or goes for good. The file's first track is the mix: at each sample, exactly the sounds
+    /// summed that are on their own tracks then (a mute or a pause takes a voice out of both at once; a microphone back
+    /// after it was gone is in both from its first sample), and it goes on while a microphone gives nothing; every other
+    /// track holds its own sound alone, heard when it is allowed, given and not muted; a sound not allowed is in no track.
+    /// Every track starts with the mix and is as long, silence wherever its sound gave nothing (none there, gone for a
+    /// while, gone for good): an editor never finds one shorter.
     #[test]
     fn the_mix_holds_exactly_the_sounds_allowed_and_heard_and_each_track_its_own() {
         let all = class_targets();
         for allowed in 0u32..16 {
             let picked: Vec<usize> = (0..4).filter(|k| allowed & (1 << k) != 0).collect();
             for act in [Act::Nothing, Act::MuteMic, Act::MuteComputer, Act::Panic, Act::Pause] {
-                for mic in [MicGives::Sound, MicGives::Nothing, MicGives::Drops] {
+                for mic in [MicGives::Sound, MicGives::Nothing, MicGives::Drops, MicGives::Gone, MicGives::Unplugged] {
                     let what = format!("{:?} {act:?} {mic:?}", picked.iter().map(|k| all[*k].1.as_str()).collect::<Vec<_>>());
                     let run = class_run(&picked, act, mic, &what);
                     let n = picked.len();
@@ -4277,6 +4319,17 @@ mod tests {
                     assert_eq!(run.names, names, "{what}: the file's tracks");
                     assert!(run.tracks.len() <= names.len(), "{what}: sound given to a track the file does not have");
                     let track = |t: usize| run.tracks.get(t).map_or(&[][..], Vec::as_slice);
+                    // every track as long as the mix, from where it starts, without a hole
+                    if n > 0 {
+                        let start = |t: usize| track(t).iter().position(|v| !v.is_nan());
+                        let media_ns = if act == Act::Pause { RUN_NS - (ACT_TO - ACT_FROM) } else { RUN_NS };
+                        assert!(track(0).len() as u64 + 2 * FRAME_SAMPLES as u64 >= media_ns * 48 / 1_000_000, "{what}: the mix is short");
+                        for t in 0..=n {
+                            assert_eq!((start(t), track(t).len()), (start(0), track(0).len()), "{what}: {} starts and ends with the mix", names[t]);
+                            let from = start(t).unwrap_or(0);
+                            assert!(track(t)[from..].iter().all(|v| !v.is_nan()), "{what}: {} has a hole", names[t]);
+                        }
+                    }
                     // each sound's track: its own sound alone, when it is heard
                     for (k, &kind) in picked.iter().enumerate() {
                         for (p, v) in track(1 + k).iter().enumerate() {
@@ -4298,10 +4351,11 @@ mod tests {
                             (0..n).filter(|&k| summed(picked[k]) && track(1 + k).get(p) == Some(&SIG[picked[k]])).map(|k| SIG[picked[k]]).sum();
                         assert_eq!(m, want, "{what}: the mix at sample {p} ({:.3} s of media)", p as f64 / 48_000.0);
                     }
-                    // the mix never stops for a microphone that gives nothing: it is at most the wait behind the others
+                    // the mix never stops for a microphone that gives nothing: at the end (it gives, or it is gone) the
+                    // mix is only as far behind as a source back is still taken from its first sample
                     if picked.iter().any(|k| *k != 1) {
-                        let behind = run.sources_before_end.saturating_sub(run.mix_before_end);
-                        assert!(behind <= crate::mixdown::WAIT as usize + 2 * FRAME_SAMPLES, "{what}: the mix waited {behind} samples");
+                        let behind = run.given_before_end.saturating_sub(run.mix_before_end);
+                        assert!(behind <= crate::mixdown::BACK as usize + 2 * FRAME_SAMPLES, "{what}: the mix waited {behind} samples");
                     }
                 }
             }
@@ -6547,9 +6601,9 @@ mod tests {
         assert!(pcm.capacity() >= 55_555, "from the pool");
     }
 
-    /// A muted track keeps its time (a packet every 20 ms, in the file and on the live) but carries silence from that
-    /// moment, what waited to fill a frame included; unmuted, the sound comes back, with nothing of what was muted; the
-    /// other sound's mute is not its own.
+    /// A muted track keeps its time (a packet every 20 ms, in the file and on the live) but carries silence from the
+    /// buffer the mute falls in, the mix with it; unmuted, the sound comes back from the buffer after, with nothing of
+    /// what was muted; the other sound's mute is not its own.
     #[test]
     fn a_muted_track_goes_on_as_silence() {
         use crate::live::LiveIn;
@@ -6565,6 +6619,8 @@ mod tests {
             Arc::new(Pauses::default()),
             mux,
         );
+        let (heard, heard_rx) = mpsc::channel();
+        st.heard = Some(heard);
         // half frames of a steady 0.5, so a mute falls in the middle of a frame
         let half = vec![0.5f32; FRAME_SAMPLES];
         let mut k = 0i64;
@@ -6589,19 +6645,32 @@ mod tests {
         };
         let whole = FRAME_SAMPLES * 2;
         feed(&mut st, 4);
-        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole; 2], 2), "sound before the mute");
         // the computer's sound muted: not this track
         assert_eq!(mutes.set(Some(true), None), (true, false));
         feed(&mut st, 3);
-        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole], 1));
-        // muted half a frame in: that half is silent too, and the file keeps its packet every 20 ms
+        // muted 70 ms in, half a frame in: silent from there, and the file keeps its packet every 20 ms
         assert_eq!(mutes.set(None, Some(true)), (true, true));
         feed(&mut st, 10);
-        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![0; 5], 5), "silence while muted");
-        // back half a frame in: only what came after it is heard
+        // back 170 ms in: only what came after it is heard
         assert_eq!(mutes.set(Some(false), Some(false)), (false, false));
         feed(&mut st, 3);
-        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole / 2, whole], 2), "the sound comes back, nothing muted with it");
+        // the clock past 220 ms (and what it lets out, behind it): what was given goes out
+        AudioSink::tick(&mut st, 220_000_000 + crate::mixdown::LATE * 1_000_000_000 / 48_000);
+        let mut tracks = Vec::new();
+        by_sample(&heard_rx, &mut tracks, "mute");
+        assert_eq!(tracks.len(), 2, "the mix and the microphone's");
+        for (t, v) in tracks.iter().enumerate() {
+            assert_eq!(v.len(), 11 * FRAME_SAMPLES, "track {t}: 220 ms");
+            for (p, s) in v.iter().enumerate() {
+                let heard = p < 3360 || (8160..9600).contains(&p);
+                assert_eq!(*s, if heard { 0.5 } else { 0.0 }, "track {t} at sample {p}");
+            }
+        }
+        assert_eq!(
+            (loud(&live_rx), packets(&mux_rx)),
+            (vec![whole, whole, whole, whole / 2, 0, 0, 0, 0, whole / 2, whole, 0], 11),
+            "the live carries the mix, a packet every 20 ms of each track"
+        );
         // what the microphone gives is known as it comes: sound, pure silence, or (the computer's) none of it
         let sound = st.counters.mic_sound_ns.load(Ordering::Relaxed);
         assert!(sound > 0 && st.counters.mic_any_ns.load(Ordering::Relaxed) >= sound);
@@ -6772,7 +6841,8 @@ mod tests {
         assert!(lock(&slot).is_none() && lock(&sound).is_none());
     }
 
-    /// The sound of a pause is left out like its frames: no packet from it, and the media time goes on with no gap.
+    /// The sound of a pause is left out like its frames: nothing of it on any track, and the media time goes on with no
+    /// gap; every track from the recording's start (silence before the sound) to the same end.
     #[test]
     fn a_pause_leaves_the_sound_out_too() {
         const S: u64 = 1_000_000_000;
@@ -6786,6 +6856,8 @@ mod tests {
             pauses.clone(),
             mux,
         );
+        let (heard, heard_rx) = mpsc::channel();
+        st.heard = Some(heard);
         let pcm = vec![0.1f32; FRAME_SAMPLES * 2];
         // 1 s of sound (50 × 20 ms) from 1 s of media; a pause of 3 s; 1 s more
         let mut push = |from_ns: u64| {
@@ -6798,14 +6870,21 @@ mod tests {
         push(3 * S + S / 2);
         pauses.resume(6 * S);
         push(6 * S);
+        drop(st);
         let all: Vec<(usize, u64)> =
             rx.try_iter().filter_map(|m| if let MuxMsg::Audio { track, pts_ns, .. } = m { Some((track, pts_ns)) } else { None }).collect();
         let pts: Vec<u64> = all.iter().filter(|(t, _)| *t == 1).map(|(_, p)| *p).collect();
-        assert_eq!(pts.len(), 100, "the 50 packets of the pause are left out");
-        assert!(pts.windows(2).all(|w| w[1] - w[0] == 20_000_000), "no gap in the media time: {:?}", &pts[45..55]);
-        // the mix too, to the same end (it starts a little before the sound, with silence)
+        assert_eq!(pts.len(), 150, "1 s of silence, 2 s of sound: the 50 packets of the pause are left out");
+        assert!(pts[0] == 0 && pts.windows(2).all(|w| w[1] - w[0] == 20_000_000), "no gap in the media time: {:?}", &pts[95..105]);
+        // the mix too, the same 20 ms
         let mix: Vec<u64> = all.iter().filter(|(t, _)| *t == MIX_TRACK).map(|(_, p)| *p).collect();
-        assert!(mix.windows(2).all(|w| w[1] - w[0] == 20_000_000) && mix.last() == pts.last(), "the mix: {mix:?}");
+        assert_eq!(mix, pts, "the mix");
+        let mut tracks = Vec::new();
+        by_sample(&heard_rx, &mut tracks, "pause");
+        for v in &tracks {
+            assert_eq!(v.len(), 3 * 48_000);
+            assert!(v[..48_000].iter().all(|s| *s == 0.0) && v[48_000..].iter().all(|s| *s == 0.1), "silence, then the sound");
+        }
     }
 
     #[test]
