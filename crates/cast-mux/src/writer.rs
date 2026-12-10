@@ -389,40 +389,56 @@ pub fn being_recorded(f: &File) -> bool {
     true
 }
 
-/// Opens the output file safely: the folder must be a real directory (not a link) owned by this user; a new file
-/// is created exclusively (never through a link, mode 0600); an existing one is replaced only with `overwrite`, only if
-/// it is a regular file of this user with a single name that is empty or already an MP4 (`ftyp`), and it is
-/// checked on the open file (no check-then-open race), so `.bashrc` or a planted symlink are never truncated.
-pub fn open_output(path: &Path, overwrite: bool) -> io::Result<File> {
-    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| bad(cast_core::tr("the path has no folder")))?;
-    let name = path.file_name().ok_or_else(|| bad(cast_core::tr("the path has no file name")))?;
-    let cname = CString::new(name.as_bytes()).map_err(|_| bad(cast_core::tr("NUL in the file name")))?;
-    let cparent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| bad(cast_core::tr("NUL in the folder name")))?;
-    // SAFETY: cparent is a NUL-terminated path; the returned fd (if any) is owned below.
-    let raw = unsafe { libc::open(cparent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+/// The folder a recording is written in, opened by the one rule that the file's opening ([`open_output`],
+/// [`open_replacement`]) and the check made before the person is asked anything (the engine's `check_output_path`)
+/// both apply, so the two never disagree: a directory that is not itself a symbolic link (links on the way to it are
+/// followed, as in any path) and that belongs to this user. Its error is a sentence that names the folder and says why.
+pub fn open_recording_folder(dir: &Path) -> io::Result<File> {
+    let shown = |p: &Path| cast_core::text::escape_unsafe(&p.display().to_string());
+    let c = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, cast_core::tr("NUL in the folder name").to_string()))?;
+    // SAFETY: c is a NUL-terminated path; the returned fd (if any) is owned below.
+    let raw = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
     if raw < 0 {
         let e = io::Error::last_os_error();
-        let why = match e.raw_os_error() {
-            Some(libc::ELOOP) => cast_core::tr("the folder is a symbolic link (use the real folder)").to_string(),
-            Some(libc::ENOTDIR) => cast_core::tr("the folder is not a folder").to_string(),
-            _ => cast_core::trf("the folder cannot be opened: {why}", &[("why", e.to_string())]),
+        let path = [("path", shown(dir))];
+        let why = match (e.raw_os_error(), std::fs::symlink_metadata(dir)) {
+            // (Linux says ENOTDIR, not ELOOP, for a link opened with O_DIRECTORY | O_NOFOLLOW: "the folder is not a folder")
+            (Some(libc::ELOOP | libc::ENOTDIR), Ok(m)) if m.file_type().is_symlink() => match std::fs::canonicalize(dir) {
+                Ok(real) if real.is_dir() => cast_core::trf(
+                    "The folder {path} is a symbolic link: record into the folder it points to, {real}",
+                    &[("path", shown(dir)), ("real", shown(&real))],
+                ),
+                _ => cast_core::trf("The folder {path} is a symbolic link that leads to no folder: record into a real folder", &path),
+            },
+            (Some(libc::ENOTDIR), Ok(_)) => cast_core::trf("{path} is not a folder", &path),
+            (Some(libc::ENOENT), _) => cast_core::trf("The folder {path} does not exist", &path),
+            (Some(libc::EACCES | libc::EPERM), _) => cast_core::trf("You may not open the folder {path}", &path),
+            _ => cast_core::text::humane(&format!("{}: {e}", shown(dir))),
         };
         return Err(io::Error::new(e.kind(), why));
     }
     // SAFETY: raw is a fresh, valid fd that nothing else owns.
-    let dir = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    let folder = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
     // SAFETY: geteuid has no preconditions.
-    let me = unsafe { libc::geteuid() };
-    if dir.metadata()?.uid() != me {
+    if folder.metadata()?.uid() != unsafe { libc::geteuid() } {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            cast_core::trf(
-                "the folder {path} is not yours: record into a folder you own (for example ~/Videos)",
-                &[("path", parent.display().to_string())],
-            ),
+            cast_core::trf("The folder {path} is not yours: record into a folder you own (for example ~/Videos)", &[("path", shown(dir))]),
         ));
     }
+    Ok(folder)
+}
+
+/// Opens the output file safely: the folder must be a real directory (not a link) owned by this user
+/// ([`open_recording_folder`]); a new file is created exclusively (never through a link, mode 0600); an existing one is
+/// replaced only with `overwrite`, only if it is a regular file of this user with a single name that is empty or
+/// already an MP4 (`ftyp`), and it is checked on the open file (no check-then-open race), so `.bashrc` or a planted
+/// symlink are never truncated.
+pub fn open_output(path: &Path, overwrite: bool) -> io::Result<File> {
+    let (dir, cname) = our_folder(path)?;
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
     let openat = |flags: libc::c_int| -> io::Result<File> {
         // SAFETY: dir is an open directory fd, cname a NUL-terminated name; the fd returned is owned right away.
         let fd = unsafe { libc::openat(dir.as_raw_fd(), cname.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint) };
@@ -458,28 +474,13 @@ pub fn open_output(path: &Path, overwrite: bool) -> io::Result<File> {
     Ok(f)
 }
 
-/// The folder of `path`, opened as a directory that is not a link and belongs to this user (as [`open_output`] does).
+/// The folder of `path` ([`open_recording_folder`]) and the file's name in it.
 fn our_folder(path: &Path) -> io::Result<(File, CString)> {
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| bad(cast_core::tr("the path has no folder")))?;
     let name = path.file_name().ok_or_else(|| bad(cast_core::tr("the path has no file name")))?;
     let cname = CString::new(name.as_bytes()).map_err(|_| bad(cast_core::tr("NUL in the file name")))?;
-    let cparent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| bad(cast_core::tr("NUL in the folder name")))?;
-    // SAFETY: cparent is a NUL-terminated path; the returned fd (if any) is owned below.
-    let raw = unsafe { libc::open(cparent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: raw is a fresh, valid fd that nothing else owns.
-    let dir = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
-    // SAFETY: geteuid has no preconditions.
-    if dir.metadata()?.uid() != unsafe { libc::geteuid() } {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            cast_core::trf("the folder {path} is not yours", &[("path", parent.display().to_string())]),
-        ));
-    }
-    Ok((dir, cname))
+    Ok((open_recording_folder(parent)?, cname))
 }
 
 /// `name` in the open folder `dir`, never through a link.

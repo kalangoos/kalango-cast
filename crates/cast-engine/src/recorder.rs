@@ -3363,25 +3363,22 @@ fn check_single_window(id: u64, options: &RecordOptions, open: &[cast_capture::s
 }
 
 /// Whether a recording can go to `path`, asked of the file system before anyone is asked anything (the person never
-/// approves a recording that could not be written): its folder exists and this process may write in it, and nothing
-/// is at `path` unless `overwrite` (a link is something: it is never followed). Ok(true): a file there would be
-/// replaced. [`Recorder::prepare`] checks again when the file is opened.
+/// approves a recording that could not be written): its folder passes the very rule the file's opening applies
+/// ([`cast_mux::open_recording_folder`], one function for both: a real folder, not a link, of this user), this process
+/// may write in it, and nothing is at `path` unless `overwrite` (a link is something: it is never followed). Ok(true): a
+/// file there would be replaced. [`Recorder::prepare`] checks again when the file is opened.
 pub fn check_output_path(path: &Path, overwrite: bool) -> Result<bool, String> {
+    use std::os::fd::AsRawFd;
     if !path.is_absolute() {
         return Err(tr("The path must be absolute").into());
     }
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("/"));
     let shown = |p: &Path| cast_core::text::escape_unsafe(&p.display().to_string());
-    match std::fs::metadata(dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Err(trf("{path} is not a folder", &[("path", shown(dir))])),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(trf("The folder {path} does not exist", &[("path", shown(dir))])),
-        Err(e) => return Err(cast_core::text::humane(&format!("{}: {e}", shown(dir)))),
-    }
-    // writable and searchable by this process, as the file's creation will be checked (its effective ids)
-    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| tr("The path must not contain a NUL byte").to_string())?;
-    // SAFETY: a NUL-terminated path that lives through the call; faccessat only reads it.
-    let r = unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) };
+    let folder = cast_mux::open_recording_folder(dir).map_err(|e| e.to_string())?;
+    // writable and searchable by this process, as the file's creation will be checked (its effective ids), asked of
+    // the folder just opened (not of its name again)
+    // SAFETY: an open directory and a NUL-terminated "." that live through the call; faccessat only reads them.
+    let r = unsafe { libc::faccessat(folder.as_raw_fd(), c".".as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) };
     if r != 0 {
         let e = std::io::Error::last_os_error();
         return Err(match e.raw_os_error() {
@@ -5041,6 +5038,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The check made before the person is asked and the file's opening apply one rule to the folder (round F8: a path
+    /// through a folder that is a symbolic link passed the check, the person approved, and only then the recording was
+    /// refused with "the folder is not a folder"): every folder the opening refuses, the check refuses first, with the
+    /// same sentence; one the opening takes, the check takes.
+    #[test]
+    fn the_check_before_asking_refuses_every_folder_the_opening_refuses_with_the_same_words() {
+        let dir = scratch("one-folder-rule");
+        let real = dir.join("Videos");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+        std::os::unix::fs::symlink(dir.join("nothing"), dir.join("dangling")).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        let shown = |p: &Path| p.display().to_string();
+        let canonical = std::fs::canonicalize(&real).unwrap();
+        let cases = [
+            (
+                dir.join("link/y.mp4"),
+                trf(
+                    "The folder {path} is a symbolic link: record into the folder it points to, {real}",
+                    &[("path", shown(&dir.join("link"))), ("real", shown(&canonical))],
+                ),
+            ),
+            (
+                dir.join("dangling/y.mp4"),
+                trf(
+                    "The folder {path} is a symbolic link that leads to no folder: record into a real folder",
+                    &[("path", shown(&dir.join("dangling")))],
+                ),
+            ),
+            (dir.join("file/y.mp4"), trf("{path} is not a folder", &[("path", shown(&dir.join("file")))])),
+            (dir.join("none/y.mp4"), trf("The folder {path} does not exist", &[("path", shown(&dir.join("none")))])),
+        ];
+        for (path, said) in cases {
+            assert_eq!(check_output_path(&path, false), Err(said.clone()), "{}", path.display());
+            let opened = cast_mux::open_output(&path, false).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(opened, Err(said), "the opening says the same: {}", path.display());
+        }
+        // a link on the way to the folder is followed, by both (only the folder itself may not be one)
+        std::fs::create_dir(real.join("sub")).unwrap();
+        assert_eq!(check_output_path(&dir.join("link/sub/y.mp4"), false), Ok(false));
+        assert!(cast_mux::open_output(&dir.join("link/sub/y.mp4"), false).is_ok());
+        assert_eq!(check_output_path(&real.join("y.mp4"), false), Ok(false), "the real folder");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

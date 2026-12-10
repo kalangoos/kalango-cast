@@ -8639,7 +8639,7 @@ mod tests {
         let r = start(&d, &start_params(Path::new("/usr/kalango-cast-test.mp4")));
         assert_eq!(r["error"]["code"], -32000, "{r}");
         let msg = r["error"]["message"].as_str().unwrap();
-        let why = trf("the folder {path} is not yours: record into a folder you own (for example ~/Videos)", &[("path", "/usr".into())]);
+        let why = trf("The folder {path} is not yours: record into a folder you own (for example ~/Videos)", &[("path", "/usr".into())]);
         assert!(msg.ends_with(&why), "{msg}");
         assert!(!Path::new("/usr/kalango-cast-test.mp4").exists());
     }
@@ -9158,8 +9158,19 @@ mod tests {
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
         std::fs::write(dir.join("existe.mp4"), b"x").unwrap();
         std::os::unix::fs::symlink(dir.join("nada"), dir.join("elo.mp4")).unwrap();
+        // a folder that is a symbolic link (round F8: asked, approved, and only then refused)
+        std::fs::create_dir(dir.join("Videos")).unwrap();
+        std::os::unix::fs::symlink(dir.join("Videos"), dir.join("link")).unwrap();
         let shown = |p: &Path| p.display().to_string();
+        let real = std::fs::canonicalize(dir.join("Videos")).unwrap();
         let cases = [
+            (
+                dir.join("link/y.mp4"),
+                trf(
+                    "The folder {path} is a symbolic link: record into the folder it points to, {real}",
+                    &[("path", shown(&dir.join("link"))), ("real", shown(&real))],
+                ),
+            ),
             (shut.join("a.mp4"), trf("You may not write in the folder {path}", &[("path", shown(&shut))])),
             (dir.join("nao/existe/a.mp4"), trf("The folder {path} does not exist", &[("path", shown(&dir.join("nao/existe")))])),
             (dir.join("existe.mp4"), tr("The file already exists").to_string()),
