@@ -2466,6 +2466,9 @@ struct MuxExtras {
     /// The media time now (None while paused): when nothing comes for a moment the writer is told the time goes on
     /// ([`Writer::tick`]: a still screen without sound still reaches the disk).
     media_now: Option<MediaNow>,
+    /// The media time the recording stands at while paused (None while it runs): at each pause the writers close their
+    /// fragment, so a crash during a long pause loses nothing of before it ([`Writer::close_fragment`], F21).
+    paused_at: Option<MediaNow>,
     /// Set when the recording stops: its writers (the file, the ISO files) are told, so that from then on, held in a
     /// sync by their disk while the file is finished, they count in that disk's limit (`cast_mux::Writer::released_by`).
     released: Option<Arc<AtomicBool>>,
@@ -2574,6 +2577,11 @@ fn recording_media_now(clock: MediaClock, pauses: Arc<Pauses>) -> MediaNow {
     Arc::new(move || pauses.media_ns(&clock, monotonic_ns()).and_then(|n| u64::try_from(n).ok()))
 }
 
+/// The media time a recording stands at while paused (None while it runs): when the mux closes its fragments.
+fn recording_paused_at(clock: MediaClock, pauses: Arc<Pauses>) -> MediaNow {
+    Arc::new(move || pauses.is_paused().then(|| pauses.media_now(&clock).max(0) as u64))
+}
+
 /// What a recording's mux is given besides its file and channels.
 fn recording_extras(
     replay: Option<SharedReplay>,
@@ -2593,6 +2601,8 @@ fn recording_extras(
         markers: Some(markers),
         placeable: Some(placeable),
         media_now: Some(media_now),
+        // (set by the caller, which has the pauses)
+        paused_at: None,
         released: Some(released),
         #[cfg(test)]
         on_iso: None,
@@ -2623,7 +2633,9 @@ fn mux_thread(
     let (fail_after_packets, mut packets_in) = (extras.fail_after_packets, 0u32);
     #[cfg(test)]
     let on_iso = extras.on_iso.clone();
-    let MuxExtras { replay, iso_paths, iso_from, formats, mut swap, markers, placeable, media_now, released, .. } = extras;
+    let MuxExtras { replay, iso_paths, iso_from, formats, mut swap, markers, placeable, media_now, paused_at, released, .. } = extras;
+    // the pause whose fragments were closed (its media time): each pause closes them once
+    let mut closed_at: Option<u64> = None;
     let release = |w: &Writer| {
         if let Some(r) = &released {
             w.released_by(r.clone());
@@ -2676,6 +2688,26 @@ fn mux_thread(
                 if let (Some(w), Some(now), None) = (writer.as_mut(), media_now.as_ref().and_then(|f| f()), failure.as_ref()) {
                     if let Err(e) = w.tick(now) {
                         fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify);
+                    }
+                }
+                // paused: what came before the pause goes to disk now, in every file (the pause may last long)
+                if let Some(at) = paused_at.as_ref().and_then(|f| f()).filter(|at| closed_at != Some(*at)) {
+                    closed_at = Some(at);
+                    if let (Some(w), None) = (writer.as_mut(), failure.as_ref()) {
+                        if let Err(e) = w.close_fragment(at) {
+                            fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify);
+                        }
+                    }
+                    for o in outs.iter_mut() {
+                        if let Some(Err(e)) = o.writer.as_mut().map(|w| w.close_fragment(at)) {
+                            o.fail(e.to_string());
+                        }
+                    }
+                    for slot in iso.iter_mut() {
+                        if let Some(Err(e)) = slot.as_mut().map(|w| w.close_fragment(at)) {
+                            note_iso_error(&error, &counters, e.to_string());
+                            *slot = None;
+                        }
                     }
                 }
                 // (fragments are published off this thread: the first one with video may have reached the disk since)
@@ -3361,6 +3393,7 @@ impl Recorder {
         let vpreview = options.preview.clone();
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let media_now = recording_media_now(clock, pauses.clone());
+        let paused_at = recording_paused_at(clock, pauses.clone());
         let placeable = closed_gate();
         let p2 = placeable.clone();
         let released = Arc::new(AtomicBool::new(false));
@@ -3379,7 +3412,11 @@ impl Recorder {
                         c2,
                         e2,
                         n3.clone(),
-                        MuxExtras { formats: mux_formats, ..recording_extras(ring, iso_paths, swap, mux_markers, p2, media_now, r2) },
+                        MuxExtras {
+                            formats: mux_formats,
+                            paused_at: Some(paused_at),
+                            ..recording_extras(ring, iso_paths, swap, mux_markers, p2, media_now, r2)
+                        },
                     )
                 }))
                 .unwrap_or_else(|p| {
@@ -5001,6 +5038,58 @@ mod tests {
         assert!(on_disk.fragments >= 1 && video_end >= 90_000, "the still picture on disk: {on_disk:?}");
         tx.send(MuxMsg::Finish).unwrap();
         assert!(mux.join().unwrap().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pause puts what came before it on disk at once, in a fragment (F21: a crash during a pause lost 1.3 s of before
+    /// it, the pause never closing the fragment it was in); after the pause the file goes on, the picture before the pause
+    /// lasting until the next one.
+    #[test]
+    fn a_pause_puts_what_came_before_it_on_disk() {
+        let dir = cast_core::testing::path("cast-mux-pause-close");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("paused.mp4");
+        let p2 = path.clone();
+        let open: Opener = Box::new(move |config| Writer::create(&p2, config, false));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
+        let (clock, pauses) = (MediaClock::starting_now(), Arc::new(Pauses::default()));
+        let extras = MuxExtras {
+            media_now: Some(recording_media_now(clock, pauses.clone())),
+            paused_at: Some(recording_paused_at(clock, pauses.clone())),
+            ..MuxExtras::default()
+        };
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        // 0.6 s of frames at their own times (less than a fragment: nothing cuts one), then the pause
+        let mut sent = 0u64;
+        while clock.now() < 600_000_000 {
+            tx.send(video(clock.now().max(0) as u64 / 1_000_000, sent == 0)).unwrap();
+            sent += 1;
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        assert!(pauses.pause(monotonic_ns()));
+        let paused_at = pauses.media_now(&clock) as u64;
+        let on_disk = || cast_mux::inspect::inspect_file(&path).ok().and_then(|i| i.video().map(|v| (v.samples, v.end_ticks)));
+        assert!(soon(|| on_disk().is_some_and(|(n, _)| n == sent)), "every frame before the pause on disk: {:?} of {sent}", on_disk());
+        let (_, end) = on_disk().unwrap();
+        assert!(end + 9_000 >= paused_at * 90 / 1_000_000, "the last picture lasts until the pause: {end} ticks, paused at {paused_at} ns");
+        // the pause goes on: nothing more is written for it
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(on_disk().map(|(n, _)| n), Some(sent));
+        // resumed: the file goes on from a keyframe at the pause's media time
+        assert!(pauses.resume(monotonic_ns()));
+        for k in 0..5u64 {
+            tx.send(video(paused_at / 1_000_000 + k * 33, k == 0)).unwrap();
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let i = cast_mux::inspect::inspect_file(&path).unwrap();
+        assert_eq!(i.video().map(|v| v.samples), Some(sent + 5), "{i:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
