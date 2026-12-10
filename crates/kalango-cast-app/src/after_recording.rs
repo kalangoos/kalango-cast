@@ -676,8 +676,20 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             keep(a);
         });
     }
+    // what is there only with a recording (with none: no empty list, no chapters, summary or sharing card, no project
+    // files' line, no re-encoding chip, no titles; one line says why, T49)
+    let only_with: Vec<gtk::Widget> = vec![
+        scroll.clone().upcast(),
+        tl.clone().upcast(),
+        others.clone().upcast(),
+        chips.clone().upcast(),
+        chip.clone().upcast(),
+        sug.clone().upcast(),
+        titles_place.clone().upcast(),
+    ];
     // filling: the folder's recordings and what is kept, read off the GTK thread
     let fill = {
+        let only_with = only_with.clone();
         let (rows, empty, summary, film, reveal, chip_l, current, pick, s3) =
             (rows.clone(), empty.clone(), summary.clone(), film.clone(), reveal.clone(), chip_l.clone(), current.clone(), pick.clone(), s3.clone());
         let (video, track, share_t, share, open_s, craft_missing) =
@@ -712,6 +724,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 (exports.clone(), export_note.clone(), auto_state.clone(), show_auto.clone(), auto_note.clone(), auto_read.clone());
             let (video, track, share_t, share, open_s, craft_missing) =
                 (video.clone(), track.clone(), share_t.clone(), share.clone(), open_s.clone(), craft_missing.clone());
+            let only_with = only_with.clone();
             glib::spawn_future_local(async move {
                 let Ok((recs, auto)) = rx.recv().await else { return };
                 if let Some(auto) = auto.filter(|_| !auto_read.get()) {
@@ -760,6 +773,9 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                     rows.append(&gtk::ListBoxRow::builder().child(&b).build());
                 }
                 let have = !recs.is_empty();
+                for w in &only_with {
+                    w.set_visible(have);
+                }
                 let can = actions(have, installed);
                 // only what can be pressed is there (no player over nothing, no Program bar of nothing, no button that
                 // cannot act); with no recording, the list's line says why
@@ -789,12 +805,8 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 for (b, _) in &exports {
                     b.set_visible(can.export);
                 }
-                // why they cannot be pressed (and that reason gone once there is a recording)
-                let none = tr("No recording in this folder yet: press Record in the Studio.");
+                // with no recording the project files' line is not there (the column's first line says why)
                 if !can.export {
-                    export_note.set_label(none);
-                    export_note.set_visible(true);
-                } else if export_note.label() == none {
                     export_note.set_visible(false);
                 }
                 *current.borrow_mut() = recs.clone();
