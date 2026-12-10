@@ -408,17 +408,19 @@ impl Args {
     }
 }
 
-/// `cmd`'s line `rest`: operands and the `options` it takes (each with a value), what is wrong said in words. After
-/// `--` everything is an operand (the suggested commands put one before a quoted name, so a name that starts with `-`
-/// is never read as an option); before it, an option is never taken for a file or a code.
+/// `cmd`'s line `rest`: operands and the `options` it takes (each with a value), what is wrong said in words. The
+/// argument after a `--` is an operand whatever it starts with (the suggested commands put one before a quoted name or
+/// code, so one that starts with `-` is never read as an option), and options may still follow it (`approve -- CODE
+/// --socket PATH`, as before); otherwise an option is never taken for a file or a code.
 fn args_of(cmd: &str, rest: &[String], options: &[&'static str]) -> Result<Args, String> {
     let mut a = Args::default();
     let mut it = rest.iter();
-    let mut after_dashes = false;
     while let Some(arg) = it.next() {
-        if !after_dashes && arg == "--" {
-            after_dashes = true;
-        } else if !after_dashes && arg.starts_with('-') && arg.len() > 1 {
+        if arg == "--" {
+            if let Some(next) = it.next() {
+                a.operands.push(next.clone());
+            }
+        } else if arg.starts_with('-') && arg.len() > 1 {
             let Some(opt) = options.iter().find(|o| **o == arg) else {
                 return Err(trf("unknown option for {cmd}: {opt}", &[("cmd", cmd.to_string()), ("opt", shown(arg))]));
             };
@@ -1619,6 +1621,9 @@ mod tests {
         assert!(!wants_help(&v(&["--", "--help"])), "after -- it is a name");
         let a = args_of("approve", &v(&["--socket", "/s", "CODE"]), &["--socket"]).unwrap();
         assert_eq!((a.operands.clone(), a.value("--socket")), (v(&["CODE"]), Some("/s")));
+        // the suggested command, with the socket after it (as scripts do)
+        let a = args_of("approve", &v(&["--", "-c0de", "--socket", "/s"]), &["--socket"]).unwrap();
+        assert_eq!((a.operands.clone(), a.value("--socket")), (v(&["-c0de"]), Some("/s")));
         assert_eq!(args_of("approve", &v(&["CODE", "--socket"]), &["--socket"]), Err(trf("{opt} needs a value", &[("opt", "--socket".into())])));
     }
 
