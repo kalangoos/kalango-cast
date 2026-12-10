@@ -153,7 +153,10 @@ fn indicator(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, gtk::Label
     let sub = label("", &["t11", "muted"]);
     line_height(&sub, 13);
     sub.set_margin_top(4);
-    sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    // whole, on two lines in a narrow window
+    sub.set_wrap(true);
+    sub.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    sub.set_xalign(0.0);
     sub.set_max_width_chars(1);
     sub.set_hexpand(true);
     c.append(&sub);

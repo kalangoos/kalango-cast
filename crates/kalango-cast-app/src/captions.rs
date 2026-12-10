@@ -7285,7 +7285,13 @@ mod tests {
             assert!(muted(), "off when the app starts");
             mic.set_active(true);
             assert!(!muted());
-            let audio = crate::audio::page(gtk::Switch::new(), mic.clone(), gtk::CheckButton::new(), gtk::Label::new(None));
+            let audio = crate::audio::page(
+                gtk::Switch::new(),
+                mic.clone(),
+                gtk::CheckButton::new(),
+                gtk::Label::new(None),
+                [gtk::ToggleButton::new(), gtk::ToggleButton::new()],
+            );
             let mut todo: Vec<gtk::Widget> = vec![audio.upcast()];
             let mut m = None;
             while let (None, false) = (&m, todo.is_empty()) {

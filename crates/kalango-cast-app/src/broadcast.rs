@@ -131,12 +131,22 @@ pub fn badge(l: &gtk::Label) {
 fn set_badge(on: bool) {
     BADGE.with(|b| {
         if let Some(l) = b.borrow().as_ref() {
-            l.set_label(if on { tr("On air") } else { tr("Off") });
+            // on: connecting until a destination is on the air (the statuses say, [`follow_badge`])
+            l.set_label(if on { tr("Connecting…") } else { tr("Off") });
             if on {
                 l.remove_css_class("muted");
             } else {
                 l.add_css_class("muted");
             }
+        }
+    });
+}
+
+/// The Studio's block follows the destinations while the live is on (`live.status`).
+fn follow_badge(v: &Value) {
+    BADGE.with(|b| {
+        if let (Some(l), true) = (b.borrow().as_ref(), is_on(v)) {
+            l.set_label(&crate::studio::live_badge_text(v));
         }
     });
 }
@@ -782,6 +792,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
                 if is_on(&v) {
                     set_live(true);
                     show(&v);
+                    follow_badge(&v);
                 } else if v["ended"].is_string() {
                     // ended by the engine while the app was away (it closed or froze): said so
                     note.set_label(&ended_note(&v));
@@ -804,6 +815,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
                     if let Ok(Ok(v)) = rx.recv().await {
                         let was_on = live_on.get();
                         show(&v);
+                        follow_badge(&v);
                         // it ended elsewhere (the recording stopped, the engine ended it): said so, and why
                         if !is_on(&v) {
                             set_live(false);

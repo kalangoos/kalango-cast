@@ -337,6 +337,15 @@ pub(crate) fn encoder_name(kind: &str) -> String {
     }
 }
 
+/// The name people know a codec by ("h264" is H.264).
+pub(crate) fn codec_text(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "h264" | "avc" => "H.264".into(),
+        "h265" | "hevc" => "HEVC".into(),
+        other => other.to_uppercase(),
+    }
+}
+
 /// What the first use reads and sets in the Studio.
 pub struct Studio {
     pub window: gtk::ApplicationWindow,

@@ -32,6 +32,10 @@ use cast_core::Format;
 const STAGE: (f64, f64) = (758.0, 426.0);
 const VERTICAL: (i32, i32) = (239, 426);
 const SQUARE: i32 = 258;
+/// From this window width the header's tools stand beside its title (below, under it).
+const HEAD_SIDE_BY_SIDE: i32 = 1120;
+/// From this window width the 9:16 panel stands beside the 16:9 stage (below, under it).
+const FORMATS_SIDE_BY_SIDE: i32 = 1140;
 /// Snapping: within this many stage px of a guide; the safe margin, canvas px.
 const SNAP_PX: f64 = 8.0;
 const MARGIN: f64 = 24.0;
@@ -2463,6 +2467,18 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         row.append(&scene_menu);
         t.prepend(&row);
     }
+    // a narrow window: the tools under the title, so the header never holds the window wide
+    {
+        let head = head.downgrade();
+        crate::ui::widgets::on_window_width(move |w| {
+            let Some(head) = head.upgrade() else { return };
+            let stacked = w < HEAD_SIDE_BY_SIDE;
+            head.set_orientation(if stacked { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
+            let m = if stacked { 8 } else { 0 };
+            head.set_margin_top(m);
+            head.set_margin_bottom(m);
+        });
+    }
     let root = page_root(head);
     let main = hbox(0);
     main.set_vexpand(true);
@@ -2560,6 +2576,8 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     };
     let (box_916, title_a, area_a, picture_a) = other(tr("9:16 · Vertical (Shorts, Reels)"), VERTICAL.0, VERTICAL.1);
     top.append(&box_916);
+    // the 9:16 panel under the stage where the window cannot hold both side by side
+    crate::ui::widgets::reflow(&top, FORMATS_SIDE_BY_SIDE, Vec::new());
     body.append(&top);
     let bottom = hbox(24);
     bottom.set_margin_top(24);

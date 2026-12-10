@@ -87,14 +87,53 @@ pub fn how_to_get_audio() -> &'static str {
     tr("Kalango Audio is not installed. It sets each sound's volume, solo and headphones, isolates the voice and applies the effects (equalizer, compressor, gate, ducking, delay, input gain) before the sound reaches the recording. On KalangoOS it is in the Central de Apps; elsewhere, github.com/kalangoos/kalango-audio (./install.sh).")
 }
 
-/// A button that opens Kalango Audio (`text` beside `icon_name`; `what`: what is done there, for the tooltip). When
-/// it is not installed, the click says how to get it, in a popover by the button; a failed start says why there too.
+/// How Kalango Audio is found: on this computer, or (the tests) their own.
+type FindAudioApp = Rc<dyn Fn() -> Option<AudioApp>>;
+
+thread_local! {
+    /// The widgets shown only with Kalango Audio installed (true) or only without it (false), and how it is found.
+    static WITH_AUDIO_APP: std::cell::RefCell<Vec<(glib::WeakRef<gtk::Widget>, bool, FindAudioApp)>> = std::cell::RefCell::default();
+}
+
+/// `w` is shown only while Kalango Audio is installed (`with`), or only while it is not: as it is now, and again
+/// whenever one of these widgets comes on screen (installed or removed while the app runs, it shows at once).
+pub fn show_with_audio_app(w: &impl IsA<gtk::Widget>, with: bool) {
+    show_with_audio_app_found(w.upcast_ref(), with, Rc::new(find_audio_app));
+}
+
+fn show_with_audio_app_found(w: &gtk::Widget, with: bool, find: FindAudioApp) {
+    w.set_visible(find().is_some() == with);
+    WITH_AUDIO_APP.with(|v| v.borrow_mut().push((w.downgrade(), with, find)));
+    w.connect_map(|_| {
+        // (each one shown as Kalango Audio is now: one coming on screen looks for all)
+        let all: Vec<(gtk::Widget, bool, FindAudioApp)> = WITH_AUDIO_APP.with(|v| {
+            let mut v = v.borrow_mut();
+            v.retain(|(w, _, _)| w.upgrade().is_some());
+            v.iter().filter_map(|(w, with, find)| w.upgrade().map(|w| (w, *with, find.clone()))).collect()
+        });
+        for (w, with, find) in all {
+            w.set_visible(find().is_some() == with);
+        }
+    });
+}
+
+/// A line where Kalango Audio's buttons would be, shown only while it is not installed: `text` says why they are not.
+pub fn without_audio_app_note(text: &str) -> gtk::Label {
+    let note = wrap(text, &["t11", "muted"]);
+    note.set_widget_name("audio-app-missing");
+    show_with_audio_app(&note, false);
+    note
+}
+
+/// A button that opens Kalango Audio (`text` beside `icon_name`; `what`: what is done there, for the tooltip), shown
+/// only while it is installed (a page says why it is not with [`without_audio_app_note`]). Removed meanwhile, the
+/// click says how to get it, in a popover by the button; a failed start says why there too.
 pub fn audio_app_button(text: &str, icon_name: &'static str, what: &str, classes: &[&str]) -> gtk::Button {
     audio_app_button_with(text, icon_name, what, classes, Rc::new(find_audio_app))
 }
 
 /// [`audio_app_button`], finding Kalango Audio with `find` (the tests' own).
-fn audio_app_button_with(text: &str, icon_name: &'static str, what: &str, classes: &[&str], find: Rc<dyn Fn() -> Option<AudioApp>>) -> gtk::Button {
+fn audio_app_button_with(text: &str, icon_name: &'static str, what: &str, classes: &[&str], find: FindAudioApp) -> gtk::Button {
     let inner = hbox(6);
     inner.append(&icon(icon_name, 14, &["text2"]));
     let l = label(text, &["t12", "medium"]);
@@ -112,6 +151,7 @@ fn audio_app_button_with(text: &str, icon_name: &'static str, what: &str, classe
     said.set_margin_start(12);
     said.set_margin_end(12);
     pop.set_child(Some(&said));
+    show_with_audio_app_found(b.upcast_ref(), true, find.clone());
     b.connect_clicked(move |b| {
         let shown = match find() {
             Some(app) => match open_audio_app(&app, b.upcast_ref()) {
@@ -197,7 +237,7 @@ fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, Rc<Meter>, gtk
 /// The page. `desktop` and `mic` are the Studio's sound switches (what the recording takes).
 /// `now`: the line that says what the recording in progress captures (filled by the window from its status; hidden when
 /// nothing records), above the routes, which are the next recording's choices.
-pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: gtk::Label) -> gtk::Box {
+pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: gtk::Label, mute_now: [gtk::ToggleButton; 2]) -> gtk::Box {
     let root = vbox(0);
     root.add_css_class("after-page");
     let head = hbox(8);
@@ -280,12 +320,38 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
     let names = vbox(0);
     names.set_size_request(226, -1);
     grid.attach(&names, 0, 0, 1, 1);
+    let mut heads = Vec::new();
     for (j, t) in [tr("Streaming"), tr("Recording · program"), tr("Own ISO track")].iter().enumerate() {
         let l = label(t, &["t11", "semibold", "text2"]);
         line_height(&l, 13);
         l.set_size_request(255, -1);
         l.set_margin_bottom(1);
-        grid.attach(&l, j as i32 + 1, 0, 1, 1);
+        heads.push(l.clone());
+        if j == 2 {
+            // the ISO column is one choice for every sound: its name turns it on and off too
+            let head = gtk::Button::builder().child(&l).css_classes(["route-head"]).halign(gtk::Align::Start).build();
+            head.set_tooltip_text(Some(tr("Each sound also in a file of its own next to the recording (Opus, the same clock).")));
+            let iso = iso.clone();
+            head.connect_clicked(move |_| iso.set_active(!iso.is_active()));
+            grid.attach(&head, j as i32 + 1, 0, 1, 1);
+        } else {
+            grid.attach(&l, j as i32 + 1, 0, 1, 1);
+        }
+    }
+    // the design's columns (226 + 3 × 255 px) where the window has room (the side panel beside the page); narrower,
+    // they share what there is, so the page never asks for more than the window
+    {
+        let names = names.downgrade();
+        let heads: Vec<_> = heads.iter().map(|l| l.downgrade()).collect();
+        crate::ui::widgets::on_window_width(move |w| {
+            let wide = w >= SIDE_BY_SIDE;
+            if let Some(names) = names.upgrade() {
+                names.set_size_request(if wide { 226 } else { 150 }, -1);
+            }
+            for l in heads.iter().filter_map(|l| l.upgrade()) {
+                l.set_size_request(if wide { 255 } else { 150 }, -1);
+            }
+        });
     }
     for (i, (name, sw)) in [(tr("Microphone"), &mic), (tr("Computer sound"), &desktop)].into_iter().enumerate() {
         let n = label(name, &["t12"]);
@@ -294,7 +360,8 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
         for j in 0..3 {
             let c = gtk::CheckButton::new();
             c.add_css_class("route-box");
-            c.set_halign(gtk::Align::Start);
+            // the whole cell takes the click, not only the little box
+            c.set_halign(gtk::Align::Fill);
             if j == 0 {
                 // the live takes the recording's sounds, mixed into one: what it carries is what is recorded (shown,
                 // set by the recording's switch)
@@ -352,14 +419,19 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
     go.set_halign(gtk::Align::Start);
     go.set_margin_top(6);
     there.append(&go);
+    // without it: no button that cannot open it, and why
+    let missing = without_audio_app_note(how_to_get_audio());
+    missing.set_margin_top(6);
+    there.append(&missing);
     right.append(&there);
     body.append(&right);
     root.append(&body);
-    crate::ui::widgets::reflow(&body, 1300, vec![(right.clone().upcast(), 420)]);
+    crate::ui::widgets::reflow(&body, SIDE_BY_SIDE, vec![(right.clone().upcast(), 420)]);
 
-    // M = the Studio's switch off
-    for (m, sw) in [(&mic_mute, &mic), (&desk_mute, &desktop)] {
-        sw.bind_property("active", m, "active").bidirectional().sync_create().invert_boolean().build();
+    // M: while the recording takes this sound, it silences it now (the Studio's Mute, shown then); else it is the
+    // Studio's switch off (the next recording)
+    for (m, sw, now) in [(&mic_mute, &mic, &mute_now[1]), (&desk_mute, &desktop, &mute_now[0])] {
+        mute_button(m, sw, now);
     }
     // device names
     {
@@ -383,6 +455,50 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
     root
 }
 
+/// `m` ("M") is the Studio's Mute `now` while it is shown (a recording takes the sound: silence now), else the switch
+/// `sw` off (the next recording); it shows which one it is.
+fn mute_button(m: &gtk::ToggleButton, sw: &gtk::Switch, now: &gtk::ToggleButton) {
+    let syncing = Rc::new(std::cell::Cell::new(false));
+    let show: Rc<dyn Fn()> = {
+        let (m, sw, now, syncing) = (m.clone(), sw.clone(), now.clone(), syncing.clone());
+        Rc::new(move || {
+            let recording = now.is_visible();
+            let want = if recording { now.is_active() } else { !sw.is_active() };
+            if m.is_active() != want {
+                syncing.set(true);
+                m.set_active(want);
+                syncing.set(false);
+            }
+            m.set_tooltip_text(Some(if recording {
+                tr("Silence in place of this sound in the recording and on the live, until you turn it back on")
+            } else {
+                tr("Mute: this sound is not recorded (the Studio's switch)")
+            }));
+        })
+    };
+    show();
+    let s = show.clone();
+    sw.connect_active_notify(move |_| s());
+    let s = show.clone();
+    now.connect_active_notify(move |_| s());
+    now.connect_visible_notify(move |_| show());
+    let (sw, now) = (sw.clone(), now.clone());
+    m.connect_toggled(move |m| {
+        if syncing.get() {
+            return;
+        }
+        if now.is_visible() {
+            now.set_active(m.is_active());
+        } else {
+            sw.set_active(!m.is_active());
+        }
+    });
+}
+
+/// From this window width the side panel stands beside the page (below, under it) and the routes keep the design's
+/// columns.
+const SIDE_BY_SIDE: i32 = 1300;
+
 /// The page's rules.
 pub const CSS: &str = r#"
 .mix-strip { padding: 8px 11px 0 11px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
@@ -392,6 +508,8 @@ pub const CSS: &str = r#"
 .mix-side { padding: 14px 16px 14px 15px; background: @k_base; border-left: 1px solid @k_border; }
 .mix-iso { padding: 9px 13px 7px 11px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 checkbutton.route-box { padding: 0; min-height: 0; min-width: 0; }
+button.route-head { background: transparent; border: none; box-shadow: none; padding: 0; min-height: 0; border-radius: 4px; }
+button.route-head:hover label { color: @k_text; }
 .mix-more { padding: 10px 12px; border-radius: 6px; border: 1px dashed @k_border; }
 button.mix-btn, togglebutton.mix-btn, button.mix-btn:checked { min-height: 24px; min-width: 0; padding: 0 8px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; box-shadow: none; font-size: 11px; font-weight: 600; }
 button.mix-btn:checked { background: @k_coral; color: @k_accent_fg; border-color: @k_coral; }
@@ -419,8 +537,85 @@ mod tests {
         assert_eq!(audio_program_in(None), None);
     }
 
-    /// The button opens Kalango Audio when it is there (its program runs), and says how to get it when it is not
-    /// (nothing runs); a program that cannot start says why.
+    /// [`m_silences_now_while_recording_now`] on every run of the tests, on a private display.
+    #[test]
+    fn m_silences_now_while_recording() {
+        crate::on_private_display("audio::tests::m_silences_now_while_recording_now");
+    }
+
+    /// "M": the Studio's switch off before recording; while the recording takes the sound (its Mute shown), the Mute
+    /// itself (silence now), the switch left as it was; it shows the Mute's state then.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn m_silences_now_while_recording_now() {
+        crate::on_gtk(|| {
+            let (m, sw, now) = (gtk::ToggleButton::new(), gtk::Switch::new(), gtk::ToggleButton::new());
+            sw.set_active(true);
+            now.set_visible(false);
+            mute_button(&m, &sw, &now);
+            assert!(!m.is_active());
+            m.set_active(true);
+            assert!(!sw.is_active(), "before recording: the switch off");
+            m.set_active(false);
+            assert!(sw.is_active());
+            // recording: the Mute shows
+            now.set_visible(true);
+            m.set_active(true);
+            assert!(now.is_active(), "silenced now");
+            assert!(sw.is_active(), "the switch stays");
+            now.set_active(false);
+            assert!(!m.is_active(), "it shows the Mute's state");
+        });
+    }
+
+    /// [`the_iso_column_turns_on_by_its_name_or_its_cells_now`] on every run of the tests, on a private display.
+    #[test]
+    fn the_iso_column_turns_on_by_its_name_or_its_cells() {
+        crate::on_private_display("audio::tests::the_iso_column_turns_on_by_its_name_or_its_cells_now");
+    }
+
+    /// "Own ISO track": its name turns the ISO files on and off, and each of its cells takes the click across the
+    /// column (not only on the little box); every place shows the same choice, the Studio's.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_iso_column_turns_on_by_its_name_or_its_cells_now() {
+        crate::on_gtk(|| {
+            let iso = gtk::CheckButton::new();
+            let mutes = [gtk::ToggleButton::new(), gtk::ToggleButton::new()];
+            let root = page(gtk::Switch::new(), gtk::Switch::new(), iso.clone(), gtk::Label::new(None), mutes);
+            let mut all = Vec::new();
+            let mut stack = vec![root.clone().upcast::<gtk::Widget>()];
+            while let Some(w) = stack.pop() {
+                let mut c = w.first_child();
+                while let Some(k) = c {
+                    stack.push(k.clone());
+                    c = k.next_sibling();
+                }
+                all.push(w);
+            }
+            let head = all
+                .iter()
+                .find_map(|w| w.downcast_ref::<gtk::Button>().filter(|b| b.has_css_class("route-head")).cloned())
+                .expect("the ISO column's name");
+            head.emit_clicked();
+            assert!(iso.is_active(), "on by its name");
+            let cells: Vec<gtk::CheckButton> =
+                all.iter().filter_map(|w| w.downcast_ref::<gtk::CheckButton>().filter(|c| c.has_css_class("route-box")).cloned()).collect();
+            assert_eq!(cells.len(), 6);
+            assert!(cells.iter().all(|c| c.halign() == gtk::Align::Fill), "each cell takes the click across its column");
+            let iso_cells: Vec<_> = cells.iter().filter(|c| c.is_sensitive() && c.tooltip_text().is_some()).collect();
+            assert_eq!(iso_cells.len(), 2);
+            assert!(iso_cells.iter().all(|c| c.is_active()));
+            iso_cells[1].set_active(false);
+            assert!(!iso.is_active() && !iso_cells[0].is_active(), "one choice for both");
+            head.emit_clicked();
+            assert!(iso.is_active());
+        });
+    }
+
+    /// The button shows only with Kalango Audio there (a line says why it is not, in its place), and again as soon as
+    /// one of them comes on screen after it was installed; it opens Kalango Audio (its program runs); removed
+    /// meanwhile, the click says how to get it (nothing runs); a program that cannot start says why.
     #[test]
     #[ignore = "needs a display: DISPLAY (the button is built)"]
     fn the_button_opens_kalango_audio_or_says_how_to_get_it() {
@@ -436,9 +631,32 @@ mod tests {
             let found: Rc<std::cell::RefCell<Option<AudioApp>>> = Rc::default();
             let f2 = found.clone();
             let b = audio_app_button_with("Kalango Audio", "sliders", "x", &[], Rc::new(move || f2.borrow().clone()));
+            let f3 = found.clone();
+            let note = wrap("why", &[]);
+            show_with_audio_app_found(note.upcast_ref(), false, Rc::new(move || f3.borrow().clone()));
             row.append(&b);
+            row.append(&note);
             window.set_child(Some(&row));
             window.present();
+            let settle = || {
+                let ctx = glib::MainContext::default();
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                while std::time::Instant::now() < end {
+                    ctx.iteration(false);
+                }
+            };
+            settle();
+            // not installed: no button, the line says why
+            assert!(!b.is_visible() && note.is_visible());
+            // installed meanwhile: shown when the page comes back on screen
+            *found.borrow_mut() = Some(AudioApp::Program(fake.clone()));
+            row.set_visible(false);
+            settle();
+            row.set_visible(true);
+            settle();
+            assert!(b.is_visible() && !note.is_visible(), "found when it comes on screen again");
+            // removed while shown: the click says how to get it
+            *found.borrow_mut() = None;
             let pop = || {
                 let mut c = b.first_child();
                 while let Some(w) = c {

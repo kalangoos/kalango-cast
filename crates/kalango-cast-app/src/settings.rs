@@ -527,6 +527,18 @@ pub struct PageDeps {
 /// The width of the page's column, and what the rail and the page's margins take from the window.
 const PAGE_W: i32 = 720;
 const RAIL_AND_MARGINS: i32 = 64 + 48;
+/// The room between the two columns, when there are two.
+const COLUMN_GAP: i32 = 24;
+
+/// For a window `w` px wide: whether the page has two columns, and each one's width.
+fn columns(w: i32) -> (bool, i32) {
+    let room = w - RAIL_AND_MARGINS;
+    if room >= 2 * PAGE_W + COLUMN_GAP {
+        (true, (room - COLUMN_GAP) / 2)
+    } else {
+        (false, PAGE_W.min(room).max(280))
+    }
+}
 
 /// A section's title in capitals, 16 px above it.
 fn section(text: &str) -> gtk::Label {
@@ -611,19 +623,16 @@ pub fn page(d: PageDeps) -> gtk::Box {
         tr("The app's own choices; every other setting is on the page where it acts"),
         &[],
     ));
+    // two columns of choices where the window has room for both (the app's own choices; where every other one is),
+    // else one under the other
+    let cols = vbox(0);
+    cols.add_css_class("perf-body");
+    cols.add_css_class("set-body");
+    cols.set_halign(gtk::Align::Start);
     let body = vbox(0);
-    body.add_css_class("perf-body");
-    body.add_css_class("set-body");
-    body.set_halign(gtk::Align::Start);
-    // the design's column of choices: 720 px, or what a narrower window has (never wider than the window)
-    {
-        let body = body.downgrade();
-        crate::ui::widgets::on_window_width(move |w| {
-            if let Some(b) = body.upgrade() {
-                b.set_size_request(PAGE_W.min(w - RAIL_AND_MARGINS).max(280), -1);
-            }
-        });
-    }
+    let right = vbox(0);
+    cols.append(&body);
+    cols.append(&right);
 
     // ---- appearance
     let appearance = crate::planned::caps(tr("Appearance"));
@@ -780,7 +789,8 @@ pub fn page(d: PageDeps) -> gtk::Box {
     studio.append(&custom);
 
     // ---- where each other setting is
-    body.append(&section(tr("Where each setting is")));
+    let where_title = section(tr("Where each setting is"));
+    right.append(&where_title);
     let links = vbox(0);
     links.add_css_class("perf-panel");
     links.set_margin_top(8);
@@ -812,10 +822,10 @@ pub fn page(d: PageDeps) -> gtk::Box {
             &folder,
         ));
     }
-    body.append(&links);
+    right.append(&links);
 
     // ---- about
-    body.append(&section(tr("About")));
+    right.append(&section(tr("About")));
     let about = vbox(0);
     about.add_css_class("perf-panel");
     about.set_margin_top(8);
@@ -829,8 +839,26 @@ pub fn page(d: PageDeps) -> gtk::Box {
         tr("GPL-3.0 · the code is public"),
         &about_btn,
     ));
-    body.append(&about);
-    root.append(&body);
+    right.append(&about);
+    // the design's column: 720 px, or what a narrower window has (never wider than the window); two columns sharing
+    // the room once it holds two
+    {
+        let (cols, body, right, where_title) = (cols.downgrade(), body.downgrade(), right.downgrade(), where_title.downgrade());
+        crate::ui::widgets::on_window_width(move |w| {
+            let (Some(cols), Some(body), Some(right), Some(where_title)) = (cols.upgrade(), body.upgrade(), right.upgrade(), where_title.upgrade())
+            else {
+                return;
+            };
+            let (two, width) = columns(w);
+            cols.set_orientation(if two { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical });
+            cols.set_spacing(if two { COLUMN_GAP } else { 0 });
+            body.set_size_request(width, -1);
+            right.set_size_request(width, -1);
+            // side by side, both columns start at the same line
+            where_title.set_margin_top(if two { 3 } else { 16 });
+        });
+    }
+    root.append(&cols);
 
     // what changes elsewhere (the session bar's switch, the theme) shows here too
     {
@@ -864,6 +892,19 @@ pub const CSS: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ajustes takes the window's room: one column of the design's 720 px (or what a narrower window has), two side
+    /// by side once the window holds two, sharing all of it.
+    #[test]
+    fn the_page_takes_the_windows_room() {
+        assert_eq!(columns(1280), (false, 720));
+        assert_eq!(columns(600), (false, 600 - RAIL_AND_MARGINS));
+        assert_eq!(columns(300), (false, 280));
+        let (two, width) = columns(1920);
+        assert!(two);
+        assert_eq!(2 * width + COLUMN_GAP + RAIL_AND_MARGINS, 1920);
+        assert!(!columns(2 * PAGE_W + COLUMN_GAP + RAIL_AND_MARGINS - 1).0);
+    }
 
     #[test]
     fn the_defaults_are_dark_and_studio_mode() {

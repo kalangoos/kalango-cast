@@ -298,10 +298,12 @@ pub fn reflow(row: &gtk::Box, below: i32, fixed: Vec<(gtk::Widget, i32)>) {
     });
 }
 
-/// A header's subtitle: one line that shortens with an ellipsis instead of holding the window wide.
+/// A header's subtitle: whole, on more lines where the window is narrow (it never holds the window wide).
 pub fn subtitle(text: &str) -> gtk::Label {
     let l = label(text, &["t11", "muted"]);
-    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    l.set_wrap(true);
+    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    l.set_xalign(0.0);
     l.set_max_width_chars(1);
     l.set_hexpand(true);
     l
