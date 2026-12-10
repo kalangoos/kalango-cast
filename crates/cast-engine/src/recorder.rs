@@ -1118,6 +1118,7 @@ fn watch_lost(capture: std::sync::Weak<Capture>, lost: crate::scene::LostSources
 fn watch_stalls(view: Arc<std::sync::OnceLock<std::sync::Weak<View>>>) {
     let spawned = std::thread::Builder::new().name("cast-stalls".into()).spawn(move || {
         let mut said: Vec<Source> = Vec::new();
+        let mut mic_said = false;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             // (not published yet: the start is still under way)
@@ -1127,7 +1128,30 @@ fn watch_stalls(view: Arc<std::sync::OnceLock<std::sync::Weak<View>>>) {
                 return;
             }
             let now = v.stalled();
+            // the microphone that gives nothing (unplugged, gone): said when it starts and when it ends (F26: the log
+            // said nothing, the rest of the recording silent); muted or paused is the person's doing, not said
+            let c = &v.counters;
+            let mic_nothing = v.captures.1
+                && !v.pauses.is_paused()
+                && !v.options.mutes.now().1
+                && MicSignal::at(
+                    monotonic_ns(),
+                    c.started_ns.load(Ordering::Relaxed),
+                    c.mic_any_ns.load(Ordering::Relaxed),
+                    c.mic_sound_ns.load(Ordering::Relaxed),
+                ) == MicSignal::Nothing;
             drop(v);
+            if mic_nothing != mic_said {
+                mic_said = mic_nothing;
+                eprintln!(
+                    "{}",
+                    if mic_nothing {
+                        tr("The microphone gives nothing (unplugged, or gone): the recording goes on without the voice until it is back")
+                    } else {
+                        tr("The microphone gives sound again")
+                    }
+                );
+            }
             for s in now.iter().filter(|s| !said.contains(&s.source)) {
                 eprintln!("{}", cast_core::text::humane(&stalled_line(s)));
             }

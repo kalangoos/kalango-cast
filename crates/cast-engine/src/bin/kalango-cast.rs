@@ -757,6 +757,10 @@ fn record<S: Service>(args: &[String], service: impl FnOnce(Option<PathBuf>) -> 
             for line in stalled_lines(&s["stalled_sources"], true) {
                 con.say(line);
             }
+            // a microphone that gives nothing (unplugged, gone; not muted, not paused): F26
+            if s["captures_mic"] == true && s["mic_signal"] == "nothing" && s["muted_mic"] != true && s["paused"] != true {
+                con.say(tr("WARNING: the microphone gives nothing (unplugged, or gone): the recording has no voice until it is back"));
+            }
         }
     }
     let reply = bounded(&svc, "record.stop", json!({}), STOP_WAIT);

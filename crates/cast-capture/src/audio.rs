@@ -259,6 +259,66 @@ struct MicGraph {
     sources: Vec<u32>,
     /// The links: (its id, the node it comes from, the node it goes to).
     links: Vec<(u32, u32, u32)>,
+    /// The microphones the person named, each followed so it comes back by itself ([`NamedMic`]).
+    named: Vec<NamedMic>,
+}
+
+/// A microphone the person named. Its capture names that very node (`target.object`, never moved to another one), so
+/// once it is unplugged nothing comes, and plugged back it is a new node the session manager never links to it (F26:
+/// the rest of the recording silent, the microphone back all along). A node that is that microphone back
+/// ([`MicFacts::back`]) is linked to the capture here, by us; and again each time it comes back.
+struct NamedMic {
+    /// Its capture's index, and what the capture names (a serial, or a node's name).
+    index: usize,
+    target: String,
+    /// The node it named, as it was when it was there (seen once), and its id.
+    was: Option<(MicFacts, u32)>,
+    /// The node it came back as (ours to link), and the links we made from it.
+    back: Option<u32>,
+    links: Vec<(u32, u32, pw::link::Link)>,
+}
+
+/// What a microphone's node is, to know it again: its name, and whether it says a device is behind it (a sound card's
+/// node does; a program's own node does not).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MicFacts {
+    pub name: String,
+    pub device: bool,
+}
+
+impl MicFacts {
+    /// Whether a node of class `class` with these facts is this microphone back: a source with the same name and the
+    /// same kind (a device's node, or not). A program of the person's could make such a node, as it could before the
+    /// recording started (or make itself the default microphone, which a capture of "the microphone" follows anyway).
+    pub fn back(&self, class: &str, facts: &MicFacts) -> bool {
+        device_kind(class) == Some(false) && facts == self
+    }
+}
+
+impl NamedMic {
+    /// Links the node it came back as to the capture (`capture`: its stream's node), by channel; what is linked already
+    /// stays as it is.
+    fn link(&mut self, capture: u32, ports: &[PortFacts], core: &pw::core::CoreRc) {
+        let Some(from) = self.back else { return };
+        let ins: Vec<(u32, String)> = ports.iter().filter(|p| p.node == capture && !p.output).map(|p| (p.id, p.channel.clone())).collect();
+        let outs: Vec<(u32, String)> = ports.iter().filter(|p| p.node == from && p.output).map(|p| (p.id, p.channel.clone())).collect();
+        for (out, inp) in port_pairs(&outs, &ins) {
+            if self.links.iter().any(|(o, i, _)| *o == out && *i == inp) {
+                continue;
+            }
+            let props = pw::properties::properties! {
+                "link.output.node" => from.to_string(),
+                "link.output.port" => out.to_string(),
+                "link.input.node" => capture.to_string(),
+                "link.input.port" => inp.to_string(),
+                "object.linger" => "false",
+            };
+            match core.create_object::<pw::link::Link>("link-factory", &props) {
+                Ok(l) => self.links.push((out, inp, l)),
+                Err(e) => eprintln!("kalango-cast: {}: {e}", cast_core::tr("The microphone that came back could not be linked")),
+            }
+        }
+    }
 }
 
 impl MicGraph {
@@ -281,6 +341,39 @@ impl MicGraph {
     fn removed(&mut self, id: u32) {
         self.sources.retain(|n| *n != id);
         self.links.retain(|(l, _, _)| *l != id);
+        for m in &mut self.named {
+            if m.back == Some(id) {
+                m.back = None;
+                m.links.clear();
+            }
+        }
+    }
+
+    /// A node with these props came: what a named microphone named (seen once, to know it again), or it back.
+    fn named_node(&mut self, id: u32, class: &str, props: &spa::utils::dict::DictRef) {
+        let Some(name) = props.get("node.name") else { return };
+        let facts = MicFacts { name: name.to_string(), device: props.get("device.id").is_some() };
+        for m in &mut self.named {
+            match &m.was {
+                None if props.get("object.serial") == Some(m.target.as_str()) || name == m.target => m.was = Some((facts.clone(), id)),
+                // (the very node it names is the session manager's to link; another with its facts is it back)
+                Some((was, first)) if *first != id && m.back.is_none() && was.back(class, &facts) => {
+                    eprintln!("kalango-cast: {} {name}", cast_core::tr("The microphone is back, it goes on being recorded:"));
+                    m.back = Some(id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Links each named microphone that came back to its capture (as their ports come).
+    fn link_back(&mut self, ports: &[PortFacts], core: &pw::core::CoreRc) {
+        let captures = self.captures.clone();
+        for m in &mut self.named {
+            if let Some(node) = captures.iter().find(|(i, _)| *i == m.index).and_then(|(_, n)| *n) {
+                m.link(node, ports, core);
+            }
+        }
     }
 }
 
@@ -639,7 +732,11 @@ fn run(
         let (name, target_name, capture_sink) = match &target {
             AudioTarget::Desktop { sink } => ("kalango-cast-desktop", sink.clone(), true),
             AudioTarget::Mic { source } => {
-                mics.borrow_mut().captures.push((index, None));
+                let mut m = mics.borrow_mut();
+                m.captures.push((index, None));
+                if let Some(target) = source {
+                    m.named.push(NamedMic { index, target: target.clone(), was: None, back: None, links: Vec::new() });
+                }
                 ("kalango-cast-mic", source.clone(), false)
             }
             AudioTarget::App { app } => {
@@ -736,7 +833,11 @@ fn run(
             .global(move |g| {
                 let Some(props) = g.props else { return };
                 match (&g.type_, props.get("media.class")) {
-                    (pw::types::ObjectType::Node, Some(class)) => mics.borrow_mut().node(g.id, class),
+                    (pw::types::ObjectType::Node, Some(class)) => {
+                        let mut m = mics.borrow_mut();
+                        m.node(g.id, class);
+                        m.named_node(g.id, class, props);
+                    }
                     (pw::types::ObjectType::Link, _) => {
                         let node = |k| props.get(k).and_then(|n| n.parse().ok());
                         if let (Some(from), Some(to)) = (node("link.output.node"), node("link.input.node")) {
@@ -761,6 +862,8 @@ fn run(
                         };
                         let channel = props.get("audio.channel").unwrap_or_default().to_string();
                         gr.ports.push(PortFacts { id: g.id, node, output: dir == "out", channel });
+                        // (a named microphone back: its ports linked to its capture as they come)
+                        mics.borrow_mut().link_back(&gr.ports, &core);
                     }
                     _ => return,
                 }
@@ -971,6 +1074,20 @@ mod tests {
 
     /// A named device is that device only: the session manager is told not to move the stream to another one (the
     /// default) when it is missing; the defaults name none.
+    /// A named microphone unplugged and plugged back is a new node: the same name and kind is it back (and linked to
+    /// its capture: F26); another name, a sink, or a program's node where a device's was is not.
+    #[test]
+    fn a_named_microphone_is_known_again_by_its_name_and_kind() {
+        let usb = MicFacts { name: "alsa_input.usb-Headset-00.mono-fallback".into(), device: true };
+        assert!(usb.back("Audio/Source", &usb.clone()));
+        assert!(!usb.back("Audio/Source", &MicFacts { name: "alsa_input.pci-0000_00_1f.3.analog-stereo".into(), device: true }));
+        assert!(!usb.back("Audio/Source", &MicFacts { device: false, ..usb.clone() }), "a program's node in its name");
+        assert!(!usb.back("Audio/Sink", &usb.clone()), "a sink is never a microphone");
+        assert!(!usb.back("Stream/Output/Audio", &usb.clone()));
+        let virtual_mic = MicFacts { name: "lab-vmic".into(), device: false };
+        assert!(virtual_mic.back("Audio/Source/Virtual", &virtual_mic.clone()));
+    }
+
     #[test]
     fn a_named_device_never_falls_back_to_another() {
         assert!(target_props(None).is_empty());

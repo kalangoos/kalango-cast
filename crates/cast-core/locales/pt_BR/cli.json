@@ -36,5 +36,6 @@
   "a source": "uma fonte",
   "WARNING: {source} has sent no picture since the recording started: it is not in the video": "AVISO: {source} não mandou nenhuma imagem desde o início da gravação: não aparece no vídeo",
   "WARNING: {source} has sent nothing for {seconds} s: the recording keeps its last picture (a screen off or locked, a window minimised, a capture that stopped)": "AVISO: {source} não manda nada há {seconds} s: a gravação mantém a última imagem (tela desligada ou bloqueada, janela minimizada, captura que parou)",
-  "The source sent no picture during the whole recording: the video is black (only the sound, if any, is in it)": "A fonte não mandou nenhuma imagem durante toda a gravação: o vídeo ficou preto (só o som, se houver, está nele)"
+  "The source sent no picture during the whole recording: the video is black (only the sound, if any, is in it)": "A fonte não mandou nenhuma imagem durante toda a gravação: o vídeo ficou preto (só o som, se houver, está nele)",
+  "WARNING: the microphone gives nothing (unplugged, or gone): the recording has no voice until it is back": "AVISO: o microfone não dá nada (desconectado, ou sumiu): a gravação fica sem voz até ele voltar"
 }

@@ -392,5 +392,7 @@
   "A source of the recording sends pictures again:": "Uma fonte da gravação voltou a mandar imagens:",
   "A source that stops sending pictures is said only in the status": "Uma fonte que parar de mandar imagens só aparece no estado da gravação",
   "{why}: the recording stopped there; what was recorded ({seconds} s) is finished and opens: {path}": "{why}: a gravação parou aí; o que foi gravado ({seconds} s) está finalizado e abre: {path}",
-  "The recording could not be finished in place": "Não deu para finalizar a gravação no lugar"
+  "The recording could not be finished in place": "Não deu para finalizar a gravação no lugar",
+  "The microphone gives nothing (unplugged, or gone): the recording goes on without the voice until it is back": "O microfone não dá nada (desconectado, ou sumiu): a gravação segue sem a voz até ele voltar",
+  "The microphone gives sound again": "O microfone voltou a dar som"
 }
