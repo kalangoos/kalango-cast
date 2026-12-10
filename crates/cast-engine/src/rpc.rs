@@ -1356,7 +1356,7 @@ struct Core {
     /// The newest `record.start` of each program that started nothing (its folder, the person's denial, its expiry…),
     /// by who asked, with its place in [`Core::error_seq`]: `record.status` says it to that program alone, when it is
     /// newer than the last recording's failure. At most [`START_ERRORS`], the oldest forgotten first.
-    start_errors: Mutex<std::collections::VecDeque<((u32, u64), u64, String)>>,
+    start_errors: Mutex<std::collections::VecDeque<RefusedStart>>,
     /// The order of the errors `record.status` may say (the newest is said).
     error_seq: AtomicU64,
     /// What the last recording stopped here covered (its file, who it is, its last stretch without a pause and its media
@@ -2473,6 +2473,8 @@ const LIVE_WATCH_EVERY: Duration = Duration::from_secs(2);
 const LIVE_UNSEEN: Duration = Duration::from_secs(15);
 /// The most programs whose last request's error is kept for their status (the oldest is forgotten first).
 const START_ERRORS: usize = 32;
+/// A program's last request that started nothing: who asked (pid, start), its place in the errors' order, its words.
+type RefusedStart = ((u32, u64), u64, String);
 /// Who asks: the peer's process by pid and start, when both are known (never pid 0, another namespace's); a call from
 /// inside the daemon (no connection, which no other program can make) is the daemon's own.
 fn requester_of(ctx: Option<&ConnCtx>) -> Option<(u32, u64)> {
