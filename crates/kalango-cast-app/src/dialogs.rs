@@ -375,11 +375,16 @@ fn could_not_open(parent: &gtk::Window, what: &Reveal, why: &str) {
     let body = vbox(10);
     body.add_css_class("approve-body");
     // a folder: its path; a file shown in its folder: the file's (its folder, and which one it is)
+    let why = [("why", cast_core::text::escape_unsafe(why))];
     let said = match what {
-        Reveal::Folder(_) => "Nothing here could open it (the desktop's portal, gio and xdg-open were tried: {why}). It is here:",
-        Reveal::FileIn(_) => "Nothing here could open its folder (the desktop's portal, gio and xdg-open were tried: {why}). The file is here:",
+        Reveal::Folder(_) => {
+            cast_core::trf("Nothing here could open it (the desktop's portal, gio and xdg-open were tried: {why}). It is here:", &why)
+        }
+        Reveal::FileIn(_) => {
+            cast_core::trf("Nothing here could open its folder (the desktop's portal, gio and xdg-open were tried: {why}). The file is here:", &why)
+        }
     };
-    let text = label(&cast_core::trf(said, &[("why", cast_core::text::escape_unsafe(why))]), &["t12", "text2"]);
+    let text = label(&said, &["t12", "text2"]);
     text.set_widget_name("reveal-why");
     text.set_wrap(true);
     text.set_xalign(0.0);
