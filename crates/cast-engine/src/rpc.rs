@@ -653,6 +653,8 @@ struct Pending {
     /// Who asked (its process, by pid and start): the approval is for it, or for whoever shows the request's id (which
     /// only it was given).
     requester: Option<(u32, u64)>,
+    /// That process's pidfd, when the kernel gave one: whether it is still there to use an approval.
+    asker: Option<Arc<std::os::fd::OwnedFd>>,
     /// The executable it ran when it asked: the approval is used only by a process that runs that very file.
     exe: Option<Exe>,
     /// What allowing it for longer would be (who, and whether it captures the microphone and the computer's sound):
@@ -665,6 +667,21 @@ struct Pending {
     restored: bool,
 }
 
+impl Pending {
+    /// The process that asked has ended (its pidfd says so): nobody can use its approval any more (only it was given
+    /// the request's id). Unknown without a pidfd.
+    fn asker_gone(&self) -> bool {
+        self.asker.as_deref().is_some_and(|fd| !pidfd_alive(fd))
+    }
+
+    /// An approval that waits for nobody: given back after a failed start (its program got the failure and may or
+    /// may not try again), or whose program has ended. It never makes anyone else wait (round "pedido preso": after an
+    /// encoder that failed, every request was told for 2 minutes that another one was about to start).
+    fn waits_for_nobody(&self) -> bool {
+        self.approved && (self.restored || self.asker_gone())
+    }
+}
+
 /// What a used-up approval was, to give it back after an environment failure.
 #[derive(Clone)]
 struct Approval {
@@ -674,6 +691,7 @@ struct Approval {
     /// The request's id and who asked: a restored approval stays theirs.
     id: String,
     requester: Option<(u32, u64)>,
+    asker: Option<Arc<std::os::fd::OwnedFd>>,
     exe: Option<Exe>,
     /// The window the approved request was held to ([`Facts::windows`]).
     windows: Vec<(u64, String)>,
@@ -2215,7 +2233,8 @@ impl Daemon {
     ///   question is a new dialog.
     fn verdict(&self, held: Option<&Pending>, fingerprint: &str, requester: Option<(u32, u64)>, shown_id: Option<&str>) -> Verdict {
         let held_or_expired = held;
-        let held = held.filter(|p| p.created.elapsed() <= self.limits.ttl);
+        // (an approval whose program has ended is no request: nobody else may use it, and nobody waits for it)
+        let held = held.filter(|p| p.created.elapsed() <= self.limits.ttl && !(p.approved && p.asker_gone()));
         // the request is the one held when it comes from who asked, or shows the id only who asked was given (an unknown
         // process, pid 0 from another namespace or none, is never "the same" as another unknown one)
         let theirs =
@@ -2227,6 +2246,11 @@ impl Daemon {
             return Verdict::Refused(self.ended_error(id, held_or_expired));
         }
         let Some(p) = held else { return Verdict::New };
+        // given back after a start that failed: for its own program to try again, never a wait for anybody else (a
+        // new question replaces it, announced)
+        if p.waits_for_nobody() {
+            return Verdict::New;
+        }
         if p.approved && !theirs(p) {
             return Verdict::Refused((BUSY, tr("Another recording request was allowed and is about to start: try again in a moment").to_string()));
         }
@@ -2477,6 +2501,11 @@ const START_ERRORS: usize = 32;
 type RefusedStart = ((u32, u64), u64, String);
 /// Who asks: the peer's process by pid and start, when both are known (never pid 0, another namespace's); a call from
 /// inside the daemon (no connection, which no other program can make) is the daemon's own.
+/// The pidfd of the process that made connection `ctx` (when the kernel gave one).
+fn asker_of(ctx: Option<&ConnCtx>) -> Option<Arc<std::os::fd::OwnedFd>> {
+    ctx.and_then(|c| c.pidfd.clone())
+}
+
 fn requester_of(ctx: Option<&ConnCtx>) -> Option<(u32, u64)> {
     match ctx {
         None => Some((0, 0)),
@@ -3680,7 +3709,7 @@ impl Daemon {
         let asks = Asks::default();
         let _asking = lock(&self.asking);
         self.prompt_gate(key, requester, None, exe, &asks)?;
-        let used = self.check_consent(key.to_string(), what.to_string(), facts.clone(), requester, None, exe, &asks)?;
+        let used = self.check_consent(key.to_string(), what.to_string(), facts.clone(), requester, asker_of(ctx), None, exe, &asks)?;
         Ok((used, facts))
     }
 
@@ -3732,7 +3761,7 @@ impl Daemon {
         let what = tr(levels_question(sounds.mic, sounds.computer)).to_string();
         let _asking = lock(&self.asking);
         self.prompt_gate(&key, requester, None, exe, &asks)?;
-        match self.check_consent(key, what, facts, requester, None, exe, &asks)? {
+        match self.check_consent(key, what, facts, requester, asker_of(ctx), None, exe, &asks)? {
             Some(_) => Ok(json!({"allowed": true, "scope": "once"})),
             // allowed for longer meanwhile (the person chose it in the dialog): said as such
             None => Ok(json!({"allowed": true, "scope": self.grants.allows(&Who::Levels, &sounds).map_or("allow", Scope::word)})),
@@ -3933,6 +3962,7 @@ impl Daemon {
         what: String,
         facts: Facts,
         requester: Option<(u32, u64)>,
+        asker: Option<Arc<std::os::fd::OwnedFd>>,
         shown_id: Option<&str>,
         exe: Option<&Exe>,
         asks: &Asks,
@@ -3957,6 +3987,9 @@ impl Daemon {
                 if p.created.elapsed() > self.limits.ttl {
                     self.remember_end(&p.id, Ended::Expired);
                     *slot = None;
+                } else if p.approved && p.asker_gone() {
+                    // allowed for a program that has ended: nobody can use it (only it had the id), it goes now
+                    *slot = None;
                 }
             }
             match self.verdict(slot.as_ref(), &fingerprint, requester, shown_id) {
@@ -3975,6 +4008,7 @@ impl Daemon {
                             restored: p.restored,
                             id: p.id.clone(),
                             requester: p.requester,
+                            asker: p.asker.clone(),
                             exe: p.exe.clone(),
                             windows: p.facts.windows.clone(),
                         };
@@ -4008,6 +4042,7 @@ impl Daemon {
                         facts: facts.clone(),
                         fingerprint: fingerprint.clone(),
                         requester,
+                        asker: asker.clone(),
                         exe: exe.cloned(),
                         grant: asks.grant.clone(),
                         created: Instant::now(),
@@ -4177,6 +4212,7 @@ impl Daemon {
                     facts,
                     fingerprint,
                     requester: used.requester,
+                    asker: used.asker,
                     exe: used.exe,
                     grant: None,
                     created: used.created,
@@ -4528,7 +4564,7 @@ impl Daemon {
                 } else {
                     let _asking = lock(&self.asking);
                     let unasked = (self.consent == Consent::Ask).then(|| asks.allowed(&self.grants, shown_id)).flatten();
-                    (self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id, exe.as_ref(), &asks)?, unasked)
+                    (self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, asker_of(ctx), shown_id, exe.as_ref(), &asks)?, unasked)
                 };
                 // one window is held to the app of the request approved now (the approval's own, when one was used: the
                 // question it answered may not be the one this call saw held), else to the app of the request as asked;
@@ -7589,8 +7625,9 @@ mod tests {
         let said = &st["result"]["clips"][0];
         assert_eq!((said["path"].clone(), said["saved"].clone()), (json!(shown), json!(false)), "{st}");
         assert!(said["error"].as_str().is_some_and(|e| !e.is_empty()));
-        // said in plain words everywhere (round 36: "No such file or directory (os error 2)")
-        let plain = cast_core::text::os_error(libc::ENOENT);
+        // said in plain words everywhere (round 36: "No such file or directory (os error 2)"): the folder's own rule says
+        // which folder is missing
+        let plain = trf("The folder {path} does not exist", &[("path", gone.display().to_string())]);
         let error_of = |e: &Event| match e {
             Event::ReplayFailed { error, .. } => Some(error.clone()),
             _ => None,
@@ -9958,13 +9995,101 @@ mod tests {
         let ok = call_from(&d, &other, "record.start", shown);
         // past the person's consent (it goes on to the compositor, absent in a test)
         assert_ne!(ok["error"]["code"], CONSENT_REQUIRED, "{ok}");
-        // a start that failed for the environment gives the approval back once: still the asker's (same id), so a third
-        // program without the id does not get it
+        // a start that failed for the environment gives the approval back once: still the asker's (same id)
         assert!(lock(&d.pending).as_ref().is_some_and(|p| p.restored && p.id == id), "given back to who asked");
-        let (third, _t) = conn(3, my_uid());
-        assert_eq!(call_from(&d, &third, "record.start", params.clone())["error"]["message"], busy);
-        // the program that asked uses it again with no id: it is its own (checked below, after the unknown ones)
+        // the program that asked uses it again with no id: it is its own (a third program never gets it, nor waits for
+        // it: `a_failed_start_makes_nobody_else_wait`)
         assert_ne!(call_from(&d, &asker, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The approval given back after a start that failed (round "pedido preso": the encoder failed at the start, and for
+    /// the rest of the approval's 2 minutes every request — the window's too — was told another one "was allowed and is
+    /// about to start", while nobody was waiting: the program that asked had its failure and was gone) is for its own
+    /// program to try again, and never makes anybody else wait: another program's question, and the window's, go to the
+    /// person at once (the given-back one replaced, announced), and neither gets the approval. An approval whose program
+    /// has ended (its pidfd says so) waits for nobody either.
+    #[test]
+    fn a_failed_start_makes_nobody_else_wait() {
+        let dir = scratch("failed-start-nobody-waits");
+        let (d, _log) = spawned_daemon();
+        let mut d = d
+            .with_limits(Limits {
+                handler_wait: TEST_HANDLER_WAIT,
+                prompt_gap: Duration::ZERO,
+                read_time: Duration::ZERO,
+                deny_backoff: Duration::ZERO,
+                ..Limits::default()
+            })
+            .with_starter(Arc::new(|_, _| Err(StartError::environment("NVENC: status 21"))));
+        d.file_exists = None;
+        let me = my_uid();
+        let (ui, mut ui_in) = conn(1, me);
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        let (asker, _a) = conn(2, me);
+        let (other, _o) = conn(3, me);
+        let params = start_params(&dir.join("a.mp4"));
+        // asked, allowed by the person, and the start fails for the environment
+        let approve_next = |ui_in: &mut BufReader<UnixStream>, id: &str| loop {
+            let ev = next_event(ui_in);
+            if ev["type"] == "consent_requested" && ev["request_id"] == id {
+                let token = ev["token"].as_str().unwrap().to_string();
+                assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+                break;
+            }
+        };
+        let held = call_from(&d, &asker, "record.start", params.clone());
+        let id = held["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        approve_next(&mut ui_in, &id);
+        assert_eq!(call_from(&d, &asker, "record.start", params.clone())["error"]["message"], "NVENC: status 21");
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| p.restored && p.approved), "given back to its program");
+        // another program: asked about at once (its own question), never "about to start", never given the approval
+        let r = call_from(&d, &other, "record.start", start_params(&dir.join("b.mp4")));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        assert_ne!(r["error"]["data"]["request_id"], id.as_str());
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| !p.approved), "the given-back approval was replaced");
+        let r = call_from(&d, &other, "record.start", params.clone());
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "the same request from another program is not allowed by it: {r}");
+        // the same with the window's own question
+        let mine = call_from(&d, &asker, "record.start", params.clone());
+        let mine_id = mine["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        approve_next(&mut ui_in, &mine_id);
+        assert_eq!(call_from(&d, &asker, "record.start", params.clone())["error"]["message"], "NVENC: status 21");
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| p.restored));
+        let r = call_from(
+            &d,
+            &ui,
+            "record.start",
+            json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": dir.join("c.mp4"), "secret": SECRET}),
+        );
+        assert_ne!(
+            r["error"]["message"],
+            tr("Another recording request was allowed and is about to start: try again in a moment"),
+            "the window does not wait for it: {r}"
+        );
+        assert!(lock(&d.pending).as_ref().is_none_or(|p| !p.restored), "the given-back approval was replaced");
+        // an approval (not given back) whose program has ended: nobody waits for it
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        // SAFETY: pidfd_open with a live child's pid and no flags; on success the new descriptor is ours.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) } as libc::c_int;
+        assert!(raw >= 0, "pidfd_open (Linux 5.3+)");
+        // SAFETY: `raw` is the new descriptor pidfd_open gave us, owned by nothing else.
+        let fd = Arc::new(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) });
+        let (mut gone, _g) = conn(4, me);
+        gone.pidfd = Some(fd);
+        *lock(&d.pending) = None;
+        let held = call_from(&d, &gone, "record.start", start_params(&dir.join("d.mp4")));
+        let gone_id = held["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        approve_next(&mut ui_in, &gone_id);
+        let busy = call_from(&d, &other, "record.start", start_params(&dir.join("e.mp4")));
+        assert_eq!(
+            busy["error"]["message"],
+            tr("Another recording request was allowed and is about to start: try again in a moment"),
+            "while its program lives, the approval stays its own: {busy}"
+        );
+        let _ = (child.kill(), child.wait());
+        let r = call_from(&d, &other, "record.start", start_params(&dir.join("e.mp4")));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "its program ended: nobody waits for it: {r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
