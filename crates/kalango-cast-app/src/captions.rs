@@ -7290,7 +7290,8 @@ mod tests {
                 mic.clone(),
                 gtk::CheckButton::new(),
                 gtk::Label::new(None),
-                [gtk::ToggleButton::new(), gtk::ToggleButton::new()],
+                // the Studio's Mute buttons, hidden: no recording takes the sound (M is the switch then)
+                [gtk::ToggleButton::builder().visible(false).build(), gtk::ToggleButton::builder().visible(false).build()],
             );
             let mut todo: Vec<gtk::Widget> = vec![audio.upcast()];
             let mut m = None;
