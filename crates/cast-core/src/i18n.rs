@@ -216,6 +216,51 @@ mod tests {
         assert!(bad.is_empty(), "say one and many in their own words: {bad:#?}");
     }
 
+    /// No Portuguese text says a thing in English, and each thing has one name (T63, T64: "buffer de replay" beside
+    /// "Memória de clipes", "A live usaria…" beside "transmissão", "encoder" beside "Codificador"). Product and protocol
+    /// names (RTMP, OBS, obs-websocket, MP4, OpenTimelineIO, Stream Deck), the command line's options (`--encoder`) and
+    /// the service's methods (`live.status`) stay as they are.
+    #[test]
+    fn no_text_says_it_in_english() {
+        const ENGLISH: [&str; 12] =
+            ["live", "lives", "replay", "replays", "buffer", "buffers", "stream", "streaming", "burn-in", "encoder", "bitrate", "closed caption"];
+        let kept = |v: &str| {
+            let mut out = String::new();
+            let mut rest = v.replace("Stream Deck", "");
+            // placeholders, options and methods are names, not words
+            while let Some(i) = rest.find('{') {
+                out.push_str(&rest[..i]);
+                rest = rest[i..].split_once('}').map_or(String::new(), |(_, r)| r.to_string());
+            }
+            out.push_str(&rest);
+            out.split_whitespace()
+                .filter(|w| !w.starts_with("--") && !w.trim_end_matches(['…', ',', ')', '.']).contains('.'))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        let words = |v: &str| -> Vec<String> {
+            let v = kept(v);
+            ENGLISH
+                .iter()
+                .filter(|e| {
+                    v.match_indices(*e).any(|(i, _)| {
+                        let before = v[..i].chars().last();
+                        let after = v[i + e.len()..].chars().next();
+                        !before.is_some_and(|c| c.is_alphanumeric() || c == '-') && !after.is_some_and(|c| c.is_alphanumeric() || c == '-')
+                    })
+                })
+                .map(|e| e.to_string())
+                .collect()
+        };
+        assert_eq!(words("A live usaria {use}"), ["live"]);
+        assert_eq!(words("Esta gravação não tem buffer de replay"), ["replay", "buffer"]);
+        assert!(words("Um Stream Deck, {encoder}, --encoder nvenc, live.status… e a transmissão ao vivo").is_empty());
+        let pt = catalog(Some("pt_BR"));
+        let bad: Vec<String> = pt.iter().filter_map(|(k, v)| (!words(v).is_empty()).then(|| format!("{:?} in {k:?} → {v:?}", words(v)))).collect();
+        assert!(bad.is_empty(), "say it in Portuguese, by its one name:\n{}", bad.join("\n"));
+    }
+
     /// Every string marked for translation has a pt_BR entry, no entry is left unused, no key is in two files, and
     /// placeholders survive translation.
     #[test]
