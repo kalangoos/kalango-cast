@@ -1416,5 +1416,5 @@
   "{sources} have sent no new picture for a while: the recording keeps showing their last ones. If something on them should be moving, their capture stopped (a screen turned off or locked, a window minimised): stop and record again": "{sources} não mandam imagem nova há algum tempo: a gravação continua mostrando as últimas. Se algo nelas devia estar se mexendo, a captura parou (tela desligada ou bloqueada, janela minimizada): pare e grave de novo",
   "{source} sends pictures again": "{source} voltou a mandar imagens",
   "{sources} send pictures again": "{sources} voltaram a mandar imagens",
-  "The microphone is back: the recording has the voice again": "O microfone voltou: a gravação tem a voz de novo"
+  "The microphone is back: what it captures is recorded again": "O microfone voltou: o que ele capta volta a ser gravado"
 }

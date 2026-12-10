@@ -1139,26 +1139,27 @@ fn watch_stalls(view: Arc<std::sync::OnceLock<std::sync::Weak<View>>>) {
             }
             let now = v.stalled();
             // the microphone that gives nothing (unplugged, gone): said when it starts and when it ends (F26: the log
-            // said nothing, the rest of the recording silent); muted or paused is the person's doing, not said
+            // said nothing, the rest of the recording silent); muted or paused is the person's doing: nothing is said,
+            // neither that it is gone nor that it is back
             let c = &v.counters;
-            let mic_nothing = v.captures.1
-                && !v.pauses.is_paused()
-                && !v.options.mutes.now().1
-                && MicSignal::at(
+            let taken = v.captures.1 && !v.pauses.is_paused() && !v.options.mutes.now().1;
+            let mic_nothing = taken.then(|| {
+                MicSignal::at(
                     monotonic_ns(),
                     c.started_ns.load(Ordering::Relaxed),
                     c.mic_any_ns.load(Ordering::Relaxed),
                     c.mic_sound_ns.load(Ordering::Relaxed),
-                ) == MicSignal::Nothing;
+                ) == MicSignal::Nothing
+            });
             drop(v);
-            if mic_nothing != mic_said {
+            if let Some(mic_nothing) = mic_nothing.filter(|n| *n != mic_said) {
                 mic_said = mic_nothing;
                 eprintln!(
                     "{}",
                     if mic_nothing {
                         tr("The microphone gives nothing (unplugged, or gone): the recording goes on without the voice until it is back")
                     } else {
-                        tr("The microphone gives sound again")
+                        tr("The microphone is back: what it captures comes again")
                     }
                 );
             }

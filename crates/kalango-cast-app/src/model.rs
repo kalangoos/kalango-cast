@@ -1278,12 +1278,16 @@ impl Model {
 
     /// What comes from the microphone of the recording in progress, when it takes it now (not muted, not paused).
     pub fn mic_now(&self) -> MicSignal {
-        let taken = self.capture_now.is_some_and(|c| c.1) && !self.muted_now.1 && !self.paused();
-        if taken {
+        if self.mic_taken() {
             self.mic_signal
         } else {
             MicSignal::Sound
         }
+    }
+
+    /// Whether the recording takes the microphone now (captured, not muted, not paused).
+    fn mic_taken(&self) -> bool {
+        self.capture_now.is_some_and(|c| c.1) && !self.muted_now.1 && !self.paused()
     }
 
     /// What the Studio says while the recording's microphone gives nothing (None: it does): a recording without the
@@ -2303,13 +2307,14 @@ impl Model {
                 if not_running && self.service_recording.as_ref().is_some_and(|(_, at)| self.status_asked.is_some_and(|asked| *at <= asked)) {
                     self.service_recording = None;
                 }
+                // (the microphone taken and giving nothing until this status: unplugged, gone)
+                let mic_gone = self.mic_taken() && self.mic_signal == MicSignal::Nothing;
                 // what the recording in progress captures (ours or another program's), for the Mixer
                 self.capture_now = match (v["captures_desktop"].as_bool(), v["captures_mic"].as_bool()) {
                     (Some(d), Some(m)) if v["recording"].as_bool() != Some(false) => Some((d, m)),
                     // nothing records (or it is still starting): nothing to say yet
                     _ => None,
                 };
-                let mic_was = self.mic_now();
                 self.mic_signal = match v["mic_signal"].as_str() {
                     Some("nothing") => MicSignal::Nothing,
                     Some("silence") => MicSignal::Silence,
@@ -2322,9 +2327,10 @@ impl Model {
                 } else if self.muted_at.is_none_or(|at| self.status_asked.is_some_and(|asked| asked > at)) {
                     self.muted_now = (v["muted_desktop"].as_bool().unwrap_or(false), v["muted_mic"].as_bool().unwrap_or(false));
                 }
-                // the microphone that gave nothing (unplugged) gives sound again: said, as a source back is (F26)
-                if self.phase == Phase::Recording && mic_was == MicSignal::Nothing && self.mic_now() == MicSignal::Sound {
-                    self.done(tr("The microphone is back: the recording has the voice again").to_string());
+                // the microphone that gave nothing (unplugged) gives something again, its sound or a quiet room's silence:
+                // said, as a source back is (F26); muted or paused meanwhile is the person's doing, nothing is said
+                if self.phase == Phase::Recording && mic_gone && self.mic_taken() && self.mic_signal != MicSignal::Nothing {
+                    self.done(tr("The microphone is back: what it captures is recorded again").to_string());
                 }
                 // something to say that does not stop the recording (the new one could not take the old one's place)
                 if self.phase == Phase::Recording {
@@ -3990,20 +3996,37 @@ mod tests {
     /// silence was the person's doing and nothing is said.
     #[test]
     fn a_microphone_back_is_said() {
+        let back = tr("The microphone is back: what it captures is recorded again");
         let t0 = Instant::now();
-        let mut m = ready();
-        m.update(Msg::StartClicked);
-        m.update(Msg::Started { at: t0, status: json!({}) });
-        let st = |signal: &str| json!({"recording": true, "captures_desktop": true, "captures_mic": true, "muted_mic": false, "mic_signal": signal});
-        m.update(Msg::Status(st("nothing")));
+        let recording = || {
+            let mut m = ready();
+            m.update(Msg::StartClicked);
+            m.update(Msg::Started { at: t0, status: json!({}) });
+            m
+        };
+        let st = |signal: &str, muted: bool| json!({"recording": true, "captures_desktop": true, "captures_mic": true, "muted_mic": muted, "mic_signal": signal});
+        let mut m = recording();
+        m.update(Msg::Status(st("nothing", false)));
         assert!(m.mic_text().is_some());
-        m.update(Msg::Status(st("sound")));
+        m.update(Msg::Status(st("sound", false)));
         assert_eq!(m.mic_text(), None);
-        assert_eq!(m.notice.as_deref(), Some(tr("The microphone is back: the recording has the voice again")));
+        assert_eq!(m.notice.as_deref(), Some(back));
         assert!(m.notice_is_done());
         m.notice = None;
-        m.update(Msg::Status(st("sound")));
+        m.update(Msg::Status(st("sound", false)));
         assert_eq!(m.notice, None, "said once");
+        // back in a quiet room (or muted in the system): its silence comes, it is back all the same
+        let mut m = recording();
+        m.update(Msg::Status(st("nothing", false)));
+        m.update(Msg::Status(st("silence", false)));
+        assert_eq!(m.notice.as_deref(), Some(back));
+        // muted while it gave nothing: the person's doing, not the microphone back
+        let mut m = recording();
+        m.update(Msg::Status(st("nothing", false)));
+        m.update(Msg::Status(st("nothing", true)));
+        assert_eq!(m.notice, None);
+        m.update(Msg::Status(st("sound", true)));
+        assert_eq!(m.notice, None);
     }
 
     /// A source whose picture stopped (or never came) is said while the recording goes, as a warning with what to do,
