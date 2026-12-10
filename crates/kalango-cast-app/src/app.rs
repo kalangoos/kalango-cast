@@ -58,6 +58,8 @@ pub(crate) struct Widgets {
     pub(crate) app_sounds_box: gtk::Box,
     /// How the "Add source" dialog lists the programs playing sound (set when the App is wired).
     pub(crate) list_apps: crate::add_source::ListApps,
+    /// What the recording service is when it is not running (the Add source dialog says it of an empty list).
+    pub(crate) service_down: Rc<RefCell<Option<String>>>,
     pub(crate) window: gtk::ApplicationWindow,
     pub(crate) dot: gtk::DrawingArea,
     pub(crate) state_label: gtk::Label,
@@ -831,6 +833,17 @@ impl App {
                 }
             });
         }
+        // the Custom profile keeps the sounds the person leaves on the Studio's switches (for the next time)
+        for (sw, desktop) in [(&self.w.desktop_switch, true), (&self.w.mic_switch, false)] {
+            let app = self.clone();
+            sw.connect_active_notify(move |s| {
+                let custom = app.model.try_borrow().is_ok_and(|m| m.profile == Profile::Custom && m.can_configure());
+                if custom {
+                    let on = s.is_active();
+                    crate::settings::change(|p| if desktop { p.custom.desktop_audio = on } else { p.custom.mic = on });
+                }
+            });
+        }
         let app = self.clone();
         self.w.sources_list.connect_row_selected(move |_, row| {
             if app.st.borrow().rebuilding {
@@ -1167,8 +1180,10 @@ impl App {
                 Msg::DaemonUnavailable(_) => self.lifecycle.borrow_mut().restarts.failed(Instant::now()),
                 _ => {}
             }
-            profile_changed |= matches!(msg, Msg::SelectProfile(_));
+            // a profile the model refused (while recording) changes nothing: the switches stay as they are
+            let before = matches!(msg, Msg::SelectProfile(_)).then(|| self.model.borrow().profile);
             effects.extend(self.model.borrow_mut().update(msg));
+            profile_changed |= before.is_some_and(|b| b != self.model.borrow().profile);
         }
         // the service takes this window's word now: what is hidden of the screens, before anything else is asked
         if registered {
@@ -2559,6 +2574,12 @@ impl App {
         self.render_dialog();
         self.render_grants();
         self.render_locks();
+        // (an empty list in the Add source dialog says this, not that the compositor offers nothing)
+        *self.w.service_down.borrow_mut() = match &self.model.borrow().daemon {
+            DaemonState::Ready => None,
+            DaemonState::Connecting => Some(tr("Starting the recording service…").to_string()),
+            DaemonState::Unavailable(_) => Some(tr("The recording service is not running: the list comes when it is back.").to_string()),
+        };
         self.kick();
     }
 
@@ -2786,16 +2807,16 @@ impl App {
                 );
                 let key = format!("m:{}", mon.connector);
                 let gone = lost.contains(&key);
-                add_source_row(&w.sources_list, &key, &title, &sub, gone);
-                add_source_row(&w.first_sources, &key, &title, &sub, gone);
+                add_source_row(&w.sources_list, &key, &title, &sub, gone, false);
+                add_source_row(&w.first_sources, &key, &title, &sub, gone, true);
                 keys.push(SourceKey::Monitor(mon.connector.clone()));
             }
             for win in &m.sources.windows {
                 let (title, sub) = crate::model::window_row(win);
                 let key = format!("w:{}", win.id);
                 let gone = lost.contains(&key);
-                add_source_row(&w.sources_list, &key, &title, &sub, gone);
-                add_source_row(&w.first_sources, &key, &title, &sub, gone);
+                add_source_row(&w.sources_list, &key, &title, &sub, gone, false);
+                add_source_row(&w.first_sources, &key, &title, &sub, gone, true);
                 keys.push(SourceKey::Window(win.id));
             }
             let keep = self.st.borrow().selected.clone().filter(|k| keys.contains(k));
@@ -3258,13 +3279,16 @@ fn source_row_key(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// A row of the Fontes list; one the recording `lost` says so (warning colour, dimmed tile) instead of its size.
-fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str, lost: bool) {
+/// A row of the Fontes list; one the recording `lost` says so (warning colour, dimmed tile) instead of its size. A
+/// `read_only` row (the first use's list of what the compositor offers) is only shown: no handle, nothing to click.
+fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str, lost: bool, read_only: bool) {
     use crate::ui::widgets::{icon, line_height};
     let kind = if key.starts_with("m:") { "display" } else { "window" };
     let row_box = hbox(8);
     row_box.add_css_class("source-row");
-    row_box.append(&icon("drag", 12, &["dim-fg"]));
+    if !read_only {
+        row_box.append(&icon("drag", 12, &["dim-fg"]));
+    }
     let tile = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     tile.add_css_class("source-tile");
     tile.set_size_request(24, 24);
@@ -3291,7 +3315,7 @@ fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str, lost: 
     texts.append(&t);
     texts.append(&d);
     row_box.append(&texts);
-    let row = gtk::ListBoxRow::builder().child(&row_box).build();
+    let row = gtk::ListBoxRow::builder().child(&row_box).activatable(!read_only).selectable(!read_only).build();
     row.set_widget_name(key);
     row.set_tooltip_text(Some(title));
     if lost {

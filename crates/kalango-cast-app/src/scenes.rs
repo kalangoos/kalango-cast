@@ -606,6 +606,7 @@ pub fn profile_key(p: Profile) -> &'static str {
         Profile::Gamer => "gamer",
         Profile::Work => "work",
         Profile::Podcast => "podcast",
+        Profile::Custom => "custom",
     }
 }
 

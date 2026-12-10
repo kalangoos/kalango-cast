@@ -1787,6 +1787,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     root.append(&content);
     // how the "Add source" dialog asks the service which programs play sound (the App sets it: it holds the service)
     let list_apps: crate::add_source::ListApps = std::rc::Rc::default();
+    let service_down: std::rc::Rc<std::cell::RefCell<Option<String>>> = std::rc::Rc::default();
     // the scrim that dims the window while one of its dialogs is open (the design's "Escurecer")
     let over = gtk::Overlay::new();
     over.set_child(Some(&root));
@@ -1813,6 +1814,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 std::rc::Rc::new(move || go(Section::SceneEditor))
             },
             list_apps: list_apps.clone(),
+            service_down: service_down.clone(),
         });
         add.connect_clicked(move |_| crate::add_source::open(&targets));
     }
@@ -1820,6 +1822,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     Widgets {
         app_sounds_box,
         list_apps: list_apps.clone(),
+        service_down,
         window,
         dot,
         state_label,

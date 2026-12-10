@@ -40,6 +40,7 @@ fn profile_key(p: Profile) -> &'static str {
         Profile::Gamer => "gamer",
         Profile::Work => "trabalho",
         Profile::Podcast => "podcast",
+        Profile::Custom => "personalizado",
     }
 }
 
@@ -102,8 +103,9 @@ fn mark_done() {
     }
 }
 
-/// The steps bar (410 × 24): a numbered disc, the step's name, a 32 px line between steps.
-fn steps_bar(current: usize) -> gtk::Box {
+/// The steps bar (410 × 24): a numbered disc, the step's name, a 32 px line between steps. A step already done goes
+/// back to it (`go` with its index).
+fn steps_bar(current: usize, go: &Rc<dyn Fn(usize)>) -> gtk::Box {
     let b = hbox(10);
     b.set_halign(gtk::Align::Center);
     b.set_size_request(-1, 24);
@@ -134,10 +136,23 @@ fn steps_bar(current: usize) -> gtk::Box {
             }
             l.upcast()
         };
-        b.append(&disc);
         let n = label(name, &["t12", if on || i < current { "medium" } else { "muted" }]);
         n.set_valign(gtk::Align::Center);
-        b.append(&n);
+        if i < current {
+            // a step already done: its disc and name are a button back to it
+            let inner = hbox(10);
+            inner.append(&disc);
+            inner.append(&n);
+            let back = gtk::Button::builder().child(&inner).css_classes(["step-back"]).build();
+            back.set_widget_name(&format!("first-step-{}", i + 1));
+            back.set_tooltip_text(Some(&trf("Back to “{step}”", &[("step", name.to_string())])));
+            let go = go.clone();
+            back.connect_clicked(move |_| go(i));
+            b.append(&back);
+        } else {
+            b.append(&disc);
+            b.append(&n);
+        }
     }
     b
 }
@@ -165,16 +180,46 @@ fn chip_text(text: &str) -> gtk::Label {
     l
 }
 
+/// The design's picture of a profile (its "prévia", drawn at twice its size: sharp on HiDPI screens); Custom has none.
+fn profile_picture(p: Profile) -> Option<&'static [u8]> {
+    match p {
+        Profile::Gamer => Some(include_bytes!("../../../assets/primeiro-uso/gamer.png").as_slice()),
+        Profile::Work => Some(include_bytes!("../../../assets/primeiro-uso/trabalho.png").as_slice()),
+        Profile::Podcast => Some(include_bytes!("../../../assets/primeiro-uso/podcast.png").as_slice()),
+        Profile::Custom => None,
+    }
+}
+
+/// The profiles in the cards' order, with the icon of each.
+const CARDS: [(Profile, &str); 4] =
+    [(Profile::Gamer, "lightning"), (Profile::Work, "display"), (Profile::Podcast, "mic"), (Profile::Custom, "sliders")];
+
 /// A profile card (340 × 420): the picture area, the icon tile, the name, what it is and what it sets.
-fn profile_card(p: Option<Profile>, icon_name: &'static str) -> gtk::ToggleButton {
+fn profile_card(p: Profile, icon_name: &'static str) -> gtk::ToggleButton {
     let card = vbox(0);
     let picture = vbox(0);
     picture.add_css_class("first-picture");
-    // 190 px as drawn (inside the card's 1 px border); its icon centres itself without growing it
+    // 190 px as drawn (inside the card's 1 px border); the picture fills it without growing it
     picture.set_size_request(338, 190);
-    let pic_icon = icon(icon_name, 40, &["dim-fg"]);
-    pic_icon.set_vexpand(true);
-    picture.append(&pic_icon);
+    picture.set_overflow(gtk::Overflow::Hidden);
+    match profile_picture(p).and_then(|b| gtk::gdk::Texture::from_bytes(&glib::Bytes::from_static(b)).ok()) {
+        Some(t) => {
+            let pic = gtk::Picture::for_paintable(&t);
+            pic.set_content_fit(gtk::ContentFit::Cover);
+            pic.set_can_shrink(true);
+            pic.set_can_target(false);
+            // (drawn at twice its size: its natural size must not grow the card)
+            let holder = crate::studio::unmeasured(&pic);
+            holder.set_vexpand(true);
+            picture.append(&holder);
+        }
+        None => {
+            // the design's "+": a collection of your own, empty
+            let plus = crate::ui::widgets::icon_at("plus", 40, 2.0, &["dim-fg"]);
+            plus.set_vexpand(true);
+            picture.append(&plus);
+        }
+    }
     picture.set_vexpand(false);
     card.append(&picture);
     let body = vbox(0);
@@ -185,7 +230,7 @@ fn profile_card(p: Option<Profile>, icon_name: &'static str) -> gtk::ToggleButto
     tile.set_size_request(36, 36);
     tile.append(&icon(icon_name, 36, &["accent-fg"]));
     top.append(&tile);
-    let name = label(p.map_or(tr("Custom"), |p| tr(p.title())), &["first-card-title"]);
+    let name = label(tr(p.title()), &["first-card-title"]);
     name.set_valign(gtk::Align::Center);
     line_height(&name, 21);
     top.append(&name);
@@ -199,10 +244,7 @@ fn profile_card(p: Option<Profile>, icon_name: &'static str) -> gtk::ToggleButto
     check.set_visible(false);
     top.append(&check);
     body.append(&top);
-    let what = label(
-        p.map_or(tr("Starts empty: you set everything. Not available yet: the engine has only the three profiles."), |p| tr(p.blurb())),
-        &["t12", "text2"],
-    );
+    let what = label(tr(p.blurb()), &["t12", "text2"]);
     what.set_wrap(true);
     what.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     what.set_max_width_chars(1);
@@ -217,19 +259,15 @@ fn profile_card(p: Option<Profile>, icon_name: &'static str) -> gtk::ToggleButto
     body.append(&sets);
     let chips = hbox(6);
     chips.set_margin_top(7);
-    if let Some(p) = p {
-        let pr = p.preset();
-        chips.append(&chip_text(&trf("{n} fps", &[("n", pr.fps.to_string())])));
-        chips.append(&chip_text(&trf("{n} Mbps", &[("n", format!("{}", f64::from(pr.bitrate_kbps) / 1000.0))])));
-        chips.append(&chip_text(match (pr.desktop_audio, pr.mic) {
-            (true, true) => tr("Sound + microphone"),
-            (true, false) => tr("Computer sound"),
-            (false, true) => tr("Microphone"),
-            (false, false) => tr("No sound"),
-        }));
-    } else {
-        chips.append(&chip_text(tr("Scene 1")));
-    }
+    let pr = p.preset();
+    chips.append(&chip_text(&trf("{n} fps", &[("n", pr.fps.to_string())])));
+    chips.append(&chip_text(&trf("{n} Mbps", &[("n", crate::ui::widgets::decimal(f64::from(pr.bitrate_kbps) / 1000.0))])));
+    chips.append(&chip_text(match (pr.desktop_audio, pr.mic) {
+        (true, true) => tr("Sound + microphone"),
+        (true, false) => tr("Computer sound"),
+        (false, true) => tr("Microphone"),
+        (false, false) => tr("No sound"),
+    }));
     body.append(&chips);
     body.set_vexpand(true);
     card.append(&body);
@@ -241,10 +279,7 @@ fn profile_card(p: Option<Profile>, icon_name: &'static str) -> gtk::ToggleButto
     b.connect_toggled(move |b| check.set_visible(b.is_active()));
     b.set_valign(gtk::Align::Start);
     b.set_halign(gtk::Align::Start);
-    if p.is_none() {
-        b.set_sensitive(false);
-        b.set_tooltip_text(Some(tr("The engine has only the three profiles for now.")));
-    }
+    b.set_widget_name(&format!("first-card-{}", profile_key(p)));
     b
 }
 
@@ -282,6 +317,14 @@ fn encoder_row(name: &str, ok: bool, detail: &str) -> gtk::Box {
     col.append(&d);
     r.append(&col);
     r
+}
+
+/// The name people know a video format by.
+pub(crate) fn codec_name(c: cast_core::VideoCodec) -> &'static str {
+    match c {
+        cast_core::VideoCodec::H264 => "H.264",
+        cast_core::VideoCodec::Hevc => "HEVC",
+    }
 }
 
 /// The name people know an encoder by.
@@ -399,6 +442,8 @@ struct TestParts {
     holds: gtk::Label,
     note: gtk::Label,
     cont: gtk::Button,
+    /// "Skip test": gone once the test ends (nothing left to skip).
+    skip: gtk::Button,
     /// The rates measured so far (size, sessions, fps per session).
     cells: RefCell<Vec<(usize, usize, f64)>>,
 }
@@ -474,8 +519,31 @@ impl TestParts {
                     }
                 }
                 self.cont.set_sensitive(true);
+                self.skip.set_visible(false);
             }
         }
+    }
+}
+
+/// What a key does on the profile step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepKey {
+    /// Picks the card at this index.
+    Pick(usize),
+    Continue,
+}
+
+/// `key` on the profile step with card `at` of `n` chosen: ← → pick the card beside (round), Enter continues.
+fn profile_step_key(key: gtk::gdk::Key, at: usize, n: usize) -> Option<StepKey> {
+    use gtk::gdk::Key;
+    if n == 0 {
+        return None;
+    }
+    match key {
+        Key::Left | Key::KP_Left => Some(StepKey::Pick((at + n - 1) % n)),
+        Key::Right | Key::KP_Right => Some(StepKey::Pick((at + 1) % n)),
+        Key::Return | Key::KP_Enter | Key::ISO_Enter => Some(StepKey::Continue),
+        _ => None,
     }
 }
 
@@ -493,11 +561,20 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
         mark_done();
         finish();
     });
+    // back to a step already done (its disc in the steps bar, or "Back")
+    let go: Rc<dyn Fn(usize)> = {
+        let steps = steps.downgrade();
+        Rc::new(move |i| {
+            if let Some(s) = steps.upgrade() {
+                s.set_visible_child_name(&(i + 1).to_string());
+            }
+        })
+    };
 
     // ---- 1: profile
     let s1 = vbox(0);
     s1.add_css_class("first-step");
-    s1.append(&steps_bar(0));
+    s1.append(&steps_bar(0, &go));
     let h = heading(tr("What will you use Kalango Cast for?"), tr("Choose a profile: it sets the frame rate, the quality and the sound."));
     h.set_margin_top(36);
     s1.append(&h);
@@ -513,15 +590,14 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
     cards.set_halign(gtk::Align::Center);
     cards.set_margin_top(40);
     let mut card_btns: Vec<(Profile, gtk::ToggleButton)> = Vec::new();
-    for (p, ic) in [(Profile::Gamer, "lightning"), (Profile::Work, "display"), (Profile::Podcast, "mic")] {
-        let b = profile_card(Some(p), ic);
+    for (p, ic) in CARDS {
+        let b = profile_card(p, ic);
         if let Some((_, first)) = card_btns.first() {
             b.set_group(Some(first));
         }
         cards.append(&b);
         card_btns.push((p, b));
     }
-    cards.append(&profile_card(None, "sliders"));
     s1.append(&cards);
     let gap = vbox(0);
     gap.set_vexpand(true);
@@ -545,8 +621,47 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
     foot1.append(&cont1);
     s1.append(&foot1);
     steps.add_named(&s1, Some("1"));
-    if let Some((_, b)) = card_btns.first() {
+    // the profile chosen before (or Gamer, the first)
+    let chosen = saved_profile().and_then(|p| card_btns.iter().position(|(q, _)| *q == p)).unwrap_or(0);
+    if let Some((_, b)) = card_btns.get(chosen) {
         b.set_active(true);
+        cont1.set_label(&trf("Continue with {p}", &[("p", tr(card_btns[chosen].0.title()).to_string())]));
+    }
+    // "← → choose · Enter continues": the arrows pick the card beside, Enter continues (as the note under them says)
+    {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (cards, cont1, import) = (card_btns.clone(), cont1.clone(), import.clone());
+        keys.connect_key_pressed(move |c, key, _, mods| {
+            if mods.intersects(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let at = cards.iter().position(|(_, b)| b.is_active()).unwrap_or(0);
+            match profile_step_key(key, at, cards.len()) {
+                Some(StepKey::Pick(to)) => {
+                    cards[to].1.set_active(true);
+                    cards[to].1.grab_focus();
+                }
+                Some(StepKey::Continue) => {
+                    // Enter on the import button imports; anywhere else on the step it continues
+                    let focus = c.widget().and_then(|w| w.root()).and_then(|r| r.focus());
+                    if focus.is_some_and(|f| f == *import.upcast_ref::<gtk::Widget>() || f.is_ancestor(&import)) {
+                        return glib::Propagation::Proceed;
+                    }
+                    cont1.emit_clicked();
+                }
+                None => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        s1.add_controller(keys);
+        // the keys reach the step only with the focus in it: the chosen card has it when the step shows
+        let cards = card_btns.clone();
+        s1.connect_map(move |_| {
+            if let Some((_, b)) = cards.iter().find(|(_, b)| b.is_active()) {
+                b.grab_focus();
+            }
+        });
     }
     for (p, b) in &card_btns {
         let cont1 = cont1.clone();
@@ -576,7 +691,7 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
     // ---- 2: test of the machine (the encoders the probe finds, then the capacity test: real encoder sessions)
     let s2 = vbox(0);
     s2.add_css_class("first-step");
-    s2.append(&steps_bar(1));
+    s2.append(&steps_bar(1, &go));
     let h2 = heading(
         tr("Testing what this machine can take"),
         tr("About 40 seconds of real encoder sessions at 720p, 1080p and 1440p, alone and with 2 or 4 ISO tracks."),
@@ -649,8 +764,16 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
     s2.append(&gap2);
     let foot2 = hbox(8);
     foot2.add_css_class("first-foot");
+    let back2 = secondary(tr("Back"), None);
+    back2.set_widget_name("first-back-2");
+    {
+        let go = go.clone();
+        back2.connect_clicked(move |_| go(0));
+    }
+    foot2.append(&back2);
     foot2.append(&spacer());
     let skip = secondary(tr("Skip test"), None);
+    skip.set_widget_name("first-skip");
     foot2.append(&skip);
     let cont2 = primary(tr("Continue"));
     // on once the test ends (or is skipped)
@@ -666,6 +789,7 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
         holds: values[3].clone(),
         note: test_note.clone(),
         cont: cont2.clone(),
+        skip: skip.clone(),
         cells: RefCell::new(Vec::new()),
     });
     // the test runs once, when its step shows; skipping stops it after the measure under way
@@ -697,7 +821,7 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
             let found: Vec<(String, bool, String)> = cast_encode::probe()
                 .into_iter()
                 .map(|c| {
-                    let codecs: Vec<String> = c.codecs.iter().map(|k| format!("{k:?}")).collect();
+                    let codecs: Vec<&str> = c.codecs.iter().map(|k| codec_name(*k)).collect();
                     let detail = if c.available {
                         format!(
                             "{}{}{}",
@@ -733,7 +857,7 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
     // ---- 3: first scene (what the compositor offers)
     let s3 = vbox(0);
     s3.add_css_class("first-step");
-    s3.append(&steps_bar(2));
+    s3.append(&steps_bar(2, &go));
     let h3 = heading(
         tr("Your first scene is ready"),
         tr("These are the screens and windows the compositor offers. Pick one in the Studio and press Record."),
@@ -772,6 +896,13 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
     s3.append(&gap3);
     let foot3 = hbox(8);
     foot3.add_css_class("first-foot");
+    let back3 = secondary(tr("Back"), None);
+    back3.set_widget_name("first-back-3");
+    {
+        let go = go.clone();
+        back3.connect_clicked(move |_| go(1));
+    }
+    foot3.append(&back3);
     foot3.append(&spacer());
     let adjust_btn = secondary(tr("Adjust scenes"), Some("sliders"));
     adjust_btn.add_css_class("text");
@@ -800,8 +931,10 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
     }
     {
         let (steps, stop) = (steps.clone(), stop.clone());
-        skip.connect_clicked(move |_| {
+        skip.connect_clicked(move |b| {
             stop.store(true, Ordering::Release);
+            // skipped: nothing left to skip (the measure under way ends, and Continue comes on with it)
+            b.set_visible(false);
             steps.set_visible_child_name("3");
         });
     }
@@ -834,6 +967,9 @@ pub const CSS: &str = r#"
 .first-title { font-size: 26px; font-weight: 600; color: @k_text; }
 list.sources.first-found { background: transparent; }
 list.sources.first-found > row { min-height: 58px; padding: 0 13px; margin: 0 0 8px 0; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
+list.sources.first-found > row:hover, list.sources.first-found > row:active, list.sources.first-found > row:selected { background: @k_surface; }
+button.step-back { padding: 0 4px; min-height: 24px; border-radius: 4px; background: transparent; border: none; box-shadow: none; }
+button.step-back:hover { background: @k_control; }
 button.first-card { padding: 0; border-radius: 8px; background: @k_surface; border: 1px solid @k_border; box-shadow: none; }
 button.first-card:checked { border-color: @k_accent; box-shadow: inset 0 0 0 1px @k_accent; }
 button.first-card:disabled { opacity: 0.6; }
@@ -898,6 +1034,78 @@ mod tests {
             std::fs::read_dir(f.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".perfil-")).collect();
         assert!(leftovers.is_empty(), "no temporary file left");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "← → choose · Enter continues" is what the keys do: the arrows pick the card beside (going round), Enter
+    /// continues; other keys are left to the focused control.
+    #[test]
+    fn the_arrows_choose_and_enter_continues() {
+        use gtk::gdk::Key;
+        assert_eq!(profile_step_key(Key::Right, 0, 4), Some(StepKey::Pick(1)));
+        assert_eq!(profile_step_key(Key::Right, 3, 4), Some(StepKey::Pick(0)), "round");
+        assert_eq!(profile_step_key(Key::Left, 0, 4), Some(StepKey::Pick(3)), "round");
+        assert_eq!(profile_step_key(Key::KP_Left, 2, 4), Some(StepKey::Pick(1)));
+        assert_eq!(profile_step_key(Key::Return, 2, 4), Some(StepKey::Continue));
+        assert_eq!(profile_step_key(Key::KP_Enter, 2, 4), Some(StepKey::Continue));
+        assert_eq!(profile_step_key(Key::space, 2, 4), None, "Space toggles the focused card itself");
+        assert_eq!(profile_step_key(Key::Right, 0, 0), None);
+    }
+
+    /// The first use's widget tests on every run of the tests, on a private display.
+    #[test]
+    fn the_first_use_on_a_private_display() {
+        crate::on_private_display("first_use::tests::every_profile_is_a_card_to_choose");
+        crate::on_private_display("first_use::tests::the_steps_bar_goes_back");
+    }
+
+    /// Every profile, Custom too, is a card one can choose, with a picture (the design's, or Custom's "+"); the codecs
+    /// are named as people know them.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn every_profile_is_a_card_to_choose() {
+        crate::on_gtk(|| {
+            assert_eq!(CARDS.len(), Profile::ALL.len(), "a card per profile");
+            for (p, ic) in CARDS {
+                let b = profile_card(p, ic);
+                assert!(b.is_sensitive(), "{p:?}: a card that cannot be chosen");
+                assert!(b.tooltip_text().is_none(), "{p:?}: no 'not yet' hint");
+                assert_eq!(profile_picture(p).is_some(), p != Profile::Custom, "{p:?}");
+            }
+            assert_eq!(codec_name(cast_core::VideoCodec::H264), "H.264");
+            assert_eq!(codec_name(cast_core::VideoCodec::Hevc), "HEVC");
+        });
+    }
+
+    /// The steps already done are buttons back to them; the step on and the ones ahead are not.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_steps_bar_goes_back() {
+        crate::on_gtk(|| {
+            let went = Rc::new(std::cell::Cell::new(None));
+            let go: Rc<dyn Fn(usize)> = {
+                let went = went.clone();
+                Rc::new(move |i| went.set(Some(i)))
+            };
+            fn buttons(w: &gtk::Widget, out: &mut Vec<gtk::Button>) {
+                if let Some(b) = w.downcast_ref::<gtk::Button>() {
+                    out.push(b.clone());
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    buttons(&x, out);
+                    c = x.next_sibling();
+                }
+            }
+            for (current, back) in [(0usize, 0usize), (1, 1), (2, 2)] {
+                let mut bs = Vec::new();
+                buttons(steps_bar(current, &go).upcast_ref(), &mut bs);
+                assert_eq!(bs.len(), back, "step {current}: one button per step done");
+                for (i, b) in bs.iter().enumerate() {
+                    b.emit_clicked();
+                    assert_eq!(went.take(), Some(i), "back to step {i}");
+                }
+            }
+        });
     }
 
     fn studio_widgets() -> Studio {
@@ -985,6 +1193,7 @@ mod tests {
                 holds: gtk::Label::new(None),
                 note: gtk::Label::new(None),
                 cont: gtk::Button::new(),
+                skip: gtk::Button::new(),
                 cells: RefCell::new(Vec::new()),
             };
             parts.cont.set_sensitive(false);
@@ -1005,11 +1214,13 @@ mod tests {
             assert!([tr("room"), tr("at the limit"), tr("no")].iter().all(|w| sub.contains(w)), "{sub}");
             assert!(!parts.rows[1].bar.is_visible());
             assert!(!parts.cont.is_sensitive(), "on only at the end");
+            assert!(parts.skip.is_visible(), "the test can be skipped while it runs");
             c.fps.extend([(0, 0, 300.0), (0, 1, 300.0), (0, 2, 300.0)]);
             parts.show(&Test::Done(Ok(c.clone())));
             assert_eq!(parts.holds.label().as_str(), c.summary().unwrap().as_str());
             assert!(parts.note.label().contains("NVENC"));
             assert!(parts.cont.is_sensitive());
+            assert!(!parts.skip.is_visible(), "nothing left to skip once the test ends");
             // a test that could not run says why, and lets the person go on
             parts.cont.set_sensitive(false);
             parts.show(&Test::Done(Err("No encoder is available on this machine.".into())));

@@ -287,10 +287,13 @@ pub enum Profile {
     Gamer,
     Work,
     Podcast,
+    /// Starts empty: the frame rate and the bitrate are the person's (Settings), the sounds what the person last left on
+    /// the Studio's switches with it.
+    Custom,
 }
 
 impl Profile {
-    pub const ALL: [Profile; 3] = [Profile::Gamer, Profile::Work, Profile::Podcast];
+    pub const ALL: [Profile; 4] = [Profile::Gamer, Profile::Work, Profile::Podcast, Profile::Custom];
 
     /// The English source string (translate with `tr` when shown).
     pub fn title(self) -> &'static str {
@@ -298,6 +301,7 @@ impl Profile {
             Profile::Gamer => n_("Gamer"),
             Profile::Work => n_("Work"),
             Profile::Podcast => n_("Podcast"),
+            Profile::Custom => n_("Custom"),
         }
     }
 
@@ -306,6 +310,9 @@ impl Profile {
             Profile::Gamer => n_("Smooth motion for games: 60 fps, high bitrate, computer sound and voice chat."),
             Profile::Work => n_("Lessons and presentations: 30 fps, lighter file, computer sound and microphone."),
             Profile::Podcast => n_("Voice first: 30 fps, small file, microphone only."),
+            Profile::Custom => {
+                n_("Starts empty: you set everything. The frame rate and the bitrate are in Settings; the sound is what you leave on the Studio.")
+            }
         }
     }
 
@@ -316,6 +323,10 @@ impl Profile {
             Profile::Work => Preset { fps: 30, bitrate_kbps: 6_000, desktop_audio: true, mic: true, cursor: true, iso_audio: false, replay: false },
             Profile::Podcast => {
                 Preset { fps: 30, bitrate_kbps: 3_000, desktop_audio: false, mic: true, cursor: true, iso_audio: false, replay: false }
+            }
+            Profile::Custom => {
+                let c = crate::settings::custom_profile();
+                Preset { fps: c.fps, bitrate_kbps: c.kbps, desktop_audio: c.desktop_audio, mic: c.mic, cursor: true, iso_audio: false, replay: false }
             }
         }
     }

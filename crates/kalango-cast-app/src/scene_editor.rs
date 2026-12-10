@@ -1637,6 +1637,16 @@ impl Editor {
         })
     }
 
+    /// Why no layer can go into the scene on the air now (None: one can): a recording runs, or the scene is full.
+    pub(crate) fn no_room_why(&self) -> Option<String> {
+        if !self.editable.get() {
+            return Some(tr("The scenes do not change while recording: add it when the recording ends.").to_string());
+        }
+        let (si, _) = self.scene_on_air();
+        let full = self.with(|c| c.scenes.get(si).is_some_and(|s| s.layers.len() >= MAX_LAYERS));
+        full.then(|| trf("A scene holds at most {n} layers", &[("n", MAX_LAYERS.to_string())]))
+    }
+
     /// The editor shows the scene on the air, which a layer is about to be added to. Err: why it cannot be.
     fn show_scene_on_air_for_more(self: &Rc<Self>) -> Result<(), String> {
         if !self.editable.get() {

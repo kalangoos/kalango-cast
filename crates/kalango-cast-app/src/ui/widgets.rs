@@ -63,12 +63,23 @@ pub fn spacer() -> gtk::Box {
     b
 }
 
+/// A number as people here write it: a decimal comma, at most one decimal place, none when it is whole (15, 1,5).
+pub fn decimal(x: f64) -> String {
+    let t = format!("{x:.1}");
+    t.strip_suffix(".0").unwrap_or(&t).replace('.', ",")
+}
+
 fn icon_data(name: &str) -> Option<&'static IconData> {
     ICONS.iter().find(|i| i.name == name)
 }
 
 /// Draws an icon of the Design System at its drawn size, centred in `px`, in the widget's CSS colour.
 pub fn icon(name: &'static str, px: i32, classes: &[&str]) -> gtk::DrawingArea {
+    icon_at(name, px, 1.0, classes)
+}
+
+/// [`icon`] drawn `scale` times its drawn size (an empty picture's mark), centred in `px`.
+pub fn icon_at(name: &'static str, px: i32, scale: f64, classes: &[&str]) -> gtk::DrawingArea {
     let d = gtk::DrawingArea::new();
     d.set_content_width(px);
     d.set_content_height(px);
@@ -82,9 +93,10 @@ pub fn icon(name: &'static str, px: i32, classes: &[&str]) -> gtk::DrawingArea {
         let Some(ic) = icon_data(name) else { return };
         let c = w.color();
         cr.set_source_rgba(f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()), f64::from(c.alpha()));
-        let ox = ((f64::from(width) - ic.width) / 2.0).round();
-        let oy = ((f64::from(height) - ic.height) / 2.0).round();
+        let ox = ((f64::from(width) - ic.width * scale) / 2.0).round();
+        let oy = ((f64::from(height) - ic.height * scale) / 2.0).round();
         cr.translate(ox, oy);
+        cr.scale(scale, scale);
         let mut last: Option<(f64, f64)> = None;
         for s in ic.segments {
             if last != Some((s[0], s[1])) {
