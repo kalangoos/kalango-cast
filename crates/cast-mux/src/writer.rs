@@ -267,7 +267,8 @@ pub struct AudioTrack {
     /// Samples (at 48 kHz) the decoder drops at the start (the encoder's lookahead).
     pub pre_skip: u16,
     pub input_sample_rate: u32,
-    /// The track's name (handler name), for people: "Desktop", "Microphone".
+    /// The track's name (handler name), for people: "Mix", "Desktop", "Microphone". The first sound track of a file is
+    /// the one played (a recording's mix: `cast_engine::mixdown`).
     pub name: String,
 }
 
@@ -631,7 +632,7 @@ impl Writer {
         }
         let mut head = Vec::with_capacity(4096);
         ftyp(&mut head, config);
-        let (mvhd_at, mehd_at) = moov(&mut head, config, now_mp4());
+        let (mvhd_at, mehd_at) = moov(&mut head, config, now_mp4(), Tracks::Default);
         let mut w = Writer {
             file,
             end: 0,
@@ -1176,15 +1177,27 @@ fn now_mp4() -> u64 {
 
 /// What the writer puts in a new file before anything is recorded (`ftyp` + `moov`), made at `now` (MP4 seconds); with
 /// where in it the durations are that finishing writes (mvhd's, mehd's).
-pub(crate) fn empty_header(config: &Config, now: u64) -> (Vec<u8>, [usize; 2]) {
+/// With [`Tracks::AllEnabled`], as the writer made it before the first sound track was the one played.
+pub(crate) fn empty_header(config: &Config, now: u64, played: Tracks) -> (Vec<u8>, [usize; 2]) {
     let mut head = Vec::with_capacity(4096);
     ftyp(&mut head, config);
-    let (mvhd, mehd) = moov(&mut head, config, now);
+    let (mvhd, mehd) = moov(&mut head, config, now, played);
     (head, [mvhd, mehd])
 }
 
+/// Which sound tracks a file says are played (`tkhd`'s enabled flag and alternate group).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tracks {
+    /// The first sound track (a recording's mix) is the one played: the only one enabled, all the sound tracks in one
+    /// alternate group (as ffmpeg writes them; QuickTime then plays that one, not all of them at once). The others are
+    /// for editing.
+    Default,
+    /// Every track enabled, no group: the writer's files before (still recognised, to finish one cut short).
+    AllEnabled,
+}
+
 /// Writes `moov`, made at `now` (MP4 seconds); returns where mvhd's and mehd's durations are (patched at the end).
-fn moov(b: &mut Vec<u8>, config: &Config, now: u64) -> (usize, usize) {
+fn moov(b: &mut Vec<u8>, config: &Config, now: u64, played: Tracks) -> (usize, usize) {
     let moov = open(b, b"moov");
     let mvhd = open_full(b, b"mvhd", 1, 0);
     boxes::u64(b, now);
@@ -1202,11 +1215,15 @@ fn moov(b: &mut Vec<u8>, config: &Config, now: u64) -> (usize, usize) {
     close(b, mvhd);
     let mut id = 1;
     if let Some(v) = &config.video {
-        trak(b, id, now, Kind::Video(v));
+        trak(b, id, now, Kind::Video(v), true, 0);
         id += 1;
     }
-    for a in &config.audio {
-        trak(b, id, now, Kind::Audio(a));
+    for (k, a) in config.audio.iter().enumerate() {
+        let (enabled, group) = match played {
+            Tracks::Default => (k == 0, 1),
+            Tracks::AllEnabled => (true, 0),
+        };
+        trak(b, id, now, Kind::Audio(a), enabled, group);
         id += 1;
     }
     let mvex = open(b, b"mvex");
@@ -1240,17 +1257,20 @@ enum Kind<'a> {
     Audio(&'a AudioTrack),
 }
 
-fn trak(b: &mut Vec<u8>, id: u32, now: u64, kind: Kind) {
+/// A track; `enabled`: played (else only in the movie, for editing); `group`: its alternate group (0: none).
+fn trak(b: &mut Vec<u8>, id: u32, now: u64, kind: Kind, enabled: bool, group: u16) {
     let trak = open(b, b"trak");
-    let tkhd = open_full(b, b"tkhd", 1, 0x3);
+    // flags: in the movie (2), and enabled (1)
+    let tkhd = open_full(b, b"tkhd", 1, if enabled { 0x3 } else { 0x2 });
     boxes::u64(b, now);
     boxes::u64(b, now);
     boxes::u32(b, id);
     boxes::u32(b, 0);
     boxes::u64(b, 0);
     boxes::zeros(b, 8);
+    // layer, alternate group, volume
     boxes::u16(b, 0);
-    boxes::u16(b, 0);
+    boxes::u16(b, group);
     boxes::u16(b, if matches!(kind, Kind::Audio(_)) { 0x0100 } else { 0 });
     boxes::u16(b, 0);
     boxes::matrix(b);

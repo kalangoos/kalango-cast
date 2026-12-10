@@ -842,13 +842,18 @@ fn writer_header_len(f: &File, durations: bool) -> Option<u64> {
     let mut b = vec![0u8; total as usize];
     f.read_exact_at(&mut b, 0).ok()?;
     let (config, now) = header_config(&b)?;
-    let (head, at) = crate::writer::empty_header(&config, now);
-    if durations && head.len() == b.len() {
-        for a in at {
-            b[a..a + 8].fill(0);
+    // (a recording the writer made before its first sound track was the one played: every track enabled)
+    let ours = [crate::writer::Tracks::Default, crate::writer::Tracks::AllEnabled].into_iter().any(|tracks| {
+        let (head, at) = crate::writer::empty_header(&config, now, tracks);
+        let mut b = b.clone();
+        if durations && head.len() == b.len() {
+            for a in at {
+                b[a..a + 8].fill(0);
+            }
         }
-    }
-    (head == b).then_some(total)
+        head == b
+    });
+    ours.then_some(total)
 }
 
 /// Whether the open file is a recording of ours, never finished (its header the writer's with its durations still 0, no

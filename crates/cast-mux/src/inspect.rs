@@ -19,6 +19,11 @@ pub struct TrackInfo {
     pub height: u32,
     /// The sample entry's channel count (sound tracks; 0 for video).
     pub channels: u16,
+    /// `tkhd` says it is played (enabled): of a recording's sound tracks only the first, its mix, is (the writer's files
+    /// before it had them all enabled).
+    pub enabled: bool,
+    /// `tkhd`'s alternate group (0: none): the tracks of one group are played one at a time.
+    pub group: u16,
     /// Video tracks: how many frames last each whole number of milliseconds (at most [`MAX_FRAME_LENGTHS`] different
     /// lengths are counted). A screen capture's usual frame interval, which its average hides when the screen stood
     /// still for a while.
@@ -103,6 +108,16 @@ impl Inspection {
 
     pub fn video(&self) -> Option<&TrackInfo> {
         self.tracks.iter().find(|t| t.handler == "vide")
+    }
+
+    /// The sound track a file plays, when it says so: the only one of its sound tracks enabled, the first, among others
+    /// (a recording's mix; the others are its sources, apart). None for a file with one sound track, or of the writer's
+    /// before (every track enabled: they all play).
+    pub fn mix(&self) -> Option<&TrackInfo> {
+        let mut audio = self.audio();
+        let first = audio.next().filter(|t| t.enabled)?;
+        let mut rest = audio.peekable();
+        (rest.peek().is_some() && rest.all(|t| !t.enabled)).then_some(first)
     }
 
     pub fn audio(&self) -> impl Iterator<Item = &TrackInfo> {
@@ -350,6 +365,10 @@ fn read_moov(moov: &[u8], at: u64, out: &mut Inspection) {
         if let Some(tkhd) = child(trak, b"tkhd") {
             let v1 = tkhd.first() == Some(&1);
             t.id = if v1 { be32(tkhd, 20) } else { be32(tkhd, 12) }.unwrap_or(0);
+            t.enabled = be32(tkhd, 0).is_some_and(|f| f & 1 != 0);
+            // after the times, the id, the duration and 8 reserved bytes: the layer, then the group
+            let group_at = if v1 { 46 } else { 34 };
+            t.group = tkhd.get(group_at..group_at + 2).map_or(0, |g| u16::from_be_bytes([g[0], g[1]]));
             // after the matrix: width and height, 16.16 fixed point (version 1 has 64-bit times before them)
             let at = if v1 { 88 } else { 76 };
             t.width = be32(tkhd, at).unwrap_or(0) >> 16;

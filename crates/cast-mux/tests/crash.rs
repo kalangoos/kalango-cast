@@ -640,6 +640,42 @@ fn an_interrupted_iso_sound_track_is_recovered() {
     assert!(std::fs::read(&other).unwrap() == b, "another program's file was changed");
 }
 
+/// A recording the writer made before its first sound track was the one played (every track enabled, no group) is
+/// still its own: one cut short is finished like any other. A new one says its first sound track is the one played.
+#[test]
+fn an_interrupted_recording_of_the_older_writer_is_finished_too() {
+    let path = scratch("whole-older.mp4");
+    record(&path, 9).finish().unwrap();
+    let i = inspect_file(&path).unwrap();
+    let flags: Vec<(bool, u16)> = i.audio().map(|t| (t.enabled, t.group)).collect();
+    assert_eq!(flags, [(true, 1), (false, 1)], "the first sound track played, both in one group");
+    assert_eq!(i.mix().map(|t| t.name.as_str()), Some("Desktop"));
+    let mut torn = torn_copy(&std::fs::read(&path).unwrap(), 3, true);
+    // the older writer's sound tracks: enabled, no group (the tkhd boxes: the picture's, then the sound's)
+    let tkhds: Vec<usize> = torn.windows(4).enumerate().filter(|(_, w)| *w == b"tkhd").map(|(at, _)| at).take(3).collect();
+    for at in &tkhds[1..] {
+        assert_eq!(torn[at + 4], 1, "version 1");
+        torn[at + 7] = 0x03;
+        torn[at + 4 + 46..at + 4 + 48].copy_from_slice(&[0, 0]);
+    }
+    let older = inspect(&torn);
+    assert!(older.audio().all(|t| t.enabled && t.group == 0) && older.mix().is_none(), "they all play");
+    let p = scratch("interrupted-older.mp4");
+    std::fs::write(&p, &torn).unwrap();
+    let keep = test_root().join("cast-mux").join(".recuperação-antiga");
+    let _ = std::fs::remove_dir_all(&keep);
+    assert!(cast_mux::recover::check(&p).unwrap().is_some(), "an unfinished recording of ours");
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    assert!((r.duration_s - 6.0).abs() < 0.05, "{r:?}");
+    assert!(inspect_file(&p).unwrap().has_mfra);
+    // one flag of another value is not the writer's
+    let mut other = torn.clone();
+    other[tkhds[1] + 7] = 0x07;
+    let q = scratch("interrupted-other.mp4");
+    std::fs::write(&q, &other).unwrap();
+    assert!(cast_mux::recover::check(&q).unwrap().is_none());
+}
+
 /// A recording of ours with only its header (nothing recorded, never finished: an ISO track whose sound never came) is
 /// set aside in the keep folder, never deleted; never one with something recorded, one being written, one with two
 /// names, nor one whose header is not exactly the writer's (round 25: a `moov` whose size claims the whole file read as
