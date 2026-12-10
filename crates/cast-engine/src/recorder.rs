@@ -2095,12 +2095,10 @@ impl VideoSink for VideoState {
         if self.encoder.is_none() || self.counters.failed.load(Ordering::Acquire) {
             return;
         }
-        if !self.covered && self.is_covered() {
-            self.encode_cover(now_ns);
-        } else if !self.covered
-            && self.counters.frames.load(Ordering::Relaxed) == 0
-            && self.pauses.media_ns(&self.clock, now_ns).is_some_and(|m| m >= NO_PICTURE_BLACK_NS)
-        {
+        let no_picture_yet = || {
+            self.counters.frames.load(Ordering::Relaxed) == 0 && self.pauses.media_ns(&self.clock, now_ns).is_some_and(|m| m >= NO_PICTURE_BLACK_NS)
+        };
+        if !self.covered && (self.is_covered() || no_picture_yet()) {
             self.encode_cover(now_ns);
         }
     }

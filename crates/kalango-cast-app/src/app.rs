@@ -2556,7 +2556,7 @@ impl App {
             };
             texts.append(&sub);
             row.append(&texts);
-            let is_safe = safe.as_deref() == Some(name.as_str());
+            let is_safe = safe == Some(name.as_str());
             if is_safe {
                 let shield = crate::ui::widgets::icon("shield", 14, &["muted-fg"]);
                 shield.set_valign(gtk::Align::Center);

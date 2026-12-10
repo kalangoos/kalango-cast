@@ -79,9 +79,9 @@ fn openh264_records_a_file_that_decodes() {
     let mut written = 0;
     for n in 0..frames {
         // a moving gradient (some frames change little: P-frames), a keyframe forced every second as the engine does
-        for (i, px) in buf.chunks_exact_mut(4).enumerate() {
+        for (i, px) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i as u64 % u64::from(w), i as u64 / u64::from(w));
-            px.copy_from_slice(&[((x + n * 3) % 256) as u8, ((y + n) % 256) as u8, ((x ^ y) % 256) as u8, 255]);
+            *px = [((x + n * 3) % 256) as u8, ((y + n) % 256) as u8, ((x ^ y) % 256) as u8, 255];
         }
         if n % 30 == 0 && n > 0 {
             enc.force_keyframe();
