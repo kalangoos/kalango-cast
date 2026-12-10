@@ -383,12 +383,12 @@ fn forget_director(bin: &Path) {
 /// What the page says when the system's kalango-agente does not answer the Director: the `diretor` command comes with
 /// KalangoOS's Kalango Cast integration; an older kalango-agente answers nothing the Director can read.
 pub fn no_director() -> &'static str {
-    tr("This kalango-agente does not answer the Director: it needs the `diretor` command, which comes with KalangoOS's Kalango Cast integration.")
+    tr("This kalango-agente does not answer the Director: it needs the “diretor” command, which comes with KalangoOS's Kalango Cast integration.")
 }
 
 /// What is said when the system's kalango-agente has no `diretor-gravacao` command.
 pub fn no_tasks() -> &'static str {
-    tr("This kalango-agente does not do that yet: it needs the `diretor-gravacao` command, which comes with KalangoOS's Kalango Cast integration.")
+    tr("This kalango-agente does not do that yet: it needs the “diretor-gravacao” command, which comes with KalangoOS's Kalango Cast integration.")
 }
 
 /// Asks the local model one thing of a recording, or what was typed in the search box means (`tarefa`: see kalango-agente's
@@ -1083,6 +1083,8 @@ pub fn page() -> gtk::Box {
     left.set_hexpand(false);
     // what the Director says of itself (off, looking at the model, the model not there): shown only when there is one
     let note = wrap(off_note(), &["t11", "muted"]);
+    // (apart from the title under it, as the sections are apart; hidden, it takes no room)
+    note.set_margin_bottom(12);
     note.connect_label_notify(|l| l.set_visible(!l.label().is_empty()));
     let section = |text: &str, top: i32| {
         let c = caps(text);
@@ -1227,7 +1229,12 @@ pub fn page() -> gtk::Box {
     rs.set_margin_top(3);
     right.append(&rs);
     let allow_marks = gtk::Switch::builder().active(true).valign(gtk::Align::Center).css_classes(["toggle30"]).build();
-    let first = crate::planned::permission_row(tr("Mark chapters and highlights"), tr("in \"Acts within limits\""), Some(&allow_marks));
+    let first = crate::planned::permission_row(
+        tr("Mark chapters and highlights"),
+        // (the level by the very name its button has: the two can never differ)
+        &trf("in “{level}”", &[("level", tr("Acts within limits").to_string())]),
+        Some(&allow_marks),
+    );
     first.set_margin_top(23);
     right.append(&first);
     // the private windows covered in what is recorded: only where the compositor says which are open

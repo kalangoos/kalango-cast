@@ -30,8 +30,15 @@ fn captions_source() -> Option<String> {
 
 /// The transcriber: `$KALANGO_AGENTE`, the system's, or `kalango-agente` on the PATH.
 pub fn transcriber() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("KALANGO_AGENTE").filter(|p| !p.is_empty()) {
-        return Some(p.into());
+    transcriber_named(std::env::var_os("KALANGO_AGENTE"))
+}
+
+/// [`transcriber`] with `named` for `$KALANGO_AGENTE`.
+fn transcriber_named(named: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    // (named, it is that one or none: a name with no program there is "not installed", never a program that fails)
+    if let Some(p) = named.filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
     }
     let mut candidates = vec![PathBuf::from("/usr/lib/kalango/kalango-agente"), PathBuf::from("/usr/bin/kalango-agente")];
     candidates.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths).map(|d| d.join("kalango-agente")));
@@ -4206,6 +4213,17 @@ fn off_quietly(sw: &gtk::Switch, quiet: &std::cell::Cell<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transcriber named where there is no program is none (the screens say "not installed", round D04), never a
+    /// path that fails when run; one that is there is that one.
+    #[test]
+    fn a_transcriber_named_where_there_is_none_is_not_installed() {
+        assert_eq!(transcriber_named(Some("/nonexistent/kalango-agente".into())), None);
+        let here = std::env::current_exe().unwrap();
+        assert_eq!(transcriber_named(Some(here.clone().into_os_string())), Some(here));
+        // a folder is no program either
+        assert_eq!(transcriber_named(Some(std::env::temp_dir().into_os_string())), None);
+    }
 
     /// A grant as the service lists it.
     fn grant(scope: &str, window: bool, levels: bool, mic: bool) -> crate::model::GrantRow {

@@ -3884,7 +3884,7 @@ impl View {
             height: self.size.1,
             duration_s: elapsed,
             frames,
-            fps: lock(&c.fps_window).2,
+            fps: c.fps_now(monotonic_ns()),
             dropped: c.dropped.load(Ordering::Relaxed),
             audio_dropped: c.audio_dropped.load(Ordering::Relaxed),
             bitrate_kbps: (c.video_bytes.load(Ordering::Relaxed) + c.audio_bytes.load(Ordering::Relaxed)) as f64 * 8.0 / elapsed / 1000.0,

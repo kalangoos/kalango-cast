@@ -609,6 +609,14 @@ mod tests {
         std::fs::copy("/usr/bin/sleep", &copy).unwrap();
         let mut child = cast_core::fork::spawn(std::process::Command::new(&copy).arg("30")).unwrap();
         let pid = child.id();
+        // a child just spawned may not have become the copy yet (the kernel lets the parent go on before the new
+        // program is in place: still this test's binary for a moment): waited for, never read too early
+        let copy_real = std::fs::canonicalize(&copy).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_deref() != Some(copy_real.as_path()) {
+            assert!(std::time::Instant::now() < end, "the child never ran the copy");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let fake = exe_of(pid).expect("the copy's exe");
         let _ = child.kill();
         let _ = child.wait();

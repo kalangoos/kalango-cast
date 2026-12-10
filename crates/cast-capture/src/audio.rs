@@ -938,6 +938,14 @@ mod tests {
             }
         }
         let mut child = child.expect("the copy runs");
+        // a child just spawned may still be this test's binary for a moment (the copy not in place yet): waited for,
+        // or the check below would pass on the wrong program
+        let fake_real = std::fs::canonicalize(&fake).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_link(format!("/proc/{}/exe", child.id())).ok().as_deref() != Some(fake_real.as_path()) {
+            assert!(std::time::Instant::now() < end, "the child never ran the copy");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(!system_manager(child.id()), "a copy named wireplumber");
         let clients = [ClientFacts { id: 30, pid: Some(child.id()), unrestricted: true }];
         assert!(session_manager(&clients, &[], system_manager).is_empty());

@@ -69,6 +69,18 @@ impl Counters {
             }
         }
     }
+
+    /// Frames per second as of `now_ns` (CLOCK_MONOTONIC), for the status: the last full second's, or, when the second
+    /// that is open now has already lasted longer (few frames or none came: a still screen, a pause, a capture that
+    /// stopped giving), what came in it over its length. The window only closes on a frame, so without this a recording
+    /// whose frames stopped kept saying its last rate, and one with a single frame said 0.0 for ever.
+    pub fn fps_now(&self, now_ns: u64) -> f64 {
+        let (count, since, fps) = *lock(&self.fps_window);
+        match now_ns.checked_sub(since) {
+            Some(open) if since != 0 && open >= 1_000_000_000 => count as f64 * 1e9 / open as f64,
+            _ => fps,
+        }
+    }
 }
 
 /// Counters of one of a recording's files of another format (9:16, 1:1): written by its encoder (on the compositor's
@@ -326,5 +338,28 @@ mod tests {
         // the 61st frame closed the first second: 60 frames in 1.0 s
         let fps = c.fps_window.lock().unwrap().2;
         assert!((fps - 60.0).abs() < 0.1, "{fps}");
+        // within the second that is open now, the last full one's
+        assert!((c.fps_now(2_000_000_000 + 500_000_000) - 60.0).abs() < 0.1);
+    }
+
+    /// The rate is said as of when it is asked: frames that stopped coming (a still screen, a pause) are no frozen 60,
+    /// and a recording that had only one frame in 6 s is not 0.0 for ever (the window used to close only on a frame).
+    #[test]
+    fn frame_rate_is_said_as_of_now() {
+        let c = Counters::default();
+        assert_eq!(c.fps_now(5_000_000_000), 0.0, "no frame yet");
+        // one frame, then nothing for 6 s: 1 frame in 6 s
+        c.tick_frame(1_000_000_000);
+        let fps = c.fps_now(7_000_000_000);
+        assert!((fps - 1.0 / 6.0).abs() < 0.01, "{fps}");
+        // 30 frames a second for 3 s, then they stop: 30, then less as the still time grows
+        let c = Counters::default();
+        for i in 0..=90u64 {
+            c.tick_frame(1_000_000_000 + i * 33_333_333);
+        }
+        let last = 1_000_000_000 + 90 * 33_333_333;
+        assert!((c.fps_now(last + 10_000_000) - 30.0).abs() < 0.2, "{}", c.fps_now(last + 10_000_000));
+        let later = c.fps_now(last + 4_000_000_000);
+        assert!(later < 1.0, "frames stopped 4 s ago: {later}");
     }
 }
