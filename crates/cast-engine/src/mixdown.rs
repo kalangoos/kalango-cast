@@ -23,7 +23,8 @@
 //!    a pause takes a voice out of both at the same sample.
 //! 2. A source's track holds that source only; a source not allowed is in no track, the mix included.
 //! 3. The mix never stops for a source that stopped giving (or never gave): what it has not given when the one ahead
-//!    is [`WAIT`] past it is silence in the mix, which goes on (the live with it) that far behind.
+//!    is [`WAIT`] past it is silence in the mix, which goes on (the live with it) that far behind; a source silent for
+//!    [`GONE`] (unplugged, never there) is not waited for at all, and the mix is back at the pace of the others.
 //! 4. Below [`CEILING`] the mix is the plain sum, each source at its own level; above, a limiter brings it under the
 //!    ceiling smoothly (instant attack, a release of [`RELEASE_S`]): never over it, never a jump the sum did not have.
 //! 5. Nothing is allocated per 20 ms: the sum is kept in a ring made once.
@@ -41,6 +42,11 @@ const FRAME: u64 = FRAME_SAMPLES as u64;
 /// How far (samples) a source may be behind the one ahead before the mix goes on without it: a few of the sound
 /// server's largest periods (8192 samples), so that one that is merely late is always summed.
 pub(crate) const WAIT: u64 = RATE * 400 / 1000;
+
+/// A source that gave nothing for this long (samples) while another went on is gone (unplugged, or never there): the
+/// mix no longer waits for it, so that it is not [`WAIT`] behind for the rest of the recording (the live with it). Back,
+/// it is summed again from where the mix is (what it gives for moments already out is on its own track only).
+pub(crate) const GONE: u64 = RATE * 2;
 
 /// What is summed before it goes out: 1 s (a whole number of 20 ms, more than [`WAIT`]).
 const RING: u64 = RATE;
@@ -67,7 +73,8 @@ fn sample_at(ns: u64) -> u64 {
 pub(crate) struct Mixdown {
     /// For each source: whether it is summed ([`summed`]).
     summed: Vec<bool>,
-    /// For each source summed: the sample after the last one it gave (0: nothing yet); None for one not summed.
+    /// For each source summed: the sample after the last one it gave (the mix's first sound, for one that gave nothing
+    /// yet); None for one not summed.
     ends: Vec<Option<u64>>,
     /// The first sample of the next 20 ms to go out (a whole number of 20 ms from the recording's start).
     base: u64,
@@ -105,6 +112,10 @@ impl Mixdown {
             // (a source that starts a little earlier but comes later is summed whole)
             self.started = true;
             self.base = start.saturating_sub(WAIT) / FRAME * FRAME;
+            // the others are waited for from this first sound on (one that never comes, until it is gone)
+            for e in self.ends.iter_mut().flatten() {
+                *e = start;
+            }
         }
         // what would not fit goes out first: a source this far ahead has the others' part as silence
         while end > self.base + RING {
@@ -128,12 +139,14 @@ impl Mixdown {
     }
 
     /// Lets out each 20 ms every source has given, or that the one ahead is [`WAIT`] past: what a source has not given
-    /// by then (it stopped, or never gave anything) is silence in it, and the mix goes on that far behind. A source back
-    /// from a pause in its sound gives from about where the one ahead is: summed again from its first sample.
+    /// by then (it stopped, or never gave anything) is silence in it, and the mix goes on that far behind; one silent for
+    /// [`GONE`] is not waited for. A source back from a pause in its sound gives from about where the one ahead is:
+    /// summed again from its first sample.
     fn ready(&mut self, out: &mut impl FnMut(u64, &[f32])) {
         loop {
             let (next, lead) = (self.base + FRAME, self.lead());
-            if lead < next || (self.ends.iter().flatten().any(|&e| e < next) && lead < next + WAIT) {
+            let waited = |e: u64| e < next && lead < next + WAIT && e + GONE >= lead;
+            if lead < next || self.ends.iter().flatten().any(|&e| waited(e)) {
                 return;
             }
             self.emit(out);
@@ -250,6 +263,30 @@ mod tests {
         assert_eq!(got.len(), 80, "nothing twice, no hole");
     }
 
+    /// A source gone for [`GONE`] (unplugged, or never there) is no longer waited for: until then the mix is at most
+    /// [`WAIT`] behind the one ahead, after it, at its pace.
+    #[test]
+    fn a_source_gone_is_not_waited_for() {
+        for gives in [true, false] {
+            let mut m = Mixdown::new(vec![true, true]);
+            let n = std::cell::Cell::new(0u64);
+            let mut out = |_: u64, _: &[f32]| n.set(n.get() + 1);
+            // the second gives 20 ms and goes, or never gives anything
+            if gives {
+                m.add(1, 0, &frame(0.125), &mut out);
+            }
+            for k in 0..200u64 {
+                m.add(0, k * 20_000_000, &frame(0.25), &mut out);
+                let (lead, behind) = ((k + 1) * FRAME, (k + 1 - n.get()) * FRAME);
+                if lead <= GONE {
+                    assert!(behind <= WAIT + FRAME, "{gives} {k}: {behind}");
+                } else if lead > GONE + FRAME {
+                    assert_eq!(behind, 0, "{gives} {k}: gone, not waited for");
+                }
+            }
+        }
+    }
+
     /// A program's sound is not summed with the computer's (which has it); without it, every source is.
     #[test]
     fn a_program_is_never_heard_twice() {
@@ -308,11 +345,15 @@ mod tests {
             m.add(1, k * 20_000_000 + 1_000_000, &b, &mut out);
         }
         let before = crate::counting::allocations();
+        let t = std::time::Instant::now();
         for k in 50..500u64 {
             m.add(0, k * 20_000_000, &a, &mut out);
             m.add(1, k * 20_000_000 + 1_000_000, &b, &mut out);
         }
+        let spent = t.elapsed();
         assert_eq!(crate::counting::allocations(), before);
         assert!(n > 0);
+        // (what it costs: printed, for the record; a 20 ms frame of sound is 20 000 µs)
+        eprintln!("the mix of 2 sources: {:.1} µs per 20 ms frame", spent.as_secs_f64() * 1e6 / 450.0);
     }
 }
