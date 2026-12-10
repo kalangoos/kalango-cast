@@ -2199,7 +2199,10 @@ fn scene_edit() -> Option<std::rc::Rc<SceneEdit>> {
 /// The cues written so far, per track of a recording (the track's file and the recording's identity): turning the
 /// captions off and on again (a new language) goes on with the same files, and a new recording at the same name (a new
 /// file) starts new ones.
-static CUES: std::sync::Mutex<Vec<(PathBuf, String, Vec<Cue>, LanguageStarts)>> = std::sync::Mutex::new(Vec::new());
+static CUES: std::sync::Mutex<Vec<KeptTrack>> = std::sync::Mutex::new(Vec::new());
+
+/// A track being written: its file, the recording's identity, its cues and where each spoken language starts in it.
+type KeptTrack = (PathBuf, String, Vec<Cue>, LanguageStarts);
 
 /// Adds `cue` to the captions of the recording `id` ([`identity`]) and writes its `.vtt` again.
 #[cfg(test)]

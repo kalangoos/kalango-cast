@@ -122,13 +122,15 @@ impl Act {
 
 /// Does an act: what to say of it, or why it was not done.
 pub type RunAct = dyn Fn(&Act) -> Result<String, String>;
+/// Why an act is not there now ([`Hooks::why_not`]).
+pub type WhyNot = dyn Fn(&Act) -> Option<String>;
 
 /// The app's way to what can be done (it sets it).
 pub struct Hooks {
     /// What can be done now.
     pub acts: Box<dyn Fn() -> Vec<Act>>,
     /// Why an act that is not among [`Hooks::acts`] cannot be done now (None: nothing to say of it).
-    pub why_not: Box<dyn Fn(&Act) -> Option<String>>,
+    pub why_not: Box<WhyNot>,
     /// Does it, if it still is what it was; what to say of it, or why not.
     pub run: Box<RunAct>,
 }

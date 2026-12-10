@@ -321,11 +321,14 @@ pub fn suggestion(report: &Value) -> u32 {
     }
 }
 
+/// What the page does when the service goes away or comes back (whether it is there).
+type ServiceHook = Rc<dyn Fn(bool)>;
+
 thread_local! {
     /// The live's picture (lines, frames a second) and whether the recording service answers, as the window says.
     static CONTEXT: Cell<(u32, u32, bool)> = const { Cell::new((1080, 30, true)) };
     /// The page's word on the service coming and going (the test's result is the service's).
-    static SERVICE_HOOK: RefCell<Option<Rc<dyn Fn(bool)>>> = const { RefCell::new(None) };
+    static SERVICE_HOOK: RefCell<Option<ServiceHook>> = const { RefCell::new(None) };
 }
 
 /// The window says the live's picture and whether the recording service answers (every time it draws).
