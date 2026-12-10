@@ -164,8 +164,17 @@ button.disclosure { min-width: 14px; min-height: 14px; padding: 0; background: t
 .kv-value { font-size: 12px; color: @k_text; }
 .field { background: @k_field; border: 1px solid @k_border; border-radius: 4px; min-height: 38px; padding: 0 12px; }
 .field label { font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace; font-size: 13px; }
-dropdown > button, .select > button { min-height: 34px; padding: 0 10px 0 12px; background: @k_field; border: 1px solid @k_border; border-radius: 4px; box-shadow: none; color: @k_text; font-size: 13px; }
+dropdown > button, .select > button { min-height: 34px; padding: 0 10px 0 12px; background: @k_field; border: 1px solid @k_border; border-radius: 4px; box-shadow: none; color: @k_text; font-size: 12px; }
+dropdown, .select { font-family: "Inter", "Inter Variable", sans-serif; font-size: 12px; }
+/* the popovers and their lists take GTK's own font unless named (the app's base: 13 px; the lists' rows 12 px) */
+popover { font-family: "Inter", "Inter Variable", sans-serif; font-size: 13px; }
+dropdown popover, .select popover { font-size: 12px; }
+dropdown popover listview, .select popover listview { background: transparent; color: @k_text; }
+dropdown popover listview > row, .select popover listview > row { min-height: 28px; padding: 0 10px; border-radius: 4px; background: transparent; color: @k_text; }
+dropdown popover listview > row:hover, .select popover listview > row:hover { background: alpha(@k_raised, 0.5); }
+dropdown popover listview > row:selected, .select popover listview > row:selected { background: @k_raised; color: @k_text; }
 dropdown popover, .select popover, popover.menu { background: transparent; }
+tooltip { background: @k_surface2; color: @k_text; border: 1px solid @k_border; border-radius: 4px; box-shadow: none; padding: 4px 8px; font-family: "Inter", "Inter Variable", sans-serif; font-size: 12px; font-weight: 400; }
 popover > contents { background: @k_surface2; border: 1px solid @k_border; border-radius: 6px; box-shadow: none; padding: 6px; color: @k_text; }
 popover > arrow { background: @k_surface2; border: 1px solid @k_border; }
 popover modelbutton, popover button.menuitem { min-height: 30px; padding: 0 10px; border-radius: 4px; background: transparent; border: none; box-shadow: none; color: @k_text; font-size: 12px; }

@@ -32,6 +32,7 @@ fn profile_key(p: Profile) -> &'static str {
         Profile::Gamer => "gamer",
         Profile::Work => "trabalho",
         Profile::Podcast => "podcast",
+        Profile::Custom => "personalizado",
     }
 }
 

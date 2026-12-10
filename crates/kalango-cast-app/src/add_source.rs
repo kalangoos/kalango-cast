@@ -107,6 +107,11 @@ impl Kind {
         self != Kind::Web
     }
 
+    /// Whether the system approves capturing it (a screen, a window, a camera, a sound), unlike what the app makes itself.
+    fn captures(self) -> bool {
+        !matches!(self, Kind::Image | Kind::Text | Kind::Colour | Kind::Media | Kind::Web)
+    }
+
     /// Whether it is a layer of the scene on the air (the others are the Studio's source or its sounds).
     fn is_layer(self) -> bool {
         matches!(self, Kind::Area | Kind::Camera | Kind::Image | Kind::Text | Kind::Colour | Kind::Media)
@@ -147,6 +152,23 @@ fn n_streams(n: usize) -> String {
 /// The colour a colour layer starts with: the design's dark surface.
 const DEFAULT_COLOUR: [u8; 4] = [0x1c, 0x1d, 0x24, 0xff];
 
+/// The height of a row of the area's screens (a whole row always shows).
+const AREA_ROW_H: i32 = 70;
+
+/// Why a list is empty: the service's state when it is not running (it is what lists them), else `otherwise`.
+fn none_why(service_down: &RefCell<Option<String>>, otherwise: &str) -> String {
+    service_down.borrow().clone().unwrap_or_else(|| otherwise.to_string())
+}
+
+/// The detail's note in the warning's colour (a reason nothing can be added) or plain.
+fn set_warn(note: &gtk::Label, warn: bool) {
+    if warn {
+        note.add_css_class("add-warn");
+    } else {
+        note.remove_css_class("add-warn");
+    }
+}
+
 /// What the dialog changes in the Studio.
 pub struct Targets {
     pub window: gtk::ApplicationWindow,
@@ -163,6 +185,8 @@ pub struct Targets {
     pub open_editor: Rc<dyn Fn()>,
     /// Asks the service which programs play sound.
     pub list_apps: ListApps,
+    /// What the recording service is when it is not running (None: it is): an empty list says it, not the compositor.
+    pub service_down: Rc<RefCell<Option<String>>>,
 }
 
 /// The `(key, title, what)` of the Studio's source rows (`m:` monitors, `w:` windows), read from the rows themselves.
@@ -316,7 +340,7 @@ impl AreaForm {
     fn new() -> AreaForm {
         let root = vbox(8);
         let screen = Rc::new(Cell::new((0u32, 0u32)));
-        let drawing = gtk::DrawingArea::builder().content_width(264).content_height(110).build();
+        let drawing = gtk::DrawingArea::builder().content_width(264).content_height(92).build();
         drawing.add_css_class("accent-fg");
         root.append(&drawing);
         // the corner above, the size below
@@ -414,6 +438,18 @@ pub fn open(t: &Rc<Targets>) {
         .build();
     crate::panic_key::listen(&dialog);
     crate::privacy::listen(&dialog);
+    {
+        // Esc closes it, as every other dialog of the app
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(|c, k, _, _| match c.widget().and_downcast::<gtk::Window>() {
+            Some(w) if k == gtk::gdk::Key::Escape => {
+                w.close();
+                gtk::glib::Propagation::Stop
+            }
+            _ => gtk::glib::Propagation::Proceed,
+        });
+        dialog.add_controller(keys);
+    }
     let no_titlebar = hbox(0);
     no_titlebar.set_visible(false);
     dialog.set_titlebar(Some(&no_titlebar));
@@ -461,6 +497,12 @@ pub fn open(t: &Rc<Targets>) {
         cards.push((k, c));
     }
     left.append(&grid);
+    // the search found no kind
+    let no_kind = label("", &["t12", "muted"]);
+    no_kind.set_widget_name("add-no-kind");
+    no_kind.set_xalign(0.0);
+    no_kind.set_visible(false);
+    left.append(&no_kind);
     let opts_title = label(tr("Options"), &["t13", "semibold"]);
     opts_title.set_margin_top(18);
     left.append(&opts_title);
@@ -601,7 +643,8 @@ pub fn open(t: &Rc<Targets>) {
         let (act, current, image, text_name, choices) = (act.clone(), current.clone(), image.clone(), text_name.clone(), choices.clone());
         let (t, media, listed) = (t.clone(), media.clone(), listed.clone());
         Rc::new(move || {
-            let on = match current.get() {
+            let k = current.get();
+            let on = match k {
                 Kind::Image => image.borrow().is_some(),
                 Kind::Text => !text_name.text().trim().is_empty(),
                 Kind::Screen | Kind::Window | Kind::Camera | Kind::Area => choices.selected_row().is_some(),
@@ -610,6 +653,15 @@ pub fn open(t: &Rc<Targets>) {
                 Kind::Colour => choices.selected_row().is_some() && t.editor.scene_for_more().1,
                 _ => true,
             };
+            // nothing to add (none offered, no room): no action at all, the note says why; a form still to fill
+            // (a name, a picture, a file) keeps it, off until it is
+            let offered = (!k.is_layer() || t.editor.scene_for_more().1)
+                && match k {
+                    Kind::Screen | Kind::Window | Kind::Camera | Kind::Area => choices.row_at_index(0).is_some(),
+                    Kind::AppSound => !listed.borrow().is_empty() && t.editor.app_sounds_room(),
+                    _ => true,
+                };
+            act.set_visible(offered);
             act.set_sensitive(on);
         })
     };
@@ -619,7 +671,7 @@ pub fn open(t: &Rc<Targets>) {
             (choices.clone(), scroll.clone(), detail_title.clone(), detail_note.clone(), act.clone(), current.clone(), to.clone());
         let (area, image_box, text_box, ready, crop_borders) =
             (area.clone(), image_box.clone(), text_box.clone(), ready.clone(), crop_borders.clone());
-        let (extra, colour) = (extra.clone(), colour.clone());
+        let (extra, colour, consent, service_down) = (extra.clone(), colour.clone(), consent.clone(), t.service_down.clone());
         let (focus, focus_note, listed) = (focus.clone(), focus_note.clone(), listed.clone());
         let (media, looped, dialog, asked) = (media.clone(), looped.clone(), dialog.clone(), asked.clone());
         move |k: Kind| {
@@ -635,10 +687,14 @@ pub fn open(t: &Rc<Targets>) {
             }
             detail_note.set_label("");
             scroll.set_visible(matches!(k, Kind::Screen | Kind::Window | Kind::Camera | Kind::Area | Kind::AppSound | Kind::Colour));
-            // an area's screens leave room for its form (two rows show; more scroll)
+            // an area's screens leave room for its form (a whole row always shows, two when they fit; more scroll)
             scroll.set_vexpand(k != Kind::Area);
             scroll.set_propagate_natural_height(k == Kind::Area);
-            scroll.set_max_content_height(if k == Kind::Area { 140 } else { -1 });
+            scroll.set_min_content_height(if k == Kind::Area { AREA_ROW_H } else { -1 });
+            scroll.set_max_content_height(if k == Kind::Area { 2 * AREA_ROW_H } else { -1 });
+            // the system's approval is for what is captured (screens, windows, cameras, sounds), not for a picture, a
+            // text, a colour or a file
+            consent.set_visible(k.captures());
             area.root.set_visible(k == Kind::Area);
             image_box.set_visible(k == Kind::Image);
             text_box.set_visible(k == Kind::Text);
@@ -653,7 +709,7 @@ pub fn open(t: &Rc<Targets>) {
                     detail_title.set_label(if k == Kind::Screen { tr("Which screen?") } else { tr("Which window?") });
                     let rows = rows_of(&t.sources, prefix);
                     if rows.is_empty() {
-                        detail_note.set_label(tr("The compositor offers none right now."));
+                        detail_note.set_label(&none_why(&service_down, tr("The compositor offers none right now.")));
                     }
                     for (key, title, what) in rows {
                         choices.append(&choice_row(&title, &what, &key, ic));
@@ -667,7 +723,7 @@ pub fn open(t: &Rc<Targets>) {
                         choices.append(&choice_row(&c.label(), &what, &format!("c:{}", c.node), "camera"));
                     }
                     if offered.cameras.is_empty() {
-                        detail_note.set_label(tr("No camera is offered right now."));
+                        detail_note.set_label(&none_why(&service_down, tr("No camera is offered right now.")));
                     }
                     act.set_label(tr("Add this camera"));
                 }
@@ -678,7 +734,7 @@ pub fn open(t: &Rc<Targets>) {
                         choices.append(&choice_row(&name, &format!("{} × {}", m.width, m.height), &format!("m:{}", m.connector), "crop"));
                     }
                     if offered.monitors.is_empty() {
-                        detail_note.set_label(tr("The compositor offers none right now."));
+                        detail_note.set_label(&none_why(&service_down, tr("The compositor offers none right now.")));
                     }
                     act.set_label(tr("Add this area"));
                 }
@@ -706,9 +762,8 @@ pub fn open(t: &Rc<Targets>) {
                     detail_title.set_label(tr("Which program?"));
                     detail_note.set_label(tr("Looking for the programs playing sound…"));
                     act.set_label(tr("Add the program's sound"));
-                    act.set_sensitive(false);
                     let ask = t.list_apps.borrow().clone();
-                    let (choices, detail_note, act, current) = (choices.clone(), detail_note.clone(), act.clone(), current.clone());
+                    let (choices, detail_note, current, ready) = (choices.clone(), detail_note.clone(), current.clone(), ready.clone());
                     let listed = listed.clone();
                     listed.borrow_mut().clear();
                     let room = t.editor.app_sounds_room();
@@ -744,10 +799,10 @@ pub fn open(t: &Rc<Targets>) {
                                     } else {
                                         tr("A recording takes the sound of at most 4 programs, and this one has them (or is being recorded).")
                                     });
-                                    act.set_sensitive(room);
                                 }
                                 Err(why) => detail_note.set_label(&why),
                             }
+                            ready();
                         })),
                     }
                 }
@@ -817,6 +872,12 @@ pub fn open(t: &Rc<Targets>) {
             if let Some(first) = choices.row_at_index(0) {
                 choices.select_row(Some(&first));
             }
+            // a layer the scene on the air cannot take: why, in the warning's colour (and no action to press)
+            let why = if k.is_layer() { t.editor.no_room_why() } else { None };
+            if let Some(why) = &why {
+                detail_note.set_label(why);
+            }
+            set_warn(&detail_note, why.is_some());
             ready();
         }
     };
@@ -873,12 +934,27 @@ pub fn open(t: &Rc<Targets>) {
     }
     show(Kind::Screen);
     {
-        let cards = cards.clone();
+        let (cards, right, no_kind, act, ready) = (cards.clone(), right.clone(), no_kind.clone(), act.clone(), ready.clone());
         entry.connect_changed(move |e| {
             let q = e.text().to_lowercase();
             for (k, c) in &cards {
                 let hit = q.is_empty() || k.title().to_lowercase().contains(&q) || k.what().to_lowercase().contains(&q);
                 c.set_visible(hit);
+            }
+            // the panel follows: the chosen kind hidden, the first one shown is chosen; none shown, nothing to add
+            let shown: Vec<&gtk::ToggleButton> = cards.iter().map(|(_, c)| c).filter(|c| c.is_visible()).collect();
+            if !shown.iter().any(|c| c.is_active()) {
+                if let Some(first) = shown.first() {
+                    first.set_active(true);
+                }
+            }
+            right.set_visible(!shown.is_empty());
+            no_kind.set_visible(shown.is_empty());
+            no_kind.set_label(&trf("No kind of source matches “{q}”.", &[("q", e.text().to_string())]));
+            if shown.is_empty() {
+                act.set_visible(false);
+            } else {
+                ready();
             }
         });
     }
@@ -1012,6 +1088,7 @@ spinbutton.add-num { min-height: 28px; font-size: 12px; }
 .add-line { min-height: 1px; background: @k_border; margin: 0 -24px; }
 .add-root button.first-primary:disabled { opacity: 0.45; }
 button.add-cancel { min-height: 32px; padding: 0 12px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; box-shadow: none; color: @k_text; font-size: 12px; }
+.add-detail label.add-warn { color: @k_gold; }
 "#;
 
 #[cfg(test)]
@@ -1133,6 +1210,7 @@ mod tests {
                 scrim: hbox(0),
                 editor: ed.clone(),
                 list_apps: Rc::default(),
+                service_down: Rc::default(),
                 open_editor: {
                     let opened = opened.clone();
                     Rc::new(move || opened.set(true))
@@ -1291,6 +1369,138 @@ mod more_tests {
         crate::on_private_display("add_source::more_tests::the_dialog_adds_a_colour_and_a_programs_sound");
     }
 
+    /// [`the_dialog_shows_only_what_can_be_added`] on every run of the tests, on a private display.
+    #[test]
+    fn the_dialog_shows_only_what_can_be_added_on_a_private_display() {
+        crate::on_private_display("add_source::more_tests::the_dialog_shows_only_what_can_be_added");
+    }
+
+    /// Whether `w` and every widget above it are visible.
+    fn up_visible(w: &gtk::Widget) -> bool {
+        let mut c = Some(w.clone());
+        while let Some(x) = c {
+            if !x.is_visible() {
+                return false;
+            }
+            c = x.parent();
+        }
+        true
+    }
+
+    /// Esc closes the dialog; the search takes the panel with it (the chosen kind hidden, the first shown is chosen;
+    /// none shown, no panel and no action, and why); only what can be added has an action (none offered, a full scene:
+    /// the note says why, a full scene in the warning's colour); the system's approval shows only for what is
+    /// captured; an area's screen row shows whole above its drawing; without the service an empty list says so.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_dialog_shows_only_what_can_be_added() {
+        crate::on_gtk(|| {
+            let dir = cast_core::testing::path("kalango-cast-app-add-source-shown");
+            let _ = std::fs::create_dir_all(&dir);
+            let scenes = Rc::new(RefCell::new(crate::scenes::Scenes::default()));
+            let saver = crate::scenes::Saver::new(scenes.clone(), dir.join("cenas.json"), true);
+            let (_page, editor) = crate::scene_editor::page(scenes.clone(), saver);
+            let mut offered = crate::model::SourceList::default();
+            offered.monitors.push(crate::model::MonitorInfo {
+                connector: "Virtual-1".into(),
+                name: String::new(),
+                width: 640,
+                height: 360,
+                refresh_hz: 60.0,
+            });
+            editor.set_context(crate::model::Profile::Work, &offered, true);
+            let window = gtk::ApplicationWindow::builder().build();
+            let service_down: Rc<RefCell<Option<String>>> = Rc::default();
+            let t = Rc::new(Targets {
+                window: window.clone(),
+                sources: gtk::ListBox::new(),
+                mic: gtk::Switch::new(),
+                desktop: gtk::Switch::new(),
+                cursor: gtk::CheckButton::new(),
+                scrim: gtk::Box::new(gtk::Orientation::Horizontal, 0),
+                editor: editor.clone(),
+                open_editor: Rc::new(|| ()),
+                list_apps: Rc::default(),
+                service_down: service_down.clone(),
+            });
+            let note = |root: &gtk::Widget| all(root).into_iter().find(|w| w.widget_name() == "add-note").and_downcast::<gtk::Label>().unwrap();
+            let act = |root: &gtk::Widget| all(root).into_iter().find(|w| w.widget_name() == "add-act").and_downcast::<gtk::Button>().unwrap();
+            open(&t);
+            settle();
+            let d = dialog();
+            let root: gtk::Widget = d.clone().upcast();
+            // a camera with none offered: why, and no action
+            find::<gtk::ToggleButton>(&root, tr("Camera")).set_active(true);
+            settle();
+            assert_eq!(note(&root).label(), tr("No camera is offered right now."));
+            assert!(!act(&root).is_visible(), "no action with nothing to add");
+            // a screen with none listed and no service: the service is said, not the compositor
+            *service_down.borrow_mut() = Some("serviço parado".into());
+            find::<gtk::ToggleButton>(&root, tr("Whole screen")).set_active(true);
+            settle();
+            assert_eq!(note(&root).label(), "serviço parado");
+            assert!(!act(&root).is_visible());
+            *service_down.borrow_mut() = None;
+            // an area: its screen's row shows whole above the drawing
+            find::<gtk::ToggleButton>(&root, tr("Screen area")).set_active(true);
+            settle();
+            let scroll = all(&root)
+                .into_iter()
+                .find_map(|w| w.downcast::<gtk::ScrolledWindow>().ok().filter(|s| s.is_visible() && up_visible(s.upcast_ref())))
+                .unwrap();
+            let row = all(scroll.upcast_ref()).into_iter().find_map(|w| w.downcast::<gtk::ListBoxRow>().ok()).expect("the screen's row");
+            assert!(scroll.height() >= row.height(), "the row is cut: {} < {}", scroll.height(), row.height());
+            assert!(act(&root).is_visible() && act(&root).is_sensitive());
+            // the approval: a capture's, not a text's
+            let consent = find::<gtk::Label>(&root, tr("The system approves the capture"));
+            assert!(up_visible(consent.upcast_ref()));
+            find::<gtk::ToggleButton>(&root, tr("Text")).set_active(true);
+            settle();
+            assert!(!up_visible(consent.upcast_ref()), "a text is not a capture");
+            // the search: the chosen kind hidden, the first shown is chosen and the panel follows it
+            let entry = all(&root).into_iter().find_map(|w| w.downcast::<gtk::Entry>().ok()).unwrap();
+            entry.set_text(&tr("Microphone").to_lowercase());
+            settle();
+            let mic = find::<gtk::ToggleButton>(&root, tr("Microphone"));
+            assert!(mic.is_active(), "the first kind shown is chosen");
+            assert!(texts(&root).iter().any(|x| x == tr("Turn on the microphone")), "the panel is the microphone's");
+            entry.set_text("zzzz");
+            settle();
+            let none = all(&root).into_iter().find(|w| w.widget_name() == "add-no-kind").and_downcast::<gtk::Label>().unwrap();
+            assert!(none.is_visible() && none.label().contains("zzzz"));
+            assert!(!act(&root).is_visible(), "nothing to add");
+            assert!(!up_visible(note(&root).upcast_ref()), "no panel of a hidden kind");
+            entry.set_text("");
+            settle();
+            assert!(!none.is_visible() && up_visible(note(&root).upcast_ref()));
+            // Esc closes it
+            let keys: Vec<gtk::EventControllerKey> =
+                d.observe_controllers().into_iter().flatten().filter_map(|c| c.downcast::<gtk::EventControllerKey>().ok()).collect();
+            use gtk::glib::translate::IntoGlib;
+            for k in &keys {
+                let _: bool = k.emit_by_name("key-pressed", &[&gtk::gdk::Key::Escape.into_glib(), &0u32, &gtk::gdk::ModifierType::empty()]);
+            }
+            settle();
+            assert!(!d.is_visible(), "Esc closes the dialog");
+            // a full scene: a picture cannot go in, said in the warning's colour, and no action
+            for i in 0..crate::scenes::MAX_LAYERS {
+                let _ = editor.add_to_scene_on_air(SceneSource::NameTag { title: format!("n{i}"), subtitle: String::new() }, None);
+            }
+            open(&t);
+            settle();
+            let d = dialog();
+            let root: gtk::Widget = d.clone().upcast();
+            find::<gtk::ToggleButton>(&root, tr("Image")).set_active(true);
+            settle();
+            assert!(note(&root).label().contains(&crate::scenes::MAX_LAYERS.to_string()), "{}", note(&root).label());
+            assert!(note(&root).has_css_class("add-warn"));
+            assert!(!act(&root).is_visible());
+            d.close();
+            window.destroy();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
     /// The dialog's new kinds do what they say: a colour goes into the scene being edited, in the shape picked; a
     /// program's sound, picked among the ones the service lists (the program as listed, never the row's text), goes to
     /// the recordings of the collection; the web page is not offered; the focus option is offered only where the
@@ -1321,6 +1531,7 @@ mod more_tests {
                 editor: editor.clone(),
                 open_editor: Rc::new(|| ()),
                 list_apps,
+                service_down: Rc::default(),
             });
             let collection = |s: &Rc<RefCell<crate::scenes::Scenes>>| s.borrow_mut().collection(crate::model::Profile::Work, || None).clone();
             open(&t);

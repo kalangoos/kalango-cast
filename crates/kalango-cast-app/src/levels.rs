@@ -167,6 +167,12 @@ impl Meter {
         m
     }
 
+    /// Silence, the peak held before forgotten (no more readings come: a sound turned off, a capture stopped).
+    pub(crate) fn clear(&self) {
+        self.hold.set((FLOOR_DB, 0));
+        self.set(FLOOR_DB, FLOOR_DB);
+    }
+
     /// Shows a reading (dBFS, left and right).
     pub(crate) fn set(&self, left: f64, right: f64) {
         let tall = self.look == Look::Tall;
@@ -330,7 +336,8 @@ pub(crate) fn watch(
             for (on, target, (meter, db)) in
                 [(wanted.0, AudioTarget::Mic { source: None }, mic_out.clone()), (wanted.1, AudioTarget::Desktop { sink: None }, desk_out.clone())]
             {
-                meter.set(FLOOR_DB, FLOOR_DB);
+                // (no reading may come after this one: nothing of the last sound is left, its peak neither)
+                meter.clear();
                 // still until the person allows it ("—"), "off" when the Studio does not take this sound
                 db.set_label(if !on {
                     tr("off")
@@ -407,6 +414,27 @@ pub const CSS: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`a_sound_turned_off_leaves_no_peak_now`] on every run of the tests, on a private display.
+    #[test]
+    fn a_sound_turned_off_leaves_no_peak() {
+        crate::on_private_display("levels::tests::a_sound_turned_off_leaves_no_peak_now");
+    }
+
+    /// The peak line holds a loud reading; once the sound is off (no reading comes any more) it is gone at once.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn a_sound_turned_off_leaves_no_peak_now() {
+        crate::on_gtk(|| {
+            let m = Meter::new(Look::Bar);
+            m.set(-8.0, -12.0);
+            assert!(m.peak.is_visible(), "a loud reading's peak");
+            m.set(FLOOR_DB, FLOOR_DB);
+            assert!(m.peak.is_visible(), "held for a moment while readings come");
+            m.clear();
+            assert!(!m.peak.is_visible(), "off: no peak left");
+        });
+    }
 
     #[test]
     fn peaks_are_in_dbfs() {

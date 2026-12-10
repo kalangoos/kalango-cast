@@ -606,6 +606,7 @@ pub fn profile_key(p: Profile) -> &'static str {
         Profile::Gamer => "gamer",
         Profile::Work => "work",
         Profile::Podcast => "podcast",
+        Profile::Custom => "custom",
     }
 }
 
@@ -1126,8 +1127,7 @@ pub fn resolve(scene: &SceneDef, list: &SourceList, formats: &[Format], purpose:
                 }
             }
         }
-        let source = resolve_source(&l.source, list)
-            .ok_or_else(|| trf("\"{source}\" of the scene \"{name}\" is not on offer now", &[("source", l.title()), ("name", scene.name.clone())]))?;
+        let source = resolve_source(&l.source, list).ok_or_else(|| not_on_offer(l, &scene.name))?;
         layers.push(layer_json(l, source));
     }
     if layers.is_empty() {
@@ -1348,6 +1348,17 @@ pub fn start_params(c: &Collection, list: &SourceList) -> Result<Option<SceneSta
     Ok(Some((json!({"scene": first, "collection": sent, "formats": c.format_names()}), index)))
 }
 
+/// Why layer `l` of scene `scene` cannot be recorded now (its source is not on offer), and where to set it right: a
+/// media file gone is chosen again in the Scene editor (or its layer removed); another source is brought back.
+fn not_on_offer(l: &SceneLayer, scene: &str) -> String {
+    let args = [("source", l.title()), ("name", scene.to_string())];
+    if matches!(l.source, SceneSource::Media { .. }) {
+        trf("The file \"{source}\" of the scene \"{name}\" is not there any more: choose it again in the Scene editor, or remove the layer", &args)
+    } else {
+        trf("\"{source}\" of the scene \"{name}\" is not on offer now: bring it back, or change the layer in the Scene editor", &args)
+    }
+}
+
 /// Why scene `s` would be left out of a recording started now (a layer the engine would refuse, a source not on
 /// offer, nothing in it), or None: cheap enough for the Studio's column every second (no picture read, no caption
 /// drawn). The same reasons [`resolve`] gives.
@@ -1366,7 +1377,7 @@ pub fn left_out_now(s: &SceneDef, list: &SourceList) -> Option<String> {
             SceneSource::Captions { .. } | SceneSource::Picture { .. } | SceneSource::NameTag { .. } | SceneSource::Colour { .. }
         );
         if external && resolve_source(&l.source, list).is_none() {
-            return Some(trf("\"{source}\" of the scene \"{name}\" is not on offer now", &[("source", l.title()), ("name", s.name.clone())]));
+            return Some(not_on_offer(l, &s.name));
         }
     }
     (!any).then(|| trf("The scene \"{name}\" has nothing in it", &[("name", s.name.clone())]))
@@ -2105,6 +2116,30 @@ mod tests {
         assert!(TransitionKind::Fade.label(800).ends_with("800 ms") && TransitionKind::Fade.motion(800).starts_with("800 ms"));
         assert!(!TransitionKind::Cut.label(800).contains("ms") && !TransitionKind::Cut.motion(800).contains("800"));
         assert_eq!(TransitionKind::Slide.to_json(320), json!({"kind": "slide", "ms": 320}));
+    }
+
+    /// A media file gone, or a window closed: the scene says so before Record (the Studio's column) and at Record in the
+    /// same words, saying where to set it right.
+    #[test]
+    fn a_source_gone_says_where_to_set_it_right() {
+        let gone =
+            SceneLayer { place: Placement::CornerBottomRight.rect(), ..full(SceneSource::Media { file: "/no/such/sumiu.mp4".into(), looped: true }) };
+        let scene = SceneDef::new("Cena 2", vec![gone]);
+        let before = left_out_now(&scene, &SourceList::default()).expect("said before Record");
+        let said = trf(
+            "The file \"{source}\" of the scene \"{name}\" is not there any more: choose it again in the Scene editor, or remove the layer",
+            &[("source", "sumiu.mp4".to_string()), ("name", "Cena 2".to_string())],
+        );
+        assert_eq!(before, said);
+        assert_eq!(resolve(&scene, &SourceList::default(), &[Format::Landscape], Purpose::Record).unwrap_err(), before, "the same at Record");
+        let window = SceneSource::Window { app_id: "org.lab.Gone".into(), title: "Gone".into() };
+        let scene = SceneDef::new("Aula", vec![full(window)]);
+        let why = left_out_now(&scene, &SourceList::default()).expect("a window closed");
+        let said = trf(
+            "\"{source}\" of the scene \"{name}\" is not on offer now: bring it back, or change the layer in the Scene editor",
+            &[("source", scene.layers[0].title()), ("name", "Aula".to_string())],
+        );
+        assert_eq!(why, said);
     }
 
     /// A media file's layer: kept as its file (playing in a loop unless said otherwise), sent to the engine as the file

@@ -618,8 +618,37 @@ pub(crate) fn unmeasured(w: &impl IsA<gtk::Widget>) -> gtk::Overlay {
     o
 }
 
+/// The search box's width in a window `w` px wide, and whether the app's name and the Ctrl K chip are shown: the
+/// design's 300 px, narrower below 760 px, and only the box below 560 px (the bar never holds the window wide).
+fn toolbar_fit(w: i32) -> (i32, bool) {
+    if w >= 760 {
+        (300, true)
+    } else if w >= 560 {
+        (200, true)
+    } else {
+        (140, false)
+    }
+}
+
+/// The Studio's "Broadcast" block while the live is on, from `live.status`: on the air once a destination is; before
+/// that, or while every one that was on reconnects, it says so (never "On air" with nothing on the air).
+pub(crate) fn live_badge_text(v: &serde_json::Value) -> String {
+    let states: Vec<&str> = v["live"].as_array().map(|a| a.iter().filter_map(|d| d["state"].as_str()).collect()).unwrap_or_default();
+    if states.contains(&"live") {
+        tr("On air").to_string()
+    } else if states.contains(&"reconnecting") {
+        tr("Reconnecting…").to_string()
+    } else if states.contains(&"connecting") {
+        tr("Connecting…").to_string()
+    } else {
+        tr("Off").to_string()
+    }
+}
+
+/// A page in the window: it scrolls both ways where the window is smaller than it, so no page ever widens the window
+/// (a window never shrinks back once a page has pushed it).
 fn page_scroll(page: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
-    gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).hexpand(true).child(page).build()
+    gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Automatic).vexpand(true).hexpand(true).child(page).build()
 }
 
 pub fn build_widgets(application: &gtk::Application) -> Widgets {
@@ -697,7 +726,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     rail.append(&settings.1);
     navs.push(settings);
     let rail_handle = gtk::WindowHandle::new();
-    rail_handle.set_child(Some(&rail));
+    // a short window scrolls the rail instead of holding the window tall (Ajustes stays at its foot when there is room)
+    let rail_scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&rail).build();
+    rail_handle.set_child(Some(&rail_scroll));
 
     // ---- toolbar (48 px): name, search (300 px), menu, window controls
     let toolbar = hbox(0);
@@ -742,7 +773,20 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     line_height(&kbd, 15);
     search.append(&kbd);
     search.set_margin_end(10);
+    search.set_margin_start(12);
     toolbar.append(&search);
+    // a narrow window keeps the bar whole: the search box narrower, then the app's name and the chip go (the rail
+    // has the logo; Ctrl+K still works)
+    {
+        let (search, brand, kbd) = (search.downgrade(), brand.downgrade(), kbd.downgrade());
+        crate::ui::widgets::on_window_width(move |w| {
+            let (Some(search), Some(brand), Some(kbd)) = (search.upgrade(), brand.upgrade(), kbd.upgrade()) else { return };
+            let (width, whole) = toolbar_fit(w);
+            search.set_size_request(width, 32);
+            brand.set_visible(whole);
+            kbd.set_visible(whole);
+        });
+    }
     let menu = gtk::Button::new();
     menu.add_css_class("toolbtn");
     menu.set_widget_name("menu");
@@ -790,6 +834,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     session.add_css_class("session-bar");
     let where_ = vbox(3);
     where_.set_valign(gtk::Align::Center);
+    // never touching the recording block where the window is at its narrowest
+    where_.set_margin_end(16);
     let crumb = label(tr("Studio"), &["t11", "muted"]);
     line_height(&crumb, 13);
     where_.append(&crumb);
@@ -898,9 +944,24 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     banner_done.set_visible(false);
     banner_box.append(&banner_done);
     banner_box.append(&banner_label);
+    // "Saved …": its file in the person's file manager; the panic's: Settings, where its scene is chosen
+    let banner_open = gtk::Button::builder().label(tr("Show in folder")).css_classes(["banner-ok"]).valign(gtk::Align::Start).visible(false).build();
+    let banner_settings = gtk::Button::builder().label(tr("Settings")).css_classes(["banner-ok"]).valign(gtk::Align::Start).visible(false).build();
+    banner_box.append(&banner_open);
+    banner_box.append(&banner_settings);
     banner_box.append(&banner_relink);
     banner_box.append(&banner_dismiss);
-    let banner = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideDown).transition_duration(200).child(&banner_box).build();
+    // every banner closes (an error's "Got it" is its own)
+    let banner_close =
+        gtk::Button::builder().child(&icon("close", 14, &["text2"])).css_classes(["flat", "banner-close"]).valign(gtk::Align::Start).build();
+    banner_close.set_tooltip_text(Some(tr("Close")));
+    banner_box.append(&banner_close);
+    // the other banners there at the same time, under the first (one never hides another)
+    let banner_more = vbox(0);
+    let banner_col = vbox(0);
+    banner_col.append(&banner_box);
+    banner_col.append(&banner_more);
+    let banner = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideDown).transition_duration(200).child(&banner_col).build();
 
     // ---- scenes column (240 px): the collection's scenes; the collection is the profile (its presets)
     let side = vbox(4);
@@ -1333,12 +1394,21 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         );
         iso.set_valign(gtk::Align::Center);
         iso.set_margin_start(12);
-        ch.append(&iso);
-        mixer_extras.push(iso.upcast());
+        // (its box leaves narrower windows; the button inside shows only with Kalango Audio installed)
+        let iso_box = hbox(0);
+        iso_box.append(&iso);
+        ch.append(&iso_box);
+        mixer_extras.push(iso_box.upcast());
         mixer_body.append(&ch);
         channel_meters.push((meter, db));
     }
     let mute_now: [gtk::ToggleButton; 2] = [mute_now[0].clone(), mute_now[1].clone()];
+    // without Kalango Audio: why there is no "Isolate voice"
+    let no_audio_app = crate::audio::without_audio_app_note(tr(
+        "Isolating the voice is done in Kalango Audio, which is not installed (on KalangoOS: Central de Apps).",
+    ));
+    no_audio_app.set_margin_top(6);
+    mixer_body.append(&no_audio_app);
     // "Show levels" while the person has not allowed the meters to read the sounds
     let levels_place = hbox(0);
     levels_place.set_margin_top(4);
@@ -1417,7 +1487,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let folder_btn = gtk::Button::builder().label(tr("Choose folder…")).css_classes(["studio-btn"]).halign(gtk::Align::Start).build();
     health_body.append(&folder_btn);
     let file_label = label("", &["t11", "muted"]);
-    file_label.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+    // (a scene that cannot be recorded says why here: whole, on as many lines as it takes)
+    file_label.set_wrap(true);
+    file_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     file_label.set_max_width_chars(1);
     health_body.append(&file_label);
 
@@ -1455,27 +1527,39 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     center.append(&row2);
     // below 1280 px the scenes column becomes a strip above the rows (the same scenes, the same shortcuts)
     let narrow_slot = vbox(0);
-    let scene_strip = hbox(6);
+    let scene_strip = hbox(8);
     scene_strip.add_css_class("scene-strip");
     scene_strip.set_visible(false);
-    for (p, b) in &profile_btns {
-        let s = gtk::Button::builder().label(tr(p.title())).css_classes(["approve-opt"]).build();
-        let sync = {
-            let s = s.clone();
-            move |b: &gtk::ToggleButton| {
-                if b.is_active() {
-                    s.add_css_class("on");
-                } else {
-                    s.remove_css_class("on");
-                }
-            }
-        };
-        sync(b);
-        b.connect_toggled(sync);
-        let b = b.clone();
-        s.connect_clicked(move |_| b.set_active(true));
-        scene_strip.append(&s);
+    // the scenes' chips (the app draws them: the one on the air, the next), scrolled when they do not fit
+    let scene_chips = hbox(6);
+    let chips_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .hexpand(true)
+        .child(&scene_chips)
+        .build();
+    scene_strip.append(&chips_scroll);
+    // "⋮": what the column has besides its scenes
+    let strip_more = gtk::MenuButton::builder().child(&icon("dots", 14, &["text2"])).css_classes(["studio-btn", "square32"]).build();
+    strip_more.set_tooltip_text(Some(tr("More")));
+    strip_more.set_valign(gtk::Align::Center);
+    let more_pop = gtk::Popover::new();
+    more_pop.add_css_class("app-menu");
+    let more_box = vbox(0);
+    let strip_new = gtk::Button::builder().label(tr("New scene")).css_classes(["flat", "app-menu-item"]).build();
+    let strip_edit = gtk::Button::builder().label(tr("Scene editor")).css_classes(["flat", "app-menu-item"]).build();
+    more_box.append(&strip_new);
+    more_box.append(&strip_edit);
+    more_pop.set_child(Some(&more_box));
+    strip_more.set_popover(Some(&more_pop));
+    {
+        let (add, pop) = (add_scene.clone(), more_pop.clone());
+        strip_new.connect_clicked(move |_| {
+            pop.popdown();
+            add.emit_clicked();
+        });
     }
+    scene_strip.append(&strip_more);
     narrow_slot.append(&scene_strip);
     let main_column = vbox(0);
     main_column.set_vexpand(true);
@@ -1616,8 +1700,11 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     studio.append(&divider_h());
     studio.append(&banner);
     studio.append(&studio_body);
-    stack.add_named(&studio, Some(Section::Studio.key()));
-    let out_folder = std::rc::Rc::new(std::cell::RefCell::new(crate::app::default_folder()));
+    // like every page: narrower or shorter than the Studio at its smallest, the window scrolls it (never held wide)
+    stack.add_named(&page_scroll(&studio), Some(Section::Studio.key()));
+    // the folder chosen before, while it can still be used; else the person's videos
+    let start_folder = crate::settings::prefs().folder.filter(|d| crate::app::check_folder(d).is_ok()).unwrap_or_else(crate::app::default_folder);
+    let out_folder = std::rc::Rc::new(std::cell::RefCell::new(start_folder));
     // what the obs-websocket server asks of the studio (the app answers it)
     let (obs_ask_tx, obs_ask_rx) = async_channel::unbounded::<crate::obsws::Ask>();
     // what a paired phone asks of the studio (the app answers it)
@@ -1674,7 +1761,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             stack.add_named(&page_scroll(&page), Some(s.key()));
         } else if s == Section::Audio {
             stack.add_named(
-                &page_scroll(&crate::audio::page(desktop_switch.clone(), mic_switch.clone(), iso_check.clone(), audio_now.clone())),
+                &page_scroll(&crate::audio::page(desktop_switch.clone(), mic_switch.clone(), iso_check.clone(), audio_now.clone(), mute_now.clone())),
                 Some(s.key()),
             );
         } else if s == Section::Performance {
@@ -1700,8 +1787,30 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     };
     let go = std::rc::Rc::new(go);
     {
+        let navs = navs.clone();
+        stack.connect_visible_child_name_notify(move |st| {
+            let shown = st.visible_child_name();
+            for (n, b, m) in &navs {
+                let on = shown.as_deref() == Some(n.key());
+                m.set_visible(on);
+                if on {
+                    b.add_css_class("selected");
+                } else {
+                    b.remove_css_class("selected");
+                }
+            }
+        });
+    }
+    {
         let go = go.clone();
         open_audio.connect_clicked(move |_| go(Section::Audio));
+    }
+    {
+        let (go, pop) = (go.clone(), more_pop.clone());
+        strip_edit.connect_clicked(move |_| {
+            pop.popdown();
+            go(Section::SceneEditor);
+        });
     }
     for b in [&open_director, &director_tab_open] {
         let go = go.clone();
@@ -1771,6 +1880,45 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     );
     menu_popover(&menu, &window, go.clone(), out_folder.clone());
     crate::ask::attach(&window, &search, &entry, go.clone());
+    // the window opens with the focus nowhere: GTK gives it to the first box that takes it, the search, where the
+    // arrows and Space would type (Ctrl+K or a click put it there); with the focus nowhere, an arrow starts at Record
+    // (GTK's own walk from nowhere lands in the search too)
+    {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (record_btn, w) = (record_btn.clone(), window.downgrade());
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let arrow = matches!(key, gdk::Key::Up | gdk::Key::Down | gdk::Key::Left | gdk::Key::Right);
+            let Some(w) = w.upgrade() else { return glib::Propagation::Proceed };
+            let nowhere = gtk::prelude::RootExt::focus(&w).is_none();
+            let plain = !state.intersects(
+                gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK,
+            );
+            if arrow && nowhere && plain && record_btn.is_mapped() && record_btn.grab_focus() {
+                // (shown where it is, as any walk with the keys)
+                w.set_focus_visible(true);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
+    }
+    {
+        // (GTK's pick is the first widget that takes the focus: a rail button, from which an arrow walks into the
+        // search; the first use keeps its own, its cards)
+        let (stack, first) = (stack.clone(), std::rc::Rc::new(std::cell::Cell::new(true)));
+        window.connect_map(move |w| {
+            if !first.replace(false) {
+                return;
+            }
+            let (w, stack) = (w.clone(), stack.clone());
+            glib::idle_add_local_once(move || {
+                if stack.visible_child_name().as_deref() != Some("first-use") {
+                    gtk::prelude::RootExt::set_focus(&w, None::<&gtk::Widget>);
+                }
+            });
+        });
+    }
     if crate::first_use::needed() {
         stack.set_visible_child_name("first-use");
     } else {
@@ -1787,6 +1935,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     root.append(&content);
     // how the "Add source" dialog asks the service which programs play sound (the App sets it: it holds the service)
     let list_apps: crate::add_source::ListApps = std::rc::Rc::default();
+    let service_down: std::rc::Rc<std::cell::RefCell<Option<String>>> = std::rc::Rc::default();
     // the scrim that dims the window while one of its dialogs is open (the design's "Escurecer")
     let over = gtk::Overlay::new();
     over.set_child(Some(&root));
@@ -1813,6 +1962,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 std::rc::Rc::new(move || go(Section::SceneEditor))
             },
             list_apps: list_apps.clone(),
+            service_down: service_down.clone(),
         });
         add.connect_clicked(move |_| crate::add_source::open(&targets));
     }
@@ -1820,6 +1970,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     Widgets {
         app_sounds_box,
         list_apps: list_apps.clone(),
+        service_down,
         window,
         dot,
         state_label,
@@ -1833,9 +1984,14 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         banner_label,
         banner_dismiss,
         banner_relink,
+        banner_open,
+        banner_settings,
+        banner_close,
+        banner_more,
         banner_icons: [banner_icon, banner_done],
         profile_btns,
         scene_list,
+        scene_chips,
         add_scene: add_scene.clone(),
         collection_dd,
         transition_dd,
@@ -1924,7 +2080,7 @@ button.app-menu-item:hover { background: @k_surface2; }
 .live-block .rec-state { color: @k_dim; }
 button.record { min-height: 28px; padding: 0 10px; border-radius: 4px; background: @k_control; color: @k_text; border: none; box-shadow: none; font-size: 12px; font-weight: 600; }
 button.record.stop { color: @k_red; }
-button.studio-btn { min-height: 26px; padding: 0 12px 0 10px; border-radius: 4px; background: @k_control2; color: @k_text; border: 1px solid @k_border; box-shadow: none; }
+button.studio-btn { min-height: 26px; padding: 0 12px 0 10px; border-radius: 4px; background: @k_control2; color: @k_text; border: 1px solid @k_border; box-shadow: none; font-size: 12px; font-weight: 500; }
 button.studio-btn:disabled { color: @k_dim; }
 button.studio-btn.square36 { min-width: 34px; min-height: 34px; padding: 0; }
 button.studio-btn.ghost { background: transparent; border-color: transparent; }
@@ -1952,6 +2108,12 @@ switch.toggle30 slider { min-width: 13px; min-height: 14px; margin: 2px 1px; bor
 button.scene { padding: 8px 10px; border-radius: 6px; background: transparent; border: none; box-shadow: none; color: @k_text; }
 button.scene:hover { background: @k_control2; }
 button.scene:checked { background: alpha(@k_red, 0.12); box-shadow: inset 3px 0 0 @k_red; }
+.scene-strip { margin: 8px 16px 0 16px; }
+button.scene-chip { min-height: 30px; padding: 0 10px; border-radius: 4px; background: @k_surface; border: 1px solid @k_border; box-shadow: none; color: @k_text; font-size: 12px; }
+button.scene-chip:hover { background: @k_control2; }
+button.scene-chip.next { border-color: @k_accent; }
+button.scene-chip.air { border-color: @k_red; }
+button.scene-chip .air-dot { color: @k_red; }
 .scene-thumb { border-radius: 4px; border: 1px solid @k_border; background: @k_panel; }
 .studio-field { min-height: 28px; padding: 0 10px; margin: 0 8px 0 8px; border-radius: 4px; background: @k_field; border: 1px solid @k_border; }
 .studio-center { padding: 13px 16px 16px 16px; }
@@ -2000,6 +2162,8 @@ button.approve-opt.on { background: @k_raised; color: @k_text; }
 .banner.done { border-color: @k_teal; }
 .banner.done .banner-icon { color: @k_teal; }
 .banner .banner-icon { color: @k_gold; }
+.banner + .banner, .banner-more .banner { margin-top: 6px; }
+button.banner-close { min-width: 24px; min-height: 24px; padding: 0; }
 .banner.error .banner-icon { color: @k_coral; }
 .banner.done .banner-icon { color: @k_teal; }
 button.banner-ok { min-height: 24px; padding: 0 12px; border-radius: 4px; background: transparent; border: none; box-shadow: none; color: @k_text2; font-size: 11px; font-weight: 500; }
@@ -2015,6 +2179,41 @@ list.sources row:selected { background: @k_control2; }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`a_page_never_widens_the_window_now`] on every run of the tests, on a private display.
+    #[test]
+    fn a_page_never_widens_the_window() {
+        crate::on_private_display("studio::tests::a_page_never_widens_the_window_now");
+    }
+
+    /// A page wider than the window scrolls in it: what the window asks for is not the page's width (it would grow
+    /// the window, and a window never shrinks back).
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn a_page_never_widens_the_window_now() {
+        crate::on_gtk(|| {
+            let page = vbox(0);
+            page.set_size_request(1800, 900);
+            let scroll = page_scroll(&page);
+            let (min_w, _, _, _) = scroll.measure(gtk::Orientation::Horizontal, -1);
+            let (min_h, _, _, _) = scroll.measure(gtk::Orientation::Vertical, -1);
+            assert!(min_w < 100 && min_h < 100, "{min_w}×{min_h}");
+        });
+    }
+
+    /// The Broadcast block says "On air" only once a destination is on the air: connecting, or every one
+    /// reconnecting, is said as it is.
+    #[test]
+    fn the_broadcast_block_is_on_air_only_with_a_destination_on_the_air() {
+        let of = |states: &[&str]| {
+            live_badge_text(&serde_json::json!({"live": states.iter().map(|s| serde_json::json!({"state": s})).collect::<Vec<_>>()}))
+        };
+        assert_eq!(of(&["reconnecting"]), tr("Reconnecting…"));
+        assert_eq!(of(&["connecting"]), tr("Connecting…"));
+        assert_eq!(of(&["reconnecting", "live"]), tr("On air"));
+        assert_eq!(of(&["connecting", "reconnecting"]), tr("Reconnecting…"));
+        assert_eq!(of(&[]), tr("Off"));
+    }
 
     /// The narrow window as the design draws it (960 px): scenes as a strip, "Programa | Prévia" tabs with the
     /// transitions under them, Mixer/Fontes/Saúde/Diretor IA tabs, no service badge in the bar; the wide one keeps the

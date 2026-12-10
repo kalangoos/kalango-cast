@@ -227,6 +227,8 @@ struct Chooser {
     act: gtk::Button,
     /// The file there already, which "Replace" was offered for.
     replacing: RefCell<Option<PathBuf>>,
+    /// Whether what was chosen can be used (why not: said here, and the dialog stays).
+    check: Option<Check>,
     done: RefCell<Option<Done>>,
     /// The end of the name that names its kind, kept whatever is typed before it (saving).
     suffix: String,
@@ -234,6 +236,8 @@ struct Chooser {
 
 /// What is done with the path chosen.
 type Done = Box<dyn FnOnce(PathBuf)>;
+/// Whether a path chosen can be used, and why not.
+type Check = Box<dyn Fn(&Path) -> Result<(), String>>;
 
 impl Chooser {
     fn entry(&self) -> Option<Entry> {
@@ -371,6 +375,10 @@ impl Chooser {
     }
 
     fn finish(&self, path: PathBuf) {
+        if let Some(Err(why)) = self.check.as_ref().map(|c| c(&path)) {
+            self.note.set_label(&why);
+            return;
+        }
         let Some(done) = self.done.borrow_mut().take() else { return };
         keep_last_folder(if self.pick == Pick::Folder { Some(path.clone()) } else { path.parent().map(Path::to_path_buf) });
         if let Some(w) = self.window.upgrade() {
@@ -424,6 +432,20 @@ fn rows(file_icon: &'static str) -> gtk::SignalListItemFactory {
 
 /// Asks the person over `parent`; `done` gets what they chose (it is not called when they chose nothing).
 pub fn choose(parent: Option<&gtk::Window>, ask: Ask, done: impl FnOnce(PathBuf) + 'static) {
+    choose_with(parent, ask, None, done);
+}
+
+/// As [`choose`], only what `check` accepts: anything else is refused in the dialog, with why (it stays open).
+pub fn choose_checked(
+    parent: Option<&gtk::Window>,
+    ask: Ask,
+    check: impl Fn(&Path) -> Result<(), String> + 'static,
+    done: impl FnOnce(PathBuf) + 'static,
+) {
+    choose_with(parent, ask, Some(Box::new(check)), done);
+}
+
+fn choose_with(parent: Option<&gtk::Window>, ask: Ask, check: Option<Check>, done: impl FnOnce(PathBuf) + 'static) {
     let w = dialogs::window(parent, &ask.title, 820, 560);
     let root = vbox(0);
     root.append(&dialogs::header(&ask.title, Some(&dialogs::close_button(&w))));
@@ -520,6 +542,7 @@ pub fn choose(parent: Option<&gtk::Window>, ask: Ask, done: impl FnOnce(PathBuf)
         note,
         act: act.clone(),
         replacing: RefCell::default(),
+        check,
         done: RefCell::new(Some(Box::new(done))),
     });
     use glib::UserDirectory as Dir;
@@ -707,6 +730,67 @@ mod tests {
         assert_eq!(with_suffix("Exp.KALCAST.TOML", s), "Exp.KALCAST.TOML");
         assert_eq!(with_suffix("notas.txt", s), "notas.txt.kalcast.toml");
         assert_eq!(with_suffix("qualquer", ""), "qualquer");
+    }
+
+    /// [`a_folder_refused_is_said_in_the_dialog_now`] on every run of the tests, on a private display.
+    #[test]
+    fn a_folder_refused_is_said_in_the_dialog() {
+        crate::on_private_display("files::tests::a_folder_refused_is_said_in_the_dialog_now");
+    }
+
+    /// A folder the check refuses ("/": not the person's) is refused in the dialog, with why, and the dialog stays; one
+    /// it takes is chosen.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn a_folder_refused_is_said_in_the_dialog_now() {
+        crate::on_gtk(|| {
+            let settle = || {
+                let ctx = glib::MainContext::default();
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(300);
+                while std::time::Instant::now() < end {
+                    ctx.iteration(false);
+                }
+            };
+            let all = |w: &gtk::Widget| {
+                let mut out = vec![w.clone()];
+                let mut i = 0;
+                while i < out.len() {
+                    let mut c = out[i].first_child();
+                    while let Some(x) = c {
+                        c = x.next_sibling();
+                        out.push(x);
+                    }
+                    i += 1;
+                }
+                out
+            };
+            for (start, good) in [(PathBuf::from("/"), false), (scratch("checked"), true)] {
+                let got: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+                let g = got.clone();
+                let ask = Ask { title: "t".into(), pick: Pick::Folder, kind: None, folder: Some(start.clone()) };
+                choose_checked(None, ask, crate::app::check_folder, move |p| *g.borrow_mut() = Some(p));
+                settle();
+                let w = gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                    .find(|w| w.is_visible())
+                    .expect("the dialog");
+                let widgets = all(w.upcast_ref());
+                let act = widgets.iter().find_map(|x| x.clone().downcast::<gtk::Button>().ok().filter(|b| b.has_css_class("first-primary")));
+                act.expect("its button").emit_clicked();
+                settle();
+                if good {
+                    assert_eq!(got.borrow().as_deref(), Some(start.as_path()));
+                    assert!(!w.is_visible(), "chosen: the dialog closes");
+                } else {
+                    assert!(got.borrow().is_none(), "\"/\" is not taken");
+                    let note = widgets.iter().find(|x| x.widget_name() == "files-note").cloned().and_downcast::<gtk::Label>().unwrap().label();
+                    assert_eq!(Err(note.to_string()), crate::app::check_folder(&start), "why, in the dialog");
+                    assert!(w.is_visible(), "refused: the dialog stays");
+                    w.destroy();
+                }
+            }
+        });
     }
 
     fn scratch(name: &str) -> PathBuf {

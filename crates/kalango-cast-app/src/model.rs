@@ -287,10 +287,13 @@ pub enum Profile {
     Gamer,
     Work,
     Podcast,
+    /// Starts empty: the frame rate and the bitrate are the person's (Settings), the sounds what the person last left on
+    /// the Studio's switches with it.
+    Custom,
 }
 
 impl Profile {
-    pub const ALL: [Profile; 3] = [Profile::Gamer, Profile::Work, Profile::Podcast];
+    pub const ALL: [Profile; 4] = [Profile::Gamer, Profile::Work, Profile::Podcast, Profile::Custom];
 
     /// The English source string (translate with `tr` when shown).
     pub fn title(self) -> &'static str {
@@ -298,6 +301,7 @@ impl Profile {
             Profile::Gamer => n_("Gamer"),
             Profile::Work => n_("Work"),
             Profile::Podcast => n_("Podcast"),
+            Profile::Custom => n_("Custom"),
         }
     }
 
@@ -306,6 +310,9 @@ impl Profile {
             Profile::Gamer => n_("Smooth motion for games: 60 fps, high bitrate, computer sound and voice chat."),
             Profile::Work => n_("Lessons and presentations: 30 fps, lighter file, computer sound and microphone."),
             Profile::Podcast => n_("Voice first: 30 fps, small file, microphone only."),
+            Profile::Custom => {
+                n_("Starts empty: you set everything. The frame rate and the bitrate are in Settings; the sound is what you leave on the Studio.")
+            }
         }
     }
 
@@ -316,6 +323,10 @@ impl Profile {
             Profile::Work => Preset { fps: 30, bitrate_kbps: 6_000, desktop_audio: true, mic: true, cursor: true, iso_audio: false, replay: false },
             Profile::Podcast => {
                 Preset { fps: 30, bitrate_kbps: 3_000, desktop_audio: false, mic: true, cursor: true, iso_audio: false, replay: false }
+            }
+            Profile::Custom => {
+                let c = crate::settings::custom_profile();
+                Preset { fps: c.fps, bitrate_kbps: c.kbps, desktop_audio: c.desktop_audio, mic: c.mic, cursor: true, iso_audio: false, replay: false }
             }
         }
     }
@@ -656,6 +667,9 @@ pub enum Msg {
     },
     /// The banner's button: "Entendi" for an error, "Parar o serviço" for a service that stopped answering long ago.
     BannerAction(Instant),
+    /// A banner's "×": the notice, or the last "Saved", is put away.
+    CloseNotice,
+    CloseSaved,
     /// The service is there (it took the connection) but did not answer in time, at that moment: nothing is taken for
     /// stopped.
     ServiceSilent {
@@ -783,6 +797,8 @@ pub struct Model {
     /// The last recording's "Saved …": a result that went well, shown as done (never as attention), until the next start
     /// or a notice.
     pub saved: Option<String>,
+    /// The file that "Saved" speaks of (shown in the person's file manager from the banner).
+    pub saved_path: Option<String>,
     /// What the service itself says it is recording (on the connection checked to be it): the indicator follows it,
     /// whatever any other reply said.
     pub service_recording: Option<(String, Instant)>,
@@ -952,6 +968,7 @@ impl Default for Model {
             grants_note: None,
             grants_version: 0,
             saved: None,
+            saved_path: None,
             service_recording: None,
             finishing: Vec::new(),
             finishing_own: Vec::new(),
@@ -1302,6 +1319,12 @@ impl Model {
         self.notice.is_some() && self.notice == self.done_text
     }
 
+    /// The last "Saved" (`text`) and its file, or none.
+    fn set_saved(&mut self, text: Option<String>, path: Option<&str>) {
+        self.saved_path = text.as_ref().and(path).filter(|p| !p.is_empty()).map(str::to_string);
+        self.saved = text;
+    }
+
     /// Says `text`, something that went well.
     fn done(&mut self, text: String) {
         self.done_text = Some(text.clone());
@@ -1461,7 +1484,7 @@ impl Model {
         }
         self.phase = Phase::Starting;
         self.notice = None;
-        self.saved = None;
+        self.set_saved(None, None);
         self.own_request = None;
         vec![if by_hand { Effect::StartRecordingByHand } else { Effect::StartRecording }]
     }
@@ -1511,7 +1534,7 @@ impl Model {
             Ok(_) => {
                 let text = trf("Saved: {path}", &[("path", shown)]);
                 self.clip_note = Some(text.clone());
-                self.saved = Some(text);
+                self.set_saved(Some(text), Some(path));
             }
             Err(why) => {
                 let text = trf("Not saved: {why}", &[("why", trf("{path}: {why}", &[("path", shown), ("why", why)]))]);
@@ -2155,6 +2178,8 @@ impl Model {
                     self.notice = Some(text);
                 }
             }
+            Msg::CloseNotice => self.notice = None,
+            Msg::CloseSaved => self.set_saved(None, None),
             Msg::BannerAction(now) => {
                 if self.offers_kill(now) {
                     self.stopping_service = true;
@@ -2185,12 +2210,13 @@ impl Model {
                     match problem {
                         Some(p) => {
                             self.notice = Some(cast_core::text::escape_unsafe(&p));
-                            self.saved = None;
+                            self.set_saved(None, None);
                         }
                         None => {
                             self.notice = None;
                             let own = !path.is_empty() && path == self.stats.path;
-                            self.saved = Some(trf("Saved {path} ({time})", &[("path", path.clone()), ("time", format_timer(duration_s as u64))]));
+                            let text = trf("Saved {path} ({time})", &[("path", path.clone()), ("time", format_timer(duration_s as u64))]);
+                            self.set_saved(Some(text), Some(&path));
                             if own {
                                 return vec![Effect::RecordingSaved(path)];
                             }
@@ -2209,7 +2235,7 @@ impl Model {
                 if matches!(self.phase, Phase::Stopping | Phase::Recording) {
                     self.phase = Phase::Idle;
                     self.started_at = None;
-                    self.saved = None;
+                    self.set_saved(None, None);
                     self.notice = Some(trf(
                         "Finishing {path} on disk: the disk has not confirmed it yet. You can record again; you will be told when it is done.",
                         &[("path", cast_core::text::escape_unsafe(&path))],
@@ -2301,7 +2327,7 @@ impl Model {
                 // one of ours being finished on disk failed in the end: said, whatever runs now (a new recording goes on)
                 self.finishing.retain(|p| *p != path);
                 self.finishing_own.retain(|p| *p != path);
-                self.saved = None;
+                self.set_saved(None, None);
                 self.notice = Some(trf("Recording failed ({path}): {error}", &[("path", path), ("error", error)]));
             }
             Msg::RecordingFailed { path, error } => {
@@ -2319,7 +2345,8 @@ impl Model {
                     self.notice = None;
                 }
                 let time = format_timer(duration_s.unwrap_or(0.0) as u64);
-                self.saved = Some(trf("Saved {path} ({time})", &[("path", path.clone()), ("time", time)]));
+                let text = trf("Saved {path} ({time})", &[("path", path.clone()), ("time", time)]);
+                self.set_saved(Some(text), Some(&path));
                 if self.finishing_own.contains(&path) {
                     self.finishing_own.retain(|p| *p != path);
                     return vec![Effect::RecordingSaved(path)];
@@ -2435,6 +2462,22 @@ mod tests {
         assert!(replaying().has_replay());
         assert_eq!(replaying().update(Msg::ClipAsked), vec![Effect::SaveReplay]);
     }
+
+    /// "Saved" knows its file (the banner shows it in the folder); each banner's "×" puts its own away, not the other's.
+    #[test]
+    fn a_banner_closes_alone_and_saved_knows_its_file() {
+        let mut m = replaying();
+        m.update(Msg::ClipAsked);
+        m.update(Msg::ClipAnswered(Ok(crate::iso::Clip { id: None, path: "/v/a.mp4".into(), finishing: false, duration_s: None })));
+        assert_eq!(m.saved_path.as_deref(), Some("/v/a.mp4"));
+        m.notice = Some("Pânico: …".into());
+        m.update(Msg::CloseNotice);
+        assert_eq!(m.notice, None);
+        assert!(m.saved.is_some(), "the other banner stays");
+        m.update(Msg::CloseSaved);
+        assert_eq!((m.saved.clone(), m.saved_path.clone()), (None, None));
+    }
+
     /// A clip is said as the service says it (round 36: "Saved" was shown of a clip the service said was not saved,
     /// judged by its file): one asked at a time (the button and F9 are one flow); done in the answer; being finished
     /// until its event or its status says how it ended (which may come before the answer); the card and the banner

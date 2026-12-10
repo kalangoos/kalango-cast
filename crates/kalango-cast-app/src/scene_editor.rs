@@ -32,6 +32,10 @@ use cast_core::Format;
 const STAGE: (f64, f64) = (758.0, 426.0);
 const VERTICAL: (i32, i32) = (239, 426);
 const SQUARE: i32 = 258;
+/// From this window width the header's tools stand beside its title (below, under it).
+const HEAD_SIDE_BY_SIDE: i32 = 1120;
+/// From this window width the 9:16 panel stands beside the 16:9 stage (below, under it).
+const FORMATS_SIDE_BY_SIDE: i32 = 1140;
 /// Snapping: within this many stage px of a guide; the safe margin, canvas px.
 const SNAP_PX: f64 = 8.0;
 const MARGIN: f64 = 24.0;
@@ -605,6 +609,8 @@ pub struct Editor {
     rows_key: RefCell<Option<RowsKey>>,
     /// The collections as they were before each change (Desfazer).
     undo: RefCell<Vec<(Profile, Collection)>>,
+    /// The collections undone, the last first out (Refazer); a new change drops this profile's.
+    redo: RefCell<Vec<(Profile, Collection)>>,
     /// The last change's gesture (a slider, a field's steps, the arrows), on which layer, and when: the changes of one
     /// gesture are one undo step.
     gesture: Cell<Option<GestureStep>>,
@@ -621,6 +627,8 @@ pub struct Editor {
     shown: Cell<Option<(Profile, usize, Target)>>,
     /// The fields are rewritten at the next refresh whatever they show (the collection was replaced: an undo).
     force_fields: Cell<bool>,
+    /// The app gave its context once (the first one shows the scene on the air).
+    has_context: Cell<bool>,
     w: Widgets,
 }
 
@@ -629,8 +637,11 @@ struct Widgets {
     subtitle: gtk::Label,
     scene_menu: gtk::MenuButton,
     undo: gtk::Button,
+    redo: gtk::Button,
     layers: gtk::Box,
     add_menu: gtk::MenuButton,
+    /// Under the layers: how to reorder them, or why no layer can be added (a recording runs, the scene is full).
+    layers_note: gtk::Label,
     stage: gtk::DrawingArea,
     picture: gtk::Picture,
     preview_btn: gtk::Button,
@@ -884,9 +895,13 @@ impl Editor {
         }
         let now = std::time::Instant::now();
         let step = gesture.map(|g| (g, self.profile.get(), self.scene.get(), (self.layer.get(), self.group.get()), self.format.get(), now));
+        let p = self.profile.get();
+        self.safe_scene_follows(&before);
         if !continues(self.gesture.replace(step), step) {
             self.push_undo(before);
         }
+        // a new change: what was undone cannot be redone any more
+        self.redo.borrow_mut().retain(|(q, _)| *q != p);
         self.keep();
     }
 
@@ -918,19 +933,37 @@ impl Editor {
         });
     }
 
-    /// Back to the collection before the last change of this profile's.
+    /// Back to the collection before the last change of this profile's (it can be redone).
     fn undo(self: &Rc<Self>) {
+        self.step_back(true);
+    }
+
+    /// The last change undone, done again (Ctrl+Shift+Z, Ctrl+Y).
+    fn redo(self: &Rc<Self>) {
+        self.step_back(false);
+    }
+
+    /// Undoes (`undo`) or redoes the last step of this profile's: the collection now goes to the other list.
+    fn step_back(self: &Rc<Self>, undo: bool) {
         if !self.editable.get() {
             return;
         }
         let p = self.profile.get();
+        let (from, to) = if undo { (&self.undo, &self.redo) } else { (&self.redo, &self.undo) };
         let last = {
-            let mut u = self.undo.borrow_mut();
+            let mut u = from.borrow_mut();
             let i = u.iter().rposition(|(q, _)| *q == p);
             i.map(|i| u.remove(i).1)
         };
         if let Some(c) = last {
-            self.with(|now| *now = c);
+            let now = self.with(|now| std::mem::replace(now, c));
+            self.safe_scene_follows(&now);
+            let mut t = to.borrow_mut();
+            t.push((p, now));
+            if t.len() > UNDO_MAX {
+                t.remove(0);
+            }
+            drop(t);
             self.force_fields.set(true);
             self.gesture.set(None);
             self.keep();
@@ -975,10 +1008,10 @@ impl Editor {
 
     /// The app's context: the profile (its collection), the sources on offer, and whether scenes may change now.
     pub fn set_context(self: &Rc<Self>, profile: Profile, sources: &SourceList, editable: bool) {
-        if self.profile.get() == profile && *self.sources.borrow() == *sources && self.editable.get() == editable {
+        if self.profile.get() == profile && *self.sources.borrow() == *sources && self.editable.get() == editable && self.has_context.get() {
             return;
         }
-        if self.profile.get() != profile {
+        if self.profile.get() != profile || !self.has_context.replace(true) {
             self.flush_fields();
             self.scene.set(self.scenes.borrow_mut().collection(profile, || None).selected);
             self.layer.set(None);
@@ -1189,6 +1222,8 @@ impl Editor {
         w.scene_menu.set_menu_model(Some(&menu));
         let has_undo = self.undo.borrow().iter().any(|(p, _)| *p == self.profile.get());
         w.undo.set_sensitive(editable && has_undo);
+        let has_redo = self.redo.borrow().iter().any(|(p, _)| *p == self.profile.get());
+        w.redo.set_sensitive(editable && has_redo);
         // the layers, top to bottom, each group's row over its layers (rebuilt only when they changed)
         let scene = scene.unwrap_or_default();
         let layers = scene.layers.clone();
@@ -1263,7 +1298,14 @@ impl Editor {
         all.append_section(None, &cams);
         all.append_section(None, &others);
         w.add_menu.set_menu_model(Some(&all));
-        w.add_menu.set_sensitive(editable && layers.len() < MAX_LAYERS);
+        // no "+" that cannot add: the column says why instead
+        let no_room = if !editable {
+            Some(tr("The scenes do not change while recording: add it when the recording ends.").to_string())
+        } else {
+            (layers.len() >= MAX_LAYERS).then(|| trf("A scene holds at most {n} layers", &[("n", MAX_LAYERS.to_string())]))
+        };
+        w.add_menu.set_visible(no_room.is_none());
+        w.layers_note.set_label(no_room.as_deref().unwrap_or(tr("Drag to reorder · Ctrl ↑/↓ moves a layer")));
         // the inspector: the layer picked, or the group's box (its other sections are a layer's)
         let picked = self.layer.get().and_then(|i| layers.get(i).cloned());
         let group = self.group.get().and_then(|g| scene.group(g).cloned());
@@ -1340,6 +1382,18 @@ impl Editor {
                     }
                 }
             },
+        }
+        if let Some(b) = w.anchor.parent().and_downcast::<gtk::Stack>() {
+            b.set_visible_child_name(if picked.is_some() || group.is_some() { "anchor" } else { "none" });
+        }
+        // a layer's mask: none shown for no layer or a group (never the one of the layer picked before)
+        if picked.is_none() {
+            w.masks[0].set_label(&trf("Rectangle {n} px", &[("n", "0".to_string())]));
+            w.masks[2].set_label(&trf("Gradient {arrow}", &[("arrow", arrow(90.0).to_string())]));
+            for m in &w.masks {
+                m.set_active(false);
+            }
+            w.feather.set_value(0.0);
         }
         self.fill_filters(picked.as_ref(), editable);
         w.preview_btn.set_visible(!self.live.get() && editable && !layers.is_empty());
@@ -1451,6 +1505,7 @@ impl Editor {
             if !me.picked().contains(&i) || g.current_button() == 1 {
                 me.pick(Some(i));
             }
+            me.w.stage.grab_focus();
             if g.current_button() == 3 && me.editable.get() {
                 let menu = gtk::gio::Menu::new();
                 let n = me.picked().len();
@@ -1466,8 +1521,12 @@ impl Editor {
                     _ => {}
                 }
                 menu.append(Some(tr("Rename…")), Some("ed.rename-layer"));
-                menu.append(Some(tr("Move up")), Some("ed.layer-up"));
-                menu.append(Some(tr("Move down")), Some("ed.layer-down"));
+                if me.can_step(true) {
+                    menu.append(Some(tr("Move up")), Some("ed.layer-up"));
+                }
+                if me.can_step(false) {
+                    menu.append(Some(tr("Move down")), Some("ed.layer-down"));
+                }
                 menu.append(Some(tr("Remove")), Some("ed.remove-layer"));
                 popup_at(&gtk::PopoverMenu::from_model(Some(&menu)), &r2, x, y);
             }
@@ -1538,6 +1597,7 @@ impl Editor {
         let r2 = row.clone();
         click.connect_pressed(move |g, n, x, y| {
             me.pick_group(Some(id));
+            me.w.stage.grab_focus();
             if n == 2 && g.current_button() == 1 {
                 let _ = me.w.layers.activate_action("ed.rename-group", None);
             }
@@ -1545,8 +1605,12 @@ impl Editor {
                 let menu = gtk::gio::Menu::new();
                 menu.append(Some(tr("Ungroup (Ctrl+Shift+G)")), Some("ed.ungroup"));
                 menu.append(Some(tr("Rename…")), Some("ed.rename-group"));
-                menu.append(Some(tr("Move up")), Some("ed.layer-up"));
-                menu.append(Some(tr("Move down")), Some("ed.layer-down"));
+                if me.can_step(true) {
+                    menu.append(Some(tr("Move up")), Some("ed.layer-up"));
+                }
+                if me.can_step(false) {
+                    menu.append(Some(tr("Move down")), Some("ed.layer-down"));
+                }
                 menu.append(Some(tr("Remove the group and its layers")), Some("ed.remove-layer"));
                 popup_at(&gtk::PopoverMenu::from_model(Some(&menu)), &r2, x, y);
             }
@@ -1579,8 +1643,8 @@ impl Editor {
         row.add_controller(target);
     }
 
-    /// Adds a layer showing `source` where its kind goes: a picture under everything filling the canvas (a
-    /// background), a name tag at the bottom left, the captions in a band across the bottom of each format, a camera in
+    /// Adds a layer showing `source` where its kind goes: a picture on top at its own size (fitted when larger than the
+    /// canvas), a name tag at the bottom left, the captions in a band across the bottom of each format, a camera in
     /// a corner; a screen or a window fills the canvas when it is the first, else a corner. Never inside a group.
     fn add_layer(self: &Rc<Self>, source: SceneSource) {
         self.add_layer_with(source, None);
@@ -1599,7 +1663,7 @@ impl Editor {
             let (tw, th) = crate::layer_images::TAG;
             let (cap_place, cap_places) = crate::scenes::caption_places();
             let (at, place, places) = match &source {
-                SceneSource::Picture { .. } => (0, Placement::Full.rect(), Default::default()),
+                SceneSource::Picture { file } => (s.layers.len(), picture_place(gtk::gdk_pixbuf::Pixbuf::file_info(file)), Default::default()),
                 SceneSource::NameTag { .. } => {
                     (s.layers.len(), Place { x: 48, y: (CANVAS.1 - 48 - th) as i32, width: tw, height: th }, Default::default())
                 }
@@ -1635,6 +1699,16 @@ impl Editor {
             let i = c.selected.min(c.scenes.len().saturating_sub(1));
             (i, c.scenes.get(i).map(|s| s.name.clone()).unwrap_or_default())
         })
+    }
+
+    /// Why no layer can go into the scene on the air now (None: one can): a recording runs, or the scene is full.
+    pub(crate) fn no_room_why(&self) -> Option<String> {
+        if !self.editable.get() {
+            return Some(tr("The scenes do not change while recording: add it when the recording ends.").to_string());
+        }
+        let (si, _) = self.scene_on_air();
+        let full = self.with(|c| c.scenes.get(si).is_some_and(|s| s.layers.len() >= MAX_LAYERS));
+        full.then(|| trf("A scene holds at most {n} layers", &[("n", MAX_LAYERS.to_string())]))
     }
 
     /// The editor shows the scene on the air, which a layer is about to be added to. Err: why it cannot be.
@@ -1786,6 +1860,51 @@ impl Editor {
             self.more.borrow_mut().clear();
             self.layer.set(Some(i));
         }
+    }
+
+    /// The panic key's safe scene, kept by its name, follows its scene renamed (the collection was `before`).
+    fn safe_scene_follows(&self, before: &Collection) {
+        let profile = self.profile.get();
+        let Some(safe) = crate::settings::prefs().safe_scene_of(profile).map(str::to_string) else { return };
+        let new = self.with(|after| renamed(&safe, before, after));
+        if let Some(new) = new {
+            let key = crate::scenes::profile_key(profile).to_string();
+            crate::settings::change(|p| {
+                p.safe_scene.insert(key, new);
+            });
+        }
+    }
+
+    /// Shows `pop` by the row of the layer `li` (by the inspector's name when it is not listed).
+    fn popup_by_layer(&self, pop: &impl IsA<gtk::Popover>, li: usize) {
+        match self.row_widget(&format!("l{li}")) {
+            Some(r) => popup_at(pop, &r, 120.0, 30.0),
+            None => popup_at(pop, &self.w.name, 40.0, 16.0),
+        }
+    }
+
+    /// Shows `pop` under the "+" (on the column's caption it floats on: a menu button would take its keys).
+    fn popup_by_add(&self, pop: &impl IsA<gtk::Popover>) {
+        match self.w.add_menu.parent() {
+            Some(c) => {
+                let x = f64::from(c.width()) - 14.0;
+                let y = f64::from(c.height());
+                popup_at(pop, &c, x, y);
+            }
+            None => popup_at(pop, &self.w.name, 40.0, 16.0),
+        }
+    }
+
+    /// Whether the picked layer, or group, can go one step up (`up`) or down the stack.
+    fn can_step(&self, up: bool) -> bool {
+        let mut s = self.scene_def();
+        let before = s.clone();
+        let moved = match (self.group.get(), self.layer.get()) {
+            (Some(g), _) => crate::groups::step_group(&mut s, g, up).is_some(),
+            (None, Some(i)) => crate::groups::step_layer(&mut s, i, up).is_some(),
+            _ => false,
+        };
+        moved && s != before
     }
 
     /// The row of the layers column named `name` ("l3": layer 3, "g2": group 2), when it is listed.
@@ -2318,11 +2437,22 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         r.append(&label(tr("Undo"), &["t12", "text2"]));
         gtk::Button::builder().child(&r).css_classes(["flat", "ed-undo"]).build()
     };
+    undo.set_tooltip_text(Some(tr("Undo (Ctrl+Z)")));
+    let redo = {
+        // the undo arrow turned the other way
+        let r = hbox(6);
+        r.append(&crate::ui::widgets::icon_at("undo", 14, -1.0, &["text2"]));
+        r.append(&label(tr("Redo"), &["t12", "text2"]));
+        gtk::Button::builder().child(&r).css_classes(["flat", "ed-undo"]).build()
+    };
+    redo.set_widget_name("ed-redo");
+    redo.set_tooltip_text(Some(tr("Redo (Ctrl+Shift+Z)")));
     let tools = hbox(8);
     tools.append(&formats);
     tools.append(&snap_box);
     tools.append(&zoom_chip);
     tools.append(&undo);
+    tools.append(&redo);
     let head = crate::planned::header(tr("Scene editor"), tr("What the scene shows and where · it records in 16:9"), &[tools.upcast()]);
     // the title (the first label of the header's titles) gets the scenes' menu next to it
     let titles = head.first_child().and_then(|t| t.downcast::<gtk::Box>().ok());
@@ -2336,6 +2466,18 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         row.append(&title);
         row.append(&scene_menu);
         t.prepend(&row);
+    }
+    // a narrow window: the tools under the title, so the header never holds the window wide
+    {
+        let head = head.downgrade();
+        crate::ui::widgets::on_window_width(move |w| {
+            let Some(head) = head.upgrade() else { return };
+            let stacked = w < HEAD_SIDE_BY_SIDE;
+            head.set_orientation(if stacked { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
+            let m = if stacked { 8 } else { 0 };
+            head.set_margin_top(m);
+            head.set_margin_bottom(m);
+        });
     }
     let root = page_root(head);
     let main = hbox(0);
@@ -2353,7 +2495,9 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     lc.set_xalign(0.0);
     ch.set_child(Some(&lc));
     let add_menu = gtk::MenuButton::builder().child(&icon("plus", 14, &["text2"])).css_classes(["flat", "ed-add"]).build();
-    add_menu.set_tooltip_text(Some(tr("Add a screen or a window")));
+    add_menu.set_tooltip_text(Some(tr("Add a layer")));
+    // the hint never covers the menu it opens
+    add_menu.connect_active_notify(|m| m.set_has_tooltip(!m.is_active()));
     add_menu.set_halign(gtk::Align::End);
     add_menu.set_valign(gtk::Align::Center);
     ch.add_overlay(&add_menu);
@@ -2432,6 +2576,8 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     };
     let (box_916, title_a, area_a, picture_a) = other(tr("9:16 · Vertical (Shorts, Reels)"), VERTICAL.0, VERTICAL.1);
     top.append(&box_916);
+    // the 9:16 panel under the stage where the window cannot hold both side by side
+    crate::ui::widgets::reflow(&top, FORMATS_SIDE_BY_SIDE, Vec::new());
     body.append(&top);
     let bottom = hbox(24);
     bottom.set_margin_top(24);
@@ -2557,7 +2703,14 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     let anchor = gtk::DropDown::from_strings(&anchors);
     anchor.add_css_class("studio-dd");
     anchor.set_size_request(150, 30);
-    transform_s.append(&grid2((tr("Rotation"), rotation.entry.clone().upcast()), (tr("Anchor"), anchor.clone().upcast()), 5));
+    // no layer picked: an empty field in its place (a list with nothing chosen would write a word of its own)
+    let anchor_box = gtk::Stack::new();
+    anchor_box.add_named(&anchor, Some("anchor"));
+    anchor_box.add_named(
+        &gtk::Entry::builder().css_classes(["ed-field"]).width_chars(1).max_width_chars(1).sensitive(false).can_target(false).build(),
+        Some("none"),
+    );
+    transform_s.append(&grid2((tr("Rotation"), rotation.entry.clone().upcast()), (tr("Anchor"), anchor_box.upcast()), 5));
     let cc = caps(tr("Crop"));
     cc.set_margin_top(14);
     crop_s.append(&cc);
@@ -2628,6 +2781,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         refresh_pending: Cell::new(false),
         rows_key: RefCell::new(None),
         undo: RefCell::new(Vec::new()),
+        redo: RefCell::new(Vec::new()),
         gesture: Cell::new(None),
         snap: Cell::new(true),
         guides: RefCell::new(Vec::new()),
@@ -2636,13 +2790,16 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         preview_asked: RefCell::new(None),
         shown: Cell::new(None),
         force_fields: Cell::new(false),
+        has_context: Cell::new(false),
         w: Widgets {
             title,
             subtitle,
             scene_menu,
             undo,
+            redo,
             layers,
             add_menu,
+            layers_note: note,
             stage,
             picture,
             preview_btn,
@@ -2749,14 +2906,14 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             pick_picture(window.as_ref(), move |path| {
                 // read now (off the window's thread: a large picture never freezes it), so a bad or too large file says so
                 // here and not when recording
-                e2.w.details.set_label(tr("Reading the picture…"));
+                e2.set_problem(Some(tr("Reading the picture…")));
                 let e3 = e2.clone();
                 crate::layer_images::prepare(path.clone(), move |r| match r {
                     Ok(_) => {
-                        e3.w.details.set_label("");
+                        e3.set_problem(None);
                         e3.add_layer(SceneSource::Picture { file: path.to_string_lossy().into_owned() });
                     }
-                    Err(why) => e3.w.details.set_label(&why),
+                    Err(why) => e3.set_problem(Some(&why)),
                 });
             });
         }),
@@ -2768,8 +2925,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         Box::new(move |_| {
             let e2 = e.clone();
             let pop = tag_popover(tr("Name"), tr("Subtitle"), "", "", move |t, s| e2.add_layer(SceneSource::NameTag { title: t, subtitle: s }));
-            let anchor = e.w.add_menu.clone();
-            popup_at(&pop, &anchor, 8.0, 16.0);
+            e.popup_by_add(&pop);
         }),
     );
     let e = ed.clone();
@@ -2801,8 +2957,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         Box::new(move |_| {
             let e2 = e.clone();
             let pop = colour_popover([0x1c, 0x1d, 0x24, 0xff], true, move |rgba, shape| e2.add_shape(rgba, shape));
-            let anchor = e.w.add_menu.clone();
-            popup_at(&pop, &anchor, 8.0, 16.0);
+            e.popup_by_add(&pop);
         }),
     );
     let e = ed.clone();
@@ -2814,8 +2969,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             let Some(SceneSource::Colour { rgba }) = e.layers().get(li).map(|l| l.source.clone()) else { return };
             let e2 = e.clone();
             let pop = colour_popover(rgba, false, move |rgba, _| e2.edit_layer(|l| l.source = SceneSource::Colour { rgba }));
-            let anchor = e.w.name.clone();
-            popup_at(&pop, &anchor, 40.0, 16.0);
+            e.popup_by_layer(&pop, li);
         }),
     );
     let e = ed.clone();
@@ -2829,8 +2983,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             let pop = tag_popover(tr("Name"), tr("Subtitle"), &title, &subtitle, move |t, s| {
                 e2.edit_layer(|l| l.source = SceneSource::NameTag { title: t, subtitle: s })
             });
-            let anchor = e.w.name.clone();
-            popup_at(&pop, &anchor, 40.0, 16.0);
+            e.popup_by_layer(&pop, li);
         }),
     );
     let e = ed.clone();
@@ -2922,10 +3075,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             let now = e.layers().get(li).map(|l| l.title()).unwrap_or_default();
             let e2 = e.clone();
             let pop = rename_popover(&now, move |t| e2.edit_layer(|l| l.name = Some(t)));
-            match e.row_widget(&format!("l{li}")) {
-                Some(r) => popup_at(&pop, &r, 120.0, 30.0),
-                None => popup_at(&pop, &e.w.name, 40.0, 16.0),
-            }
+            e.popup_by_layer(&pop, li);
         }),
     );
     let e = ed.clone();
@@ -3015,8 +3165,9 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         "caption-style",
         None,
         Box::new(move |_| {
-            let Some(SceneSource::Captions { style, size }) = e.layer.get().and_then(|i| e.layers().get(i).map(|l| l.source.clone())) else { return };
-            popup_at(&e.caption_style(style, size), &e.w.name, 40.0, 16.0);
+            let Some(li) = e.layer.get() else { return };
+            let Some(SceneSource::Captions { style, size }) = e.layers().get(li).map(|l| l.source.clone()) else { return };
+            e.popup_by_layer(&e.caption_style(style, size), li);
         }),
     );
     let e = ed.clone();
@@ -3038,6 +3189,8 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
     {
         let e = ed.clone();
         w.undo.connect_clicked(move |_| e.undo());
+        let e = ed.clone();
+        w.redo.connect_clicked(move |_| e.redo());
     }
     // the inspector's fields: the place in the format the stage edits
     for (i, f) in w.fields.iter().enumerate() {
@@ -3149,7 +3302,25 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         area.set_tooltip_text(Some(tr("Click to lay this format out on the stage")));
     }
     wire_stage(ed);
-    // the keyboard: arrows nudge, Tab goes through the layers, Delete removes, Ctrl+Z undoes, Ctrl+↑/↓ reorders
+    // the commands, wherever the focus is on the page (the stage, the layers' list, a button): Ctrl+Z undoes,
+    // Ctrl+Shift+Z and Ctrl+Y redo, Ctrl+↑/↓ reorder, Ctrl+G groups, Ctrl+Shift+G ungroups, Delete removes (a field
+    // being typed in keeps its own keys: they reach the page only when it does not use them)
+    let commands = gtk::EventControllerKey::new();
+    let e = ed.clone();
+    commands.connect_key_pressed(move |c, key, _, state| {
+        // the focus in a field (its own undo, its own Delete) or in a popover (its buttons): not the page's
+        let focus = c.widget().and_then(|w| w.root()).and_then(|r| r.focus());
+        let typing = focus.is_some_and(|f| f.is::<gtk::Text>() || f.ancestor(gtk::Popover::static_type()).is_some());
+        match editor_command(key, state).filter(|_| !typing) {
+            Some(c) => {
+                e.command(c);
+                glib::Propagation::Stop
+            }
+            None => glib::Propagation::Proceed,
+        }
+    });
+    root.add_controller(commands);
+    // the stage's own keys: arrows nudge, Tab goes through the layers
     let keys = gtk::EventControllerKey::new();
     let e = ed.clone();
     keys.connect_key_pressed(move |_, key, _, state| {
@@ -3158,19 +3329,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         let step = if shift { 10.0 } else { 1.0 };
         let n = e.layers().len();
         match key {
-            gdk::Key::z if ctrl => e.undo(),
-            gdk::Key::g | gdk::Key::G if ctrl && shift => {
-                let _ = e.w.layers.activate_action("ed.ungroup", None);
-            }
-            gdk::Key::g | gdk::Key::G if ctrl => {
-                let _ = e.w.layers.activate_action("ed.group", None);
-            }
-            gdk::Key::Up if ctrl => {
-                let _ = e.w.layers.activate_action("ed.layer-up", None);
-            }
-            gdk::Key::Down if ctrl => {
-                let _ = e.w.layers.activate_action("ed.layer-down", None);
-            }
+            _ if ctrl => return glib::Propagation::Proceed,
             gdk::Key::Tab | gdk::Key::ISO_Left_Tab if n > 0 => {
                 // the list's order is top to bottom: the last layer first
                 let at = e.layer.get().map(|i| n - 1 - i);
@@ -3181,9 +3340,6 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
                     Some(a) => (a + 1) % n,
                 };
                 e.pick(Some(n - 1 - next));
-            }
-            gdk::Key::Delete | gdk::Key::BackSpace => {
-                let _ = e.w.layers.activate_action("ed.remove-layer", None);
             }
             gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down => {
                 let (dx, dy) = match key {
@@ -3207,6 +3363,79 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         glib::Propagation::Stop
     });
     w.stage.add_controller(keys);
+}
+
+/// The new name of the scene named `name` in `before`, renamed in `after` (the same scenes, in the same order; none
+/// named `name` any more). None: it was not renamed.
+fn renamed(name: &str, before: &Collection, after: &Collection) -> Option<String> {
+    if before.scenes.len() != after.scenes.len() || after.scenes.iter().any(|s| s.name == name) {
+        return None;
+    }
+    let i = before.scenes.iter().position(|s| s.name == name)?;
+    after.scenes.get(i).map(|s| s.name.clone())
+}
+
+/// Where a new picture of `info` (its format and size, read from its header) goes: centred at its own size, fitted
+/// into the canvas when larger; the whole canvas when its size is not known.
+fn picture_place(info: Option<(gtk::gdk_pixbuf::PixbufFormat, i32, i32)>) -> Place {
+    let full = Placement::Full.rect();
+    let Some((_, w, h)) = info.filter(|(_, w, h)| *w > 0 && *h > 0) else { return full };
+    let (w, h) = (w as u32, h as u32);
+    if w > full.width || h > full.height {
+        return fit_shape(full, w, h);
+    }
+    let (w, h) = (w.max(MIN_SIDE as u32), h.max(MIN_SIDE as u32));
+    Place { x: ((full.width - w) / 2) as i32, y: ((full.height - h) / 2) as i32, width: w, height: h }
+}
+
+/// A command of the editor's keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Undo,
+    Redo,
+    Group,
+    Ungroup,
+    LayerUp,
+    LayerDown,
+    Remove,
+}
+
+/// The command `key` with `state` is on the editor's page (None: not one of its keys).
+fn editor_command(key: gdk::Key, state: gdk::ModifierType) -> Option<Command> {
+    let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+    let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+    if state.contains(gdk::ModifierType::ALT_MASK) {
+        return None;
+    }
+    Some(match key {
+        gdk::Key::z | gdk::Key::Z if ctrl && shift => Command::Redo,
+        gdk::Key::z | gdk::Key::Z if ctrl => Command::Undo,
+        gdk::Key::y | gdk::Key::Y if ctrl => Command::Redo,
+        gdk::Key::g | gdk::Key::G if ctrl && shift => Command::Ungroup,
+        gdk::Key::g | gdk::Key::G if ctrl => Command::Group,
+        gdk::Key::Up | gdk::Key::KP_Up if ctrl => Command::LayerUp,
+        gdk::Key::Down | gdk::Key::KP_Down if ctrl => Command::LayerDown,
+        gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::BackSpace if !ctrl => Command::Remove,
+        _ => return None,
+    })
+}
+
+impl Editor {
+    /// Runs a command of the editor's keys.
+    fn command(self: &Rc<Self>, c: Command) {
+        let act = |name: &str| {
+            let _ = self.w.layers.activate_action(name, None);
+        };
+        match c {
+            Command::Undo => self.undo(),
+            Command::Redo => self.redo(),
+            Command::Group => act("ed.group"),
+            Command::Ungroup => act("ed.ungroup"),
+            Command::LayerUp => act("ed.layer-up"),
+            Command::LayerDown => act("ed.layer-down"),
+            Command::Remove => act("ed.remove-layer"),
+        }
+    }
 }
 
 /// A popover asking for a new name; `done` gets it (trimmed, at most 60 characters, not empty).
@@ -3312,8 +3541,34 @@ fn tag_popover(first: &str, second: &str, now1: &str, now2: &str, done: impl Fn(
         e.connect_activate(move |_| k());
     }
     ok.connect_clicked(move |_| keep());
+    tab_through(&pop, &[e1.upcast_ref(), e2.upcast_ref(), ok.upcast_ref()]);
     pop.set_child(Some(&b));
     pop
+}
+
+/// Tab and Shift+Tab go through `order` in `pop` (whatever its parent does with the keys): the next one, the first after
+/// the last.
+fn tab_through(pop: &gtk::Popover, order: &[&gtk::Widget]) {
+    let order: Vec<gtk::Widget> = order.iter().map(|w| (*w).clone()).collect();
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(move |c, key, _, state| {
+        if !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab | gdk::Key::KP_Tab) {
+            return glib::Propagation::Proceed;
+        }
+        let back = key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
+        let focus = c.widget().and_then(|w| w.root()).and_then(|r| r.focus());
+        let at = focus.and_then(|f| order.iter().position(|w| f == *w || f.is_ancestor(w)));
+        let n = order.len();
+        let next = match at {
+            None => 0,
+            Some(i) if back => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+        };
+        order[next].grab_focus();
+        glib::Propagation::Stop
+    });
+    pop.add_controller(keys);
 }
 
 /// The stage: the layers drawn (the picked ones outlined; the picked one, or the picked group's box, with its handles
@@ -3889,6 +4144,182 @@ mod tests {
         assert_eq!(f.keep(Some(1408.0), 0.0, 1919.0), None);
         assert_eq!(f.keep(None, 0.0, 1919.0), None);
         assert_eq!(f.keep(Some(5000.0), 0.0, 1919.0), Some(1919.0));
+    }
+
+    /// [`the_editor_answers_its_keys_and_says_what_it_cannot`] on every run of the tests, on a private display.
+    #[test]
+    fn the_editor_on_a_private_display() {
+        crate::on_private_display("scene_editor::tests::the_editor_answers_its_keys_and_says_what_it_cannot");
+    }
+
+    fn settle() {
+        let ctx = glib::MainContext::default();
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while std::time::Instant::now() < end {
+            ctx.iteration(false);
+        }
+    }
+
+    /// Every widget under `w` (itself first).
+    fn all(w: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut out = vec![w.clone()];
+        let mut c = w.first_child();
+        while let Some(child) = c {
+            out.extend(all(&child));
+            c = child.next_sibling();
+        }
+        out
+    }
+
+    /// `key` with `state` pressed where `w`'s key controllers hear it.
+    fn press(w: &impl IsA<gtk::Widget>, key: gdk::Key, state: gdk::ModifierType) {
+        use gtk::glib::translate::IntoGlib;
+        for c in w.observe_controllers().into_iter().flatten().filter_map(|c| c.downcast::<gtk::EventControllerKey>().ok()) {
+            let _: bool = c.emit_by_name("key-pressed", &[&key.into_glib(), &0u32, &state]);
+        }
+    }
+
+    /// The editor opens on the scene on the air; its commands are heard anywhere on its page (undo, redo); the safe
+    /// scene follows its scene renamed (and back with an undo); no layer picked, no field shows another layer's; a
+    /// full scene has no "+" and says why; the name tag's Tab goes to the subtitle and Enter keeps both.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_editor_answers_its_keys_and_says_what_it_cannot() {
+        crate::on_gtk(|| {
+            let dir = cast_core::testing::path("kalango-cast-app-editor-keys");
+            let _ = std::fs::create_dir_all(&dir);
+            crate::settings::keep_in(dir.join("ajustes.json"));
+            let scenes = Rc::new(RefCell::new(crate::scenes::Scenes::default()));
+            {
+                let mut sc = scenes.borrow_mut();
+                let c = sc.collection(Profile::Work, || None);
+                let one = |n: &str| SceneDef::new(n, vec![full(SceneSource::NameTag { title: n.into(), subtitle: String::new() })]);
+                c.scenes = vec![one("Tela"), one("Cena 2")];
+                c.selected = 1;
+            }
+            let saver = crate::scenes::Saver::new(scenes.clone(), dir.join("cenas.json"), true);
+            let (page, ed) = page(scenes.clone(), saver);
+            let window = gtk::Window::builder().default_width(1500).default_height(900).child(&page).build();
+            window.present();
+            ed.set_context(Profile::Work, &SourceList::default(), true);
+            settle();
+            // the scene on the air, not the first one
+            assert_eq!(ed.scene_index(), 1, "the editor opens on the scene on the air");
+            // the safe scene follows its scene renamed; an undo takes it back
+            let key = crate::scenes::profile_key(Profile::Work).to_string();
+            crate::settings::change(|p| {
+                p.safe_scene.insert(key.clone(), "Cena 2".into());
+            });
+            ed.change(|c| {
+                c.scenes[1].name = "Entrevista".into();
+                true
+            });
+            assert_eq!(crate::settings::prefs().safe_scene_of(Profile::Work), Some("Entrevista"));
+            // Ctrl+Z on the page (the focus nowhere on the stage) undoes; Ctrl+Shift+Z and Ctrl+Y redo
+            let ctrl = gdk::ModifierType::CONTROL_MASK;
+            press(&page, gdk::Key::z, ctrl);
+            settle();
+            assert_eq!(ed.scene_def().name, "Cena 2");
+            assert_eq!(crate::settings::prefs().safe_scene_of(Profile::Work), Some("Cena 2"), "back with the undo");
+            assert!(ed.w.redo.is_sensitive());
+            press(&page, gdk::Key::Z, ctrl | gdk::ModifierType::SHIFT_MASK);
+            settle();
+            assert_eq!(ed.scene_def().name, "Entrevista", "redone");
+            press(&page, gdk::Key::z, ctrl);
+            press(&page, gdk::Key::y, ctrl);
+            settle();
+            assert_eq!(ed.scene_def().name, "Entrevista", "Ctrl+Y redoes too");
+            assert!(!ed.w.redo.is_sensitive(), "nothing more to redo");
+            // a layer with an ellipse, then none picked: no field shows its values
+            ed.pick(Some(0));
+            ed.w.masks[1].emit_clicked();
+            settle();
+            assert!(matches!(ed.layers()[0].mask, Mask::Ellipse { .. }));
+            ed.pick(None);
+            settle();
+            assert!(ed.w.masks.iter().all(|m| !m.is_active()), "no mask of the layer picked before");
+            assert!(!ed.w.anchor.is_child_visible(), "no anchor of the layer picked before");
+            // a full scene: no "+", and the column says why
+            assert!(ed.w.add_menu.is_visible());
+            for i in 1..MAX_LAYERS {
+                ed.add_layer(SceneSource::NameTag { title: format!("n{i}"), subtitle: String::new() });
+            }
+            settle();
+            assert_eq!(ed.layers().len(), MAX_LAYERS);
+            assert!(!ed.w.add_menu.is_visible(), "no + on a full scene");
+            assert!(ed.w.layers_note.label().contains(&MAX_LAYERS.to_string()), "{}", ed.w.layers_note.label());
+            // Delete with the focus on the page removes the picked layer
+            ed.pick(Some(MAX_LAYERS - 1));
+            press(&page, gdk::Key::Delete, gdk::ModifierType::empty());
+            settle();
+            assert_eq!(ed.layers().len(), MAX_LAYERS - 1);
+            assert!(ed.w.add_menu.is_visible());
+            // the name tag: Tab from the name goes to the subtitle (it keeps what is typed), Enter keeps both
+            let got: Rc<RefCell<Option<(String, String)>>> = Rc::default();
+            let g2 = got.clone();
+            let pop = tag_popover(tr("Name"), tr("Subtitle"), "", "", move |t, s| *g2.borrow_mut() = Some((t, s)));
+            ed.popup_by_add(&pop);
+            settle();
+            let entries: Vec<gtk::Entry> = all(pop.upcast_ref()).into_iter().filter_map(|w| w.downcast::<gtk::Entry>().ok()).collect();
+            assert_eq!(entries.len(), 2);
+            entries[0].grab_focus();
+            entries[0].set_text("Ana");
+            press(&pop, gdk::Key::Tab, gdk::ModifierType::empty());
+            settle();
+            let focus = gtk::prelude::RootExt::focus(&window).expect("a focus");
+            assert!(focus.is_ancestor(&entries[1]), "Tab goes to the subtitle, not to {focus:?}");
+            entries[1].set_text("Convidada");
+            entries[1].emit_activate();
+            settle();
+            assert_eq!(got.borrow().clone(), Some(("Ana".to_string(), "Convidada".to_string())));
+            window.destroy();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// The safe scene follows its scene renamed, and only then (a scene added or removed, another renamed: not).
+    #[test]
+    fn the_safe_scene_follows_its_scene_renamed() {
+        let base = crate::scenes::Scenes::default().collection(Profile::Work, || None).clone();
+        let col = |names: &[&str]| Collection {
+            scenes: names.iter().map(|n| SceneDef::new(*n, vec![full(SceneSource::Monitor { connector: "DP-1".into() })])).collect(),
+            ..base.clone()
+        };
+        let before = col(&["Tela", "Cena 2", "Pausa"]);
+        assert_eq!(renamed("Cena 2", &before, &col(&["Tela", "Entrevista", "Pausa"])).as_deref(), Some("Entrevista"));
+        assert_eq!(renamed("Cena 2", &before, &col(&["Tela", "Cena 2", "Intervalo"])), None, "another one renamed");
+        assert_eq!(renamed("Cena 2", &before, &col(&["Tela", "Pausa"])), None, "removed: no other takes its place");
+        assert_eq!(renamed("Cena 2", &before, &col(&["Tela", "Entrevista", "Pausa", "Cena 2"])), None);
+        assert_eq!(renamed("Nada", &before, &col(&["Tela", "Entrevista", "Pausa"])), None);
+    }
+
+    /// A new picture goes at its own size, centred; a larger one fitted into the canvas; an unknown one fills it.
+    #[test]
+    fn a_new_picture_shows_at_its_size_on_top() {
+        let fmt = gtk::gdk_pixbuf::Pixbuf::formats().into_iter().next().expect("a picture format");
+        let small = picture_place(Some((fmt.clone(), 400, 200)));
+        assert_eq!((small.width, small.height), (400, 200));
+        assert_eq!((small.x, small.y), ((CANVAS.0 as i32 - 400) / 2, (CANVAS.1 as i32 - 200) / 2));
+        let large = picture_place(Some((fmt, 3840, 2160)));
+        assert_eq!(large, Placement::Full.rect());
+        assert_eq!(picture_place(None), Placement::Full.rect());
+    }
+
+    /// The commands of the editor's keys, whichever widget of its page has the focus.
+    #[test]
+    fn the_editors_keys_are_its_commands() {
+        let (ctrl, shift) = (gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::SHIFT_MASK);
+        assert_eq!(editor_command(gdk::Key::z, ctrl), Some(Command::Undo));
+        assert_eq!(editor_command(gdk::Key::Z, ctrl | shift), Some(Command::Redo));
+        assert_eq!(editor_command(gdk::Key::y, ctrl), Some(Command::Redo));
+        assert_eq!(editor_command(gdk::Key::g, ctrl), Some(Command::Group));
+        assert_eq!(editor_command(gdk::Key::G, ctrl | shift), Some(Command::Ungroup));
+        assert_eq!(editor_command(gdk::Key::Up, ctrl), Some(Command::LayerUp));
+        assert_eq!(editor_command(gdk::Key::Down, ctrl), Some(Command::LayerDown));
+        assert_eq!(editor_command(gdk::Key::Delete, gdk::ModifierType::empty()), Some(Command::Remove));
+        assert_eq!(editor_command(gdk::Key::Up, gdk::ModifierType::empty()), None, "the arrows nudge on the stage");
+        assert_eq!(editor_command(gdk::Key::z, gdk::ModifierType::empty()), None);
+        assert_eq!(editor_command(gdk::Key::z, ctrl | gdk::ModifierType::ALT_MASK), None);
     }
 
     #[test]

@@ -58,6 +58,8 @@ pub(crate) struct Widgets {
     pub(crate) app_sounds_box: gtk::Box,
     /// How the "Add source" dialog lists the programs playing sound (set when the App is wired).
     pub(crate) list_apps: crate::add_source::ListApps,
+    /// What the recording service is when it is not running (the Add source dialog says it of an empty list).
+    pub(crate) service_down: Rc<RefCell<Option<String>>>,
     pub(crate) window: gtk::ApplicationWindow,
     pub(crate) dot: gtk::DrawingArea,
     pub(crate) state_label: gtk::Label,
@@ -72,11 +74,19 @@ pub(crate) struct Widgets {
     pub(crate) banner_label: gtk::Label,
     pub(crate) banner_dismiss: gtk::Button,
     pub(crate) banner_relink: gtk::Button,
+    /// "Saved": its file shown in the folder; the panic's banner: to Settings; "×": the banner put away.
+    pub(crate) banner_open: gtk::Button,
+    pub(crate) banner_settings: gtk::Button,
+    pub(crate) banner_close: gtk::Button,
+    /// The other banners there at the same time (each with its own "×" when it can be put away).
+    pub(crate) banner_more: gtk::Box,
     /// The banner's alert icon and its check (a result that went well).
     pub(crate) banner_icons: [gtk::DrawingArea; 2],
     pub(crate) profile_btns: Vec<(Profile, gtk::ToggleButton)>,
     /// The collection's scenes (rebuilt from `scenes`), its "+", and the collection's and transition's choices.
     pub(crate) scene_list: gtk::Box,
+    /// The same scenes as chips, in the strip that takes the column's place in a narrow window.
+    pub(crate) scene_chips: gtk::Box,
     pub(crate) add_scene: gtk::Button,
     pub(crate) collection_dd: gtk::DropDown,
     pub(crate) transition_dd: gtk::DropDown,
@@ -217,6 +227,9 @@ struct UiState {
     /// phone changes no scene meanwhile.
     panic_holds: bool,
     panic_said: Option<String>,
+    /// What the first banner's "×" puts away; the banners shown under it.
+    banner_close: Option<BannerClose>,
+    banners_more: Vec<Banner>,
     /// What the banner says of the screens hidden.
     private_said: Option<String>,
     mute_again: bool,
@@ -471,6 +484,8 @@ fn build(application: &gtk::Application) {
             panicked: false,
             panic_holds: false,
             panic_said: None,
+            banner_close: None,
+            banners_more: Vec::new(),
             private_said: None,
             mute_again: false,
             live_said: None,
@@ -843,6 +858,26 @@ impl App {
         let app = self.clone();
         self.w.banner_dismiss.connect_clicked(move |_| app.dispatch(Msg::BannerAction(Instant::now())));
         let app = self.clone();
+        self.w.banner_close.connect_clicked(move |_| {
+            let close = app.st.borrow().banner_close;
+            if let Some(msg) = close.and_then(|c| c.msg()) {
+                app.dispatch(msg);
+            }
+        });
+        let app = self.clone();
+        self.w.banner_open.connect_clicked(move |_| {
+            let path = app.model.borrow().saved_path.clone();
+            if let Some(p) = path {
+                crate::dialogs::reveal(app.w.window.upcast_ref(), crate::dialogs::Reveal::FileIn(p.into()));
+            }
+        });
+        let app = self.clone();
+        self.w.banner_settings.connect_clicked(move |_| {
+            if let Some(stack) = app.w.window.child().and_then(|c| find_stack(&c)) {
+                stack.set_visible_child_name(crate::studio::Section::Settings.key());
+            }
+        });
+        let app = self.clone();
         self.w.banner_relink.connect_clicked(move |_| {
             if let Err(e) = app.link.relink() {
                 app.dispatch(Msg::Relinked(Err(e)));
@@ -857,6 +892,17 @@ impl App {
             b.connect_toggled(move |b| {
                 if b.is_active() {
                     app.dispatch(Msg::SelectProfile(p));
+                }
+            });
+        }
+        // the Custom profile keeps the sounds the person leaves on the Studio's switches (for the next time)
+        for (sw, desktop) in [(&self.w.desktop_switch, true), (&self.w.mic_switch, false)] {
+            let app = self.clone();
+            sw.connect_active_notify(move |s| {
+                let custom = app.model.try_borrow().is_ok_and(|m| m.profile == Profile::Custom && m.can_configure());
+                if custom {
+                    let on = s.is_active();
+                    crate::settings::change(|p| if desktop { p.custom.desktop_audio = on } else { p.custom.mic = on });
                 }
             });
         }
@@ -1202,8 +1248,10 @@ impl App {
                 Msg::DaemonUnavailable(_) => self.lifecycle.borrow_mut().restarts.failed(Instant::now()),
                 _ => {}
             }
-            profile_changed |= matches!(msg, Msg::SelectProfile(_));
+            // a profile the model refused (while recording) changes nothing: the switches stay as they are
+            let before = matches!(msg, Msg::SelectProfile(_)).then(|| self.model.borrow().profile);
             effects.extend(self.model.borrow_mut().update(msg));
+            profile_changed |= before.is_some_and(|b| b != self.model.borrow().profile);
         }
         // the service takes this window's word now: what is hidden of the screens, before anything else is asked
         if registered {
@@ -1788,9 +1836,11 @@ impl App {
                 self.dispatch(if by_hand { Msg::StartByHand } else { Msg::StartClicked });
             }
             Err(why) => {
-                // shown as the error banner, like any failed start
-                let _ = self.model.borrow_mut().update(Msg::StartClicked);
-                self.dispatch(Msg::StartFailed { code: -32000, message: why, request_id: None, expires_in: None });
+                // refused before anything was asked (nothing started, nothing failed): said in the banner with what to
+                // do, the state stays ready
+                let why = why.trim_end_matches('.').to_string();
+                self.model.borrow_mut().notice = Some(trf("{why}. Nothing was recorded.", &[("why", why)]));
+                self.render();
             }
         }
     }
@@ -1860,7 +1910,7 @@ impl App {
         let profile = self.model.borrow().profile;
         let sources = self.model.borrow().sources.clone();
         let key = self.st.borrow().selected.clone();
-        let (out, filled) = {
+        let (out, filled, changed, on_air) = {
             let mut scenes = self.w.scenes.borrow_mut();
             let before = scenes.collections.get(crate::scenes::profile_key(profile)).cloned();
             let c = scenes.collection(profile, || key.as_ref().map(|k| key_scene_source(k, &sources)));
@@ -1874,14 +1924,19 @@ impl App {
             }
             let out = f(c);
             // written only when it changed (most calls only read it: the Studio's column every second while recording)
-            if before.as_ref() != Some(&*c) {
+            let changed = before.as_ref() != Some(&*c);
+            if changed {
                 self.w.scene_saver.soon();
             }
-            (out, filled)
+            // another scene on the air: the editor goes to it
+            let on_air = (before.as_ref().map(|b| b.selected) != Some(c.selected)).then_some(c.selected);
+            (out, filled, changed, on_air)
         };
-        // the editor shows what changed under it
-        if filled {
-            self.w.scene_editor.refresh();
+        // the editor shows what changed under it, and follows the scene on the air
+        match on_air {
+            Some(i) => self.w.scene_editor.show_scene(i),
+            None if filled || changed => self.w.scene_editor.refresh(),
+            None => {}
         }
         out
     }
@@ -2357,7 +2412,18 @@ impl App {
             let sub = if scenes_on && on_air == Some(i) {
                 label(tr("On air"), &["scene-air"])
             } else if let Some(why) = &why_out {
-                let l = label(if scenes_on { tr("Not in this recording") } else { tr("Left out if recorded now") }, &["t11", "scene-out"]);
+                // the scene Record would take cannot be recorded at all; another one is only left out
+                let text = if scenes_on {
+                    tr("Not in this recording")
+                } else if i == selected {
+                    tr("Cannot be recorded now")
+                } else {
+                    tr("Left out if recorded now")
+                };
+                let l = label(text, &["t11", "scene-out"]);
+                l.set_wrap(true);
+                l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                l.set_lines(2);
                 l.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 l.set_max_width_chars(1);
                 l.set_tooltip_text(Some(why));
@@ -2424,6 +2490,7 @@ impl App {
             });
             self.w.scene_list.append(&b);
         }
+        self.render_scene_chips(&names, &left_out, scenes_on, on_air, next, selected);
         // the choices shown as they are
         let pi = Profile::ALL.iter().position(|p| *p == profile).unwrap_or(0) as u32;
         if self.w.collection_dd.selected() != pi {
@@ -2517,6 +2584,43 @@ impl App {
         self.render_output();
     }
 
+    /// The scenes as chips in the narrow window's strip: the one on the air (a red dot), the next one (or, before
+    /// recording, the one that starts), each with its shortcut or why it is left out; a click as on the column's row.
+    fn render_scene_chips(
+        self: &Rc<Self>,
+        names: &[String],
+        left_out: &[Option<String>],
+        scenes_on: bool,
+        on_air: Option<usize>,
+        next: Option<usize>,
+        selected: usize,
+    ) {
+        while let Some(c) = self.w.scene_chips.first_child() {
+            self.w.scene_chips.remove(&c);
+        }
+        for (i, name) in names.iter().enumerate() {
+            let row = hbox(6);
+            let air = scenes_on && on_air == Some(i);
+            // (one line each, as wide as its name: the page's own labels wrap and take the room)
+            if air {
+                row.append(&crate::ui::widgets::label("●", &["air-dot", "t10"]));
+            }
+            row.append(&crate::ui::widgets::label(name, &[]));
+            let b = gtk::Button::builder().child(&row).css_classes(["scene-chip"]).build();
+            b.set_widget_name(&format!("scene-chip-{i}"));
+            if air {
+                b.add_css_class("air");
+            } else if (scenes_on && next == Some(i)) || (!scenes_on && selected == i) {
+                b.add_css_class("next");
+            }
+            let tip = left_out.get(i).cloned().flatten().or_else(|| (i < 9).then(|| trf("Shortcut Alt+{n}", &[("n", (i + 1).to_string())])));
+            b.set_tooltip_text(tip.as_deref());
+            let app = self.clone();
+            b.connect_clicked(move |_| app.on_scene_clicked(i));
+            self.w.scene_chips.append(&b);
+        }
+    }
+
     fn on_scene_clicked(self: &Rc<Self>, i: usize) {
         self.st.borrow_mut().panic_holds = false;
         let scenes_on = self.model.borrow().is_recording() && !self.st.borrow().scene_index.is_empty();
@@ -2592,7 +2696,9 @@ impl App {
             folder: Some(self.w.out_folder.borrow().clone()),
         };
         let app = self.clone();
-        crate::files::choose(Some(self.w.window.upcast_ref()), ask, move |path| {
+        // a folder the engine would refuse is refused here, with why (not at Record); the one taken is kept
+        crate::files::choose_checked(Some(self.w.window.upcast_ref()), ask, check_folder, move |path| {
+            crate::settings::change(|p| p.folder = Some(path.clone()));
             *app.w.out_folder.borrow_mut() = path;
             app.render_output();
         });
@@ -2616,6 +2722,12 @@ impl App {
         self.render_dialog();
         self.render_grants();
         self.render_locks();
+        // (an empty list in the Add source dialog says this, not that the compositor offers nothing)
+        *self.w.service_down.borrow_mut() = match &self.model.borrow().daemon {
+            DaemonState::Ready => None,
+            DaemonState::Connecting => Some(tr("Starting the recording service…").to_string()),
+            DaemonState::Unavailable(_) => Some(tr("The recording service is not running: the list comes when it is back.").to_string()),
+        };
         self.kick();
     }
 
@@ -2785,7 +2897,7 @@ impl App {
         self.w.replay.button.set_visible(m.has_replay());
     }
 
-    fn render_banner(&self) {
+    fn render_banner(self: &Rc<Self>) {
         let m = self.model.borrow();
         let w = &self.w;
         // coral: an error; gold: something that asks for attention; teal with a check: what went well (saved, a source
@@ -2796,15 +2908,36 @@ impl App {
         let lost = m.lost_text();
         // (a recording without the person's voice is an error, found out now, not afterwards)
         let mic = m.mic_text();
-        let (text, error, done) = match (&m.phase, &m.notice, &m.saved) {
-            _ if silence.is_some() => (silence.clone(), offer, false),
-            (Phase::Error(why), _, _) => (Some(why.clone()), true, false),
-            _ if lost.is_some() => (lost.clone(), false, false),
-            _ if mic.is_some() => (mic.clone(), true, false),
-            (_, Some(n), _) => (Some(n.clone()), false, m.notice_is_done()),
-            (_, None, Some(s)) => (Some(s.clone()), false, true),
-            _ => (None, false, false),
+        // every banner there now, the first one first (the others under it: one never hides another)
+        let mut all: Vec<Banner> = Vec::new();
+        if let Some(t) = &silence {
+            all.push(Banner { text: t.clone(), error: offer, done: false, close: None });
+        } else if let Phase::Error(why) = &m.phase {
+            all.push(Banner { text: why.clone(), error: true, done: false, close: None });
+        }
+        if let Some(t) = &lost {
+            all.push(Banner { text: t.clone(), error: false, done: false, close: None });
+        }
+        if let Some(t) = &mic {
+            all.push(Banner { text: t.clone(), error: true, done: false, close: None });
+        }
+        if let Some(n) = &m.notice {
+            all.push(Banner { text: n.clone(), error: false, done: m.notice_is_done(), close: Some(BannerClose::Notice) });
+        }
+        if let Some(s) = &m.saved {
+            all.push(Banner { text: s.clone(), error: false, done: true, close: Some(BannerClose::Saved) });
+        }
+        let first = all.first().cloned();
+        let (text, error, done) = match &first {
+            Some(b) => (Some(b.text.clone()), b.error, b.done),
+            None => (None, false, false),
         };
+        self.st.borrow_mut().banner_close = first.as_ref().and_then(|b| b.close);
+        // "Got it" closes an error; the rest close with "×"
+        w.banner_close.set_visible(first.as_ref().is_some_and(|b| b.close.is_some()));
+        w.banner_open.set_visible(first.as_ref().is_some_and(|b| b.close == Some(BannerClose::Saved)) && m.saved_path.is_some());
+        w.banner_settings.set_visible(first.as_ref().is_some_and(|b| b.close == Some(BannerClose::Notice) && is_panic_text(&b.text)));
+        self.render_more_banners(all.get(1..).unwrap_or_default());
         if let Some(t) = &text {
             w.banner_label.set_label(&cast_core::text::humane(t));
         }
@@ -2826,6 +2959,69 @@ impl App {
         let tight = text.is_some();
         w.markers_hint.set_wrap(!tight);
         w.markers_hint.set_ellipsize(if tight { gtk::pango::EllipsizeMode::End } else { gtk::pango::EllipsizeMode::None });
+    }
+
+    /// The banners under the first: each its text, its colour and, when it can be put away, its "×".
+    fn render_more_banners(self: &Rc<Self>, more: &[Banner]) {
+        let w = &self.w;
+        if self.st.borrow().banners_more.as_slice() == more {
+            return;
+        }
+        self.st.borrow_mut().banners_more = more.to_vec();
+        while let Some(c) = w.banner_more.first_child() {
+            w.banner_more.remove(&c);
+        }
+        for b in more {
+            let row = hbox(10);
+            row.add_css_class("banner");
+            if b.error {
+                row.add_css_class("error");
+            }
+            if b.done {
+                row.add_css_class("done");
+            }
+            let ic = crate::ui::widgets::icon(if b.done { "check" } else { "alert" }, 16, &["banner-icon"]);
+            ic.set_valign(gtk::Align::Start);
+            row.append(&ic);
+            let l = label(&cast_core::text::humane(&b.text), &["t12", "semibold"]);
+            l.set_hexpand(true);
+            // (the whole row's width: the page's labels start at their own)
+            l.set_halign(gtk::Align::Fill);
+            l.set_wrap(true);
+            l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            l.set_max_width_chars(1);
+            l.set_xalign(0.0);
+            row.append(&l);
+            // a recording saved opens its folder from its own banner too
+            if b.close == Some(BannerClose::Saved) {
+                let open = gtk::Button::builder().label(tr("Show in folder")).css_classes(["banner-ok"]).valign(gtk::Align::Start).build();
+                let app = self.clone();
+                open.connect_clicked(move |_| {
+                    let path = app.model.borrow().saved_path.clone();
+                    if let Some(p) = path {
+                        crate::dialogs::reveal(app.w.window.upcast_ref(), crate::dialogs::Reveal::FileIn(p.into()));
+                    }
+                });
+                row.append(&open);
+            }
+            if let Some(msg) = b.close.and_then(|c| c.msg()) {
+                let x = gtk::Button::builder()
+                    .child(&crate::ui::widgets::icon("close", 14, &["text2"]))
+                    .css_classes(["flat", "banner-close"])
+                    .valign(gtk::Align::Start)
+                    .build();
+                x.set_tooltip_text(Some(tr("Close")));
+                let app = self.clone();
+                let msg = std::cell::RefCell::new(Some(msg));
+                x.connect_clicked(move |_| {
+                    if let Some(m) = msg.borrow_mut().take() {
+                        app.dispatch(m);
+                    }
+                });
+                row.append(&x);
+            }
+            w.banner_more.append(&row);
+        }
     }
 
     fn render_sources(self: &Rc<Self>) {
@@ -2852,16 +3048,16 @@ impl App {
                 );
                 let key = format!("m:{}", mon.connector);
                 let gone = lost.contains(&key);
-                add_source_row(&w.sources_list, &key, &title, &sub, gone);
-                add_source_row(&w.first_sources, &key, &title, &sub, gone);
+                add_source_row(&w.sources_list, &key, &title, &sub, gone, false);
+                add_source_row(&w.first_sources, &key, &title, &sub, gone, true);
                 keys.push(SourceKey::Monitor(mon.connector.clone()));
             }
             for win in &m.sources.windows {
                 let (title, sub) = crate::model::window_row(win);
                 let key = format!("w:{}", win.id);
                 let gone = lost.contains(&key);
-                add_source_row(&w.sources_list, &key, &title, &sub, gone);
-                add_source_row(&w.first_sources, &key, &title, &sub, gone);
+                add_source_row(&w.sources_list, &key, &title, &sub, gone, false);
+                add_source_row(&w.first_sources, &key, &title, &sub, gone, true);
                 keys.push(SourceKey::Window(win.id));
             }
             let keep = self.st.borrow().selected.clone().filter(|k| keys.contains(k));
@@ -2907,10 +3103,12 @@ impl App {
         let s = &m.stats;
         let dash = "—".to_string();
         let vals = [
-            if live { format!("{:.1}", s.fps) } else { dash.clone() },
+            // as people write them: "30", "29,9"; "NVENC · H.264"
+            if live { crate::ui::widgets::decimal(s.fps) } else { dash.clone() },
             if live { s.dropped.to_string() } else { dash.clone() },
             if live && !s.encoder.is_empty() {
-                format!("{} · {}{}", s.encoder, s.codec, if s.zero_copy { " · zero-copy" } else { "" })
+                let zero_copy = if s.zero_copy { format!(" · {}", tr("no copy")) } else { String::new() };
+                format!("{} · {}{zero_copy}", crate::first_use::encoder_name(&s.encoder), crate::first_use::codec_text(&s.codec))
             } else {
                 dash.clone()
             },
@@ -3008,7 +3206,22 @@ impl App {
             (None, Some(SourceKey::Window(_))) => tr("Records the chosen window.").to_string(),
             (None, None) => tr("No source chosen yet.").to_string(),
         };
-        self.w.file_label.set_label(&name);
+        // before recording, a scene that cannot be recorded now (a file gone, a window closed) says so here, with what
+        // to do, before Record is pressed
+        let blocked = (!self.model.borrow().is_recording())
+            .then(|| {
+                let sources = self.model.borrow().sources.clone();
+                self.with_collection(|c| c.current().filter(|_| !c.is_single_source()).and_then(|s| crate::scenes::left_out_now(s, &sources)))
+            })
+            .flatten();
+        self.w.file_label.set_label(blocked.as_deref().unwrap_or(&name));
+        for (class, on) in [("warn-fg", blocked.is_some()), ("muted", blocked.is_none())] {
+            if on {
+                self.w.file_label.add_css_class(class);
+            } else {
+                self.w.file_label.remove_css_class(class);
+            }
+        }
     }
 
     fn render_locks(&self) {
@@ -3324,13 +3537,16 @@ fn source_row_key(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// A row of the Fontes list; one the recording `lost` says so (warning colour, dimmed tile) instead of its size.
-fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str, lost: bool) {
+/// A row of the Fontes list; one the recording `lost` says so (warning colour, dimmed tile) instead of its size. A
+/// `read_only` row (the first use's list of what the compositor offers) is only shown: no handle, nothing to click.
+fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str, lost: bool, read_only: bool) {
     use crate::ui::widgets::{icon, line_height};
     let kind = if key.starts_with("m:") { "display" } else { "window" };
     let row_box = hbox(8);
     row_box.add_css_class("source-row");
-    row_box.append(&icon("drag", 12, &["dim-fg"]));
+    if !read_only {
+        row_box.append(&icon("drag", 12, &["dim-fg"]));
+    }
     let tile = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     tile.add_css_class("source-tile");
     tile.set_size_request(24, 24);
@@ -3357,7 +3573,7 @@ fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str, lost: 
     texts.append(&t);
     texts.append(&d);
     row_box.append(&texts);
-    let row = gtk::ListBoxRow::builder().child(&row_box).build();
+    let row = gtk::ListBoxRow::builder().child(&row_box).activatable(!read_only).selectable(!read_only).build();
     row.set_widget_name(key);
     row.set_tooltip_text(Some(title));
     if lost {
@@ -3448,6 +3664,38 @@ pub fn picture_parts(buf: &[u8], f: &cast_core::preview::Frame) -> [Option<gdk::
         *slot = Some(gdk::MemoryTexture::new(r.width as i32, r.height as i32, fmt, &sub, f.stride as usize).upcast());
     }
     out
+}
+
+/// A banner as the Studio shows it: its text, whether it is an error or something that went well, and what its "×"
+/// puts away (None: it stays while what it says holds).
+#[derive(Clone, Debug, PartialEq)]
+struct Banner {
+    text: String,
+    error: bool,
+    done: bool,
+    close: Option<BannerClose>,
+}
+
+/// What a banner's "×" puts away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BannerClose {
+    Notice,
+    Saved,
+}
+
+impl BannerClose {
+    fn msg(self) -> Option<Msg> {
+        Some(match self {
+            BannerClose::Notice => Msg::CloseNotice,
+            BannerClose::Saved => Msg::CloseSaved,
+        })
+    }
+}
+
+/// Whether a notice is the panic key's (its banner leads to Settings, where the safe scene is chosen).
+fn is_panic_text(text: &str) -> bool {
+    let panic = tr("Panic: safe scene");
+    panic.split_once(':').is_some_and(|(word, _)| text.starts_with(&format!("{word}:")))
 }
 
 fn find_stack(w: &gtk::Widget) -> Option<gtk::Stack> {
@@ -4020,6 +4268,76 @@ mod tests {
         // SAFETY: registers a plain function with no arguments as an exit handler
         unsafe { libc::atexit(stuck) };
         end_now(glib::ExitCode::from(7));
+    }
+
+    /// [`the_controls_use_the_apps_font_now`] on every run of the tests, on a private display.
+    #[test]
+    fn the_controls_use_the_apps_font() {
+        crate::on_private_display("app::tests::the_controls_use_the_apps_font_now");
+    }
+
+    /// The buttons, the drop-down lists (closed and open) and the tooltips take the app's font as drawn (Inter 12 px;
+    /// buttons Medium), never GTK's own.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_controls_use_the_apps_font_now() {
+        crate::on_gtk(|| {
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(&stylesheet(false));
+            gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+            let window = gtk::Window::new();
+            window.add_css_class("cast");
+            let col = vbox(0);
+            let button = gtk::Button::builder().label("Escolher pasta…").css_classes(["studio-btn"]).build();
+            let list = gtk::DropDown::from_strings(&["Trabalho", "Gamer"]);
+            col.append(&button);
+            col.append(&list);
+            window.set_child(Some(&col));
+            window.present();
+            list.emit_by_name::<()>("activate", &[]);
+            let ctx = glib::MainContext::default();
+            let end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < end {
+                ctx.iteration(false);
+            }
+            let font = |w: &gtk::Widget| {
+                let f = w.pango_context().font_description().unwrap();
+                (f.family().map(|s| s.to_string()).unwrap_or_default(), f.size() / gtk::pango::SCALE, f.is_size_absolute(), f.weight())
+            };
+            let labels = |w: &gtk::Widget| {
+                let mut out = Vec::new();
+                let mut stack = vec![w.clone()];
+                while let Some(w) = stack.pop() {
+                    if w.is::<gtk::Label>() && w.is_mapped() {
+                        out.push(w.clone());
+                    }
+                    let mut c = w.first_child();
+                    while let Some(k) = c {
+                        stack.push(k.clone());
+                        c = k.next_sibling();
+                    }
+                }
+                out
+            };
+            let (family, px, abs, weight) = font(&button.child().unwrap());
+            assert!(family.starts_with("Inter") && px == 12 && abs, "the button: {family} {px} {abs}");
+            assert_eq!(weight, gtk::pango::Weight::Medium, "the button");
+            let shown = labels(list.upcast_ref());
+            assert!(shown.len() >= 3, "the list closed and open: {}", shown.len());
+            for l in &shown {
+                let (family, px, abs, _) = font(l);
+                assert!(
+                    family.starts_with("Inter") && px == 12 && abs,
+                    "{:?}: {family} {px} {abs}",
+                    l.downcast_ref::<gtk::Label>().map(|l| l.label())
+                );
+            }
+            // a tooltip is a window of its own (outside window.cast): the sheet names it
+            let sheet = stylesheet(false);
+            let tip = sheet.lines().find(|l| l.trim_start().starts_with("tooltip ")).expect("a rule for the tooltips");
+            assert!(tip.contains("Inter") && tip.contains("@k_"), "{tip}");
+            window.destroy();
+        });
     }
 
     /// [`the_dialog_buttons_follow_the_model`] on every run of the tests, without the person's display: a private X

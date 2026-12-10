@@ -67,6 +67,56 @@ pub struct Prefs {
     pub director: DirectorPrefs,
     /// The live captions' page, as the person left it.
     pub captions: CaptionPrefs,
+    /// The Custom profile's frame rate, bitrate and sounds.
+    pub custom: CustomProfile,
+    /// Where the recordings go (None: the person's Videos folder), as picked on the Studio.
+    pub folder: Option<PathBuf>,
+}
+
+/// The Custom profile's frame rate (one of [`CUSTOM_FPS`]), bitrate (kbit/s, within [`CUSTOM_KBPS`]) and the sounds
+/// the person left on the Studio's switches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustomProfile {
+    pub fps: u32,
+    pub kbps: u32,
+    pub desktop_audio: bool,
+    pub mic: bool,
+}
+
+/// The frame rates the Custom profile offers.
+pub const CUSTOM_FPS: [u32; 4] = [24, 30, 50, 60];
+/// The bitrates the Custom profile takes (kbit/s): what the encoders and a live take.
+pub const CUSTOM_KBPS: std::ops::RangeInclusive<u32> = 1_000..=50_000;
+
+impl Default for CustomProfile {
+    /// The Work profile's: 30 fps at 6 Mbit/s, the computer's sound and the microphone.
+    fn default() -> Self {
+        CustomProfile { fps: 30, kbps: 6_000, desktop_audio: true, mic: true }
+    }
+}
+
+impl CustomProfile {
+    fn from_json(v: &Value) -> CustomProfile {
+        let d = CustomProfile::default();
+        let fps = v["fps"].as_u64().and_then(|f| u32::try_from(f).ok()).filter(|f| CUSTOM_FPS.contains(f)).unwrap_or(d.fps);
+        let kbps = v["kbps"].as_u64().and_then(|k| u32::try_from(k).ok()).filter(|k| CUSTOM_KBPS.contains(k)).unwrap_or(d.kbps);
+        CustomProfile { fps, kbps, desktop_audio: v["desktop_audio"].as_bool().unwrap_or(d.desktop_audio), mic: v["mic"].as_bool().unwrap_or(d.mic) }
+    }
+
+    fn to_json(self) -> Value {
+        json!({"fps": self.fps, "kbps": self.kbps, "desktop_audio": self.desktop_audio, "mic": self.mic})
+    }
+}
+
+/// The Custom profile as kept (what [`Profile::preset`] gives it).
+pub fn custom_profile() -> CustomProfile {
+    prefs().custom
+}
+
+/// The recording folder kept (an absolute path; whether it can still be used is checked where it is used).
+fn kept_folder(v: &Value) -> Option<PathBuf> {
+    let p = PathBuf::from(v.as_str().filter(|s| !s.is_empty() && s.len() <= 4096)?);
+    p.is_absolute().then_some(p)
 }
 
 impl Default for Prefs {
@@ -77,6 +127,8 @@ impl Default for Prefs {
             safe_scene: BTreeMap::new(),
             director: DirectorPrefs::default(),
             captions: CaptionPrefs::default(),
+            custom: CustomProfile::default(),
+            folder: None,
         }
     }
 }
@@ -188,12 +240,19 @@ impl Prefs {
             safe_scene,
             director: DirectorPrefs::from_json(&v["director"]),
             captions: CaptionPrefs::from_json(&v["captions"]),
+            custom: CustomProfile::from_json(&v["custom"]),
+            folder: kept_folder(&v["folder"]),
         }
     }
 
     pub fn to_json(&self) -> Value {
-        json!({"theme": self.theme.key(), "studio_mode": self.studio_mode, "safe_scene": self.safe_scene,
-               "director": self.director.to_json(), "captions": self.captions.to_json()})
+        let mut v = json!({"theme": self.theme.key(), "studio_mode": self.studio_mode, "safe_scene": self.safe_scene,
+               "director": self.director.to_json(), "captions": self.captions.to_json()});
+        v["custom"] = self.custom.to_json();
+        if let Some(f) = &self.folder {
+            v["folder"] = json!(f.to_string_lossy());
+        }
+        v
     }
 
     /// The safe scene of `profile`, by name.
@@ -468,6 +527,18 @@ pub struct PageDeps {
 /// The width of the page's column, and what the rail and the page's margins take from the window.
 const PAGE_W: i32 = 720;
 const RAIL_AND_MARGINS: i32 = 64 + 48;
+/// The room between the two columns, when there are two.
+const COLUMN_GAP: i32 = 24;
+
+/// For a window `w` px wide: whether the page has two columns, and each one's width.
+fn columns(w: i32) -> (bool, i32) {
+    let room = w - RAIL_AND_MARGINS;
+    if room >= 2 * PAGE_W + COLUMN_GAP {
+        (true, (room - COLUMN_GAP) / 2)
+    } else {
+        (false, PAGE_W.min(room).max(280))
+    }
+}
 
 /// A section's title in capitals, 16 px above it.
 fn section(text: &str) -> gtk::Label {
@@ -510,6 +581,41 @@ fn scene_names(scenes: &RefCell<crate::scenes::Scenes>, profile: Profile) -> Vec
         .unwrap_or_default()
 }
 
+/// The Custom profile's row: its frame rate (a drop-down of [`CUSTOM_FPS`]) and bitrate (Mbit/s), kept at once.
+fn custom_rate_row() -> gtk::Box {
+    let now = prefs().custom;
+    let names: Vec<String> = CUSTOM_FPS.iter().map(|f| trf("{n} fps", &[("n", f.to_string())])).collect();
+    let fps = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    fps.add_css_class("studio-dd");
+    fps.set_widget_name("settings-custom-fps");
+    fps.set_selected(CUSTOM_FPS.iter().position(|f| *f == now.fps).unwrap_or(1) as u32);
+    let (lo, hi) = (f64::from(*CUSTOM_KBPS.start()) / 1000.0, f64::from(*CUSTOM_KBPS.end()) / 1000.0);
+    let mbps = gtk::SpinButton::with_range(lo, hi, 0.5);
+    mbps.set_digits(1);
+    mbps.set_widget_name("settings-custom-mbps");
+    mbps.set_value(f64::from(now.kbps) / 1000.0);
+    mbps.set_tooltip_text(Some(tr("Bitrate in Mbit/s")));
+    let unit = label(tr("Mbit/s"), &["t11", "muted"]);
+    let end = hbox(8);
+    end.append(&fps);
+    end.append(&mbps);
+    end.append(&unit);
+    fps.connect_selected_notify(|dd| {
+        if let Some(f) = CUSTOM_FPS.get(dd.selected() as usize).copied() {
+            change(|p| p.custom.fps = f);
+        }
+    });
+    mbps.connect_value_changed(|s| {
+        let kbps = ((s.value() * 1000.0).round() as u32).clamp(*CUSTOM_KBPS.start(), *CUSTOM_KBPS.end());
+        change(|p| p.custom.kbps = kbps);
+    });
+    row(
+        tr("Custom profile"),
+        tr("The frame rate and the bitrate the Custom profile records with; the sound is what the Studio's switches say."),
+        &end,
+    )
+}
+
 /// The page.
 pub fn page(d: PageDeps) -> gtk::Box {
     let root = crate::planned::page_root(crate::planned::header(
@@ -517,19 +623,16 @@ pub fn page(d: PageDeps) -> gtk::Box {
         tr("The app's own choices; every other setting is on the page where it acts"),
         &[],
     ));
+    // two columns of choices where the window has room for both (the app's own choices; where every other one is),
+    // else one under the other
+    let cols = vbox(0);
+    cols.add_css_class("perf-body");
+    cols.add_css_class("set-body");
+    cols.set_halign(gtk::Align::Start);
     let body = vbox(0);
-    body.add_css_class("perf-body");
-    body.add_css_class("set-body");
-    body.set_halign(gtk::Align::Start);
-    // the design's column of choices: 720 px, or what a narrower window has (never wider than the window)
-    {
-        let body = body.downgrade();
-        crate::ui::widgets::on_window_width(move |w| {
-            if let Some(b) = body.upgrade() {
-                b.set_size_request(PAGE_W.min(w - RAIL_AND_MARGINS).max(280), -1);
-            }
-        });
-    }
+    let right = vbox(0);
+    cols.append(&body);
+    cols.append(&right);
 
     // ---- appearance
     let appearance = crate::planned::caps(tr("Appearance"));
@@ -681,8 +784,13 @@ pub fn page(d: PageDeps) -> gtk::Box {
         });
     }
 
+    // ---- the Custom profile's frame rate and bitrate (the other profiles set their own)
+    let custom = custom_rate_row();
+    studio.append(&custom);
+
     // ---- where each other setting is
-    body.append(&section(tr("Where each setting is")));
+    let where_title = section(tr("Where each setting is"));
+    right.append(&where_title);
     let links = vbox(0);
     links.add_css_class("perf-panel");
     links.set_margin_top(8);
@@ -714,10 +822,10 @@ pub fn page(d: PageDeps) -> gtk::Box {
             &folder,
         ));
     }
-    body.append(&links);
+    right.append(&links);
 
     // ---- about
-    body.append(&section(tr("About")));
+    right.append(&section(tr("About")));
     let about = vbox(0);
     about.add_css_class("perf-panel");
     about.set_margin_top(8);
@@ -731,8 +839,26 @@ pub fn page(d: PageDeps) -> gtk::Box {
         tr("GPL-3.0 · the code is public"),
         &about_btn,
     ));
-    body.append(&about);
-    root.append(&body);
+    right.append(&about);
+    // the design's column: 720 px, or what a narrower window has (never wider than the window); two columns sharing
+    // the room once it holds two
+    {
+        let (cols, body, right, where_title) = (cols.downgrade(), body.downgrade(), right.downgrade(), where_title.downgrade());
+        crate::ui::widgets::on_window_width(move |w| {
+            let (Some(cols), Some(body), Some(right), Some(where_title)) = (cols.upgrade(), body.upgrade(), right.upgrade(), where_title.upgrade())
+            else {
+                return;
+            };
+            let (two, width) = columns(w);
+            cols.set_orientation(if two { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical });
+            cols.set_spacing(if two { COLUMN_GAP } else { 0 });
+            body.set_size_request(width, -1);
+            right.set_size_request(width, -1);
+            // side by side, both columns start at the same line
+            where_title.set_margin_top(if two { 3 } else { 16 });
+        });
+    }
+    root.append(&cols);
 
     // what changes elsewhere (the session bar's switch, the theme) shows here too
     {
@@ -766,6 +892,19 @@ pub const CSS: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ajustes takes the window's room: one column of the design's 720 px (or what a narrower window has), two side
+    /// by side once the window holds two, sharing all of it.
+    #[test]
+    fn the_page_takes_the_windows_room() {
+        assert_eq!(columns(1280), (false, 720));
+        assert_eq!(columns(600), (false, 600 - RAIL_AND_MARGINS));
+        assert_eq!(columns(300), (false, 280));
+        let (two, width) = columns(1920);
+        assert!(two);
+        assert_eq!(2 * width + COLUMN_GAP + RAIL_AND_MARGINS, 1920);
+        assert!(!columns(2 * PAGE_W + COLUMN_GAP + RAIL_AND_MARGINS - 1).0);
+    }
 
     #[test]
     fn the_defaults_are_dark_and_studio_mode() {
@@ -836,6 +975,30 @@ mod tests {
         assert_eq!(scheme_of(&old), Some(1));
         assert_eq!(scheme_of(&2u32.to_variant()), None, "not an answer of the portal");
         assert_eq!(scheme_of(&glib::Variant::tuple_from_iter(["dark".to_variant()])), None);
+    }
+
+    #[test]
+    fn the_custom_profile_and_the_folder_come_back_as_they_were_left() {
+        let dir = cast_core::testing::path("settings-custom");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("ajustes.json");
+        let p = Prefs {
+            custom: CustomProfile { fps: 50, kbps: 12_500, desktop_audio: false, mic: true },
+            folder: Some(PathBuf::from("/srv/gravações")),
+            ..Prefs::default()
+        };
+        save_to(&path, &p).unwrap();
+        assert_eq!(load_from(&path), p);
+        // a rate it does not offer, a bitrate out of range, a relative folder: the defaults, each on its own
+        let odd = json!({"custom": {"fps": 1000, "kbps": 900_000, "desktop_audio": "no", "mic": false}, "folder": "Vídeos"});
+        let read = Prefs::from_json(&odd);
+        assert_eq!(read.custom, CustomProfile { mic: false, ..CustomProfile::default() });
+        assert_eq!(read.folder, None);
+        // what the Custom profile records with is what is kept
+        keep_in(path.clone());
+        let preset = Profile::Custom.preset();
+        assert_eq!((preset.fps, preset.bitrate_kbps, preset.desktop_audio, preset.mic), (50, 12_500, false, true));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
