@@ -424,8 +424,12 @@ impl Shared {
         // a folder that cannot be changed may hold a phone that was revoked, or a switch that was turned off, and could not
         // be taken off it: neither is believed (and, once they can be, they are replaced)
         let believed = kept::writable(dir).is_ok();
-        let devices =
+        let mut devices: Vec<Device> =
             kept::read(&dir.join(DEVICES), 256 << 10).filter(|_| believed).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // (a name kept before names were limited is shown as a new one would be)
+        for d in &mut devices {
+            d.name = device_name(&d.name);
+        }
         let shared = Arc::new(Shared {
             dir: dir.to_path_buf(),
             devices: Mutex::new(devices),
@@ -929,8 +933,18 @@ impl Response {
 }
 
 /// A name for a phone: what the page sent, without control characters, at most 40 characters, or "Celular".
+/// The longest name a phone gives itself that is kept.
+pub const NAME_MAX: usize = 32;
+
+/// The name a phone gives itself, as the window shows it: letters, digits, spaces and a few marks (`- _ . ' ’ + # &`),
+/// at most [`NAME_MAX`] characters; anything else (quotes, parentheses, commas, control and invisible characters) is
+/// left out, so a name can never close the quotes around it nor pass for the address next to it.
 fn device_name(given: &str) -> String {
-    let n: String = given.chars().filter(|c| !c.is_control()).take(40).collect::<String>().trim().to_string();
+    let allowed =
+        |c: &char| (c.is_alphanumeric() && !cast_core::text::is_unsafe_char(*c)) || matches!(c, ' ' | '-' | '_' | '.' | '\'' | '’' | '+' | '#' | '&');
+    let kept: String = given.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(allowed).collect();
+    // (runs of spaces as one)
+    let n = kept.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").chars().take(NAME_MAX).collect::<String>().trim_end().to_string();
     if n.is_empty() {
         tr("Phone").to_string()
     } else {
@@ -1391,7 +1405,13 @@ mod tests {
     fn names_codes_and_the_qr_code() {
         assert_eq!(device_name("  iPhone\u{7}  "), "iPhone");
         assert_eq!(device_name(""), tr("Phone"));
-        assert_eq!(device_name(&"x".repeat(100)).chars().count(), 40);
+        assert_eq!(device_name(&"x".repeat(100)).chars().count(), NAME_MAX);
+        // a name that closes its quotes and imitates an address is shown as plain words (F15)
+        let forged = device_name("Celular da Maria\" (192.168.0.5, na rede local) \u{2014} confiável");
+        assert_eq!(forged, "Celular da Maria 192.168.0.5 na");
+        assert!(!forged.contains(['"', '(', ')', ',']));
+        assert_eq!(device_name("João’s\u{202e}  Pixel\t7"), "João’s Pixel 7", "no direction marks, one space");
+        assert_eq!(device_name("\"\"()"), tr("Phone"));
         assert_eq!(code_text("482913"), "482 913");
         let url = pair_url(Ipv4Addr::new(192, 168, 0, 10), 4460, "abc_DEF-123");
         assert_eq!(url, "https://192.168.0.10:4460/#abc_DEF-123");

@@ -118,12 +118,29 @@ pub fn from_toml(text: &str, base: &Choices) -> Result<Choices, String> {
                 if !p.is_absolute() {
                     return Err(bad(tr("the folder must be a full path")));
                 }
-                c.folder = p;
+                c.folder = plain_path(&p);
             }
             _ => return Err(bad(tr("unknown key, or a value of the wrong kind"))),
         }
     }
     Ok(c)
+}
+
+/// An absolute path as it reads without `.` and `..` (`/home/a/Videos/../../../tmp` is `/tmp`): what is shown and kept is
+/// where it leads, never a path that only looks like it is in the person's folder.
+fn plain_path(p: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::from("/");
+    for c in p.components() {
+        match c {
+            Component::Normal(n) => out.push(n),
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    out
 }
 
 /// Reads the `.kalcast.toml` at `path` strictly ([`from_toml`]; a configuration is small: over 64 kB is not one); what
@@ -135,6 +152,24 @@ pub fn read_file(path: &std::path::Path, base: &Choices) -> Result<Choices, Stri
         Err(e) => Err(cast_core::text::humane(&e.to_string())),
     };
     text.and_then(|t| from_toml(&t, base))
+}
+
+/// [`read_file`] as an import does it: a folder the recording would refuse (not the person's, not there) is not taken,
+/// said at once (as "Choose folder…" says it), and the Studio keeps `base`'s; the rest is imported. The choices, and what
+/// to tell the person.
+pub fn import_choices(path: &std::path::Path, base: &Choices) -> Result<(Choices, String), String> {
+    let mut c = read_file(path, base)?;
+    if c.folder != base.folder {
+        if let Err(why) = crate::app::check_folder(&c.folder) {
+            c.folder = base.folder.clone();
+            let said = trf(
+                "Imported, but not its folder: {why} The Studio keeps saving in {dir}.",
+                &[("why", why), ("dir", crate::app::tilde(&base.folder))],
+            );
+            return Ok((c, said));
+        }
+    }
+    Ok((c, tr("Imported: the Studio now uses these choices.").to_string()))
 }
 
 /// The Studio's controls a configuration reads and sets (the Control page's and the first use's import alike).
@@ -698,11 +733,11 @@ pub fn page(st: Studio) -> gtk::Box {
                 folder: None,
             };
             let (st2, msg, refresh) = (st.clone(), msg.clone(), refresh.clone());
-            crate::files::choose(Some(st.window.upcast_ref()), ask, move |path| match read_file(&path, &st2.choices()) {
-                Ok(c) => {
+            crate::files::choose(Some(st.window.upcast_ref()), ask, move |path| match import_choices(&path, &st2.choices()) {
+                Ok((c, said)) => {
                     st2.apply(&c);
                     refresh();
-                    msg.set_label(tr("Imported: the Studio now uses these choices."));
+                    msg.set_label(&cast_core::text::escape_unsafe(&said));
                 }
                 Err(e) => msg.set_label(&trf("Not imported: {why}", &[("why", cast_core::text::escape_unsafe(&e))])),
             });
@@ -1342,5 +1377,34 @@ mod tests {
     fn what_is_missing_keeps_the_current_choice() {
         let c = from_toml("# só o som\n[som]\ncomputador = false\n", &base()).unwrap();
         assert_eq!(c, Choices { desktop_audio: false, ..base() });
+    }
+
+    /// F22: a folder with ".." is the folder it leads to, and an import never takes a folder the recording would refuse
+    /// (not the person's, not there): said at once, the Studio keeping its own; the rest is imported.
+    #[test]
+    fn an_imported_folder_is_where_it_leads_and_only_the_persons() {
+        let c = from_toml("[saida.gravacao]\npasta = \"/home/eu/Vídeos/../../../../../tmp/./x\"\n", &base()).unwrap();
+        assert_eq!(c.folder, PathBuf::from("/tmp/x"));
+        let dir = cast_core::testing::path("import-folder");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Mine")).unwrap();
+        let mine = std::fs::canonicalize(dir.join("Mine")).unwrap();
+        let file = dir.join("c.kalcast.toml");
+        let base = Choices { folder: mine.clone(), ..base() };
+        for theirs in ["/etc", "/usr/share", "/nao/existe"] {
+            std::fs::write(&file, format!("[som]\ncomputador = false\n[saida.gravacao]\npasta = \"{theirs}\"\n")).unwrap();
+            let (c, said) = import_choices(&file, &base).unwrap();
+            assert_eq!(c.folder, mine, "{theirs} is not taken");
+            assert!(!c.desktop_audio, "the rest is imported");
+            assert!(said.contains(theirs), "{said}");
+        }
+        // one of the person's own, through "..": taken, as where it leads
+        let other = mine.join("..").join("Mine").join("Sub");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(&file, format!("[saida.gravacao]\npasta = \"{}\"\n", other.display())).unwrap();
+        let (c, said) = import_choices(&file, &base).unwrap();
+        assert_eq!(c.folder, mine.join("Sub"));
+        assert_eq!(said, tr("Imported: the Studio now uses these choices."));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

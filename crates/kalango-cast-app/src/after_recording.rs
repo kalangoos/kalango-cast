@@ -629,7 +629,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             let note = note.clone();
             glib::spawn_future_local(async move {
                 if let Ok(Err(why)) = rx.recv().await {
-                    note.set_label(&trf("Could not save: {why}", &[("why", why)]));
+                    note.set_label(&trf("Could not save: {why}", &[("why", cast_core::text::humane(&why))]));
                     note.set_visible(true);
                 }
             });
@@ -953,17 +953,19 @@ fn export(win: &gtk::Window, recording: &Path, kind: Kind, note: &gtk::Label, bu
     say(tr("Reading the recording…"));
     let buttons: Vec<gtk::Button> = buttons.iter().map(|(b, _)| b.clone()).collect();
     buttons.iter().for_each(|b| b.set_sensitive(false));
-    let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
+    let (tx, rx) = async_channel::bounded::<Result<(String, crate::otio_export::Made), String>>(1);
     let path = recording.to_path_buf();
     std::thread::spawn(move || {
-        let _ = tx.send_blocking(kind.export(&path));
+        let _ = tx.send_blocking(kind.export_made(&path));
     });
     let (win, note, recording) = (win.clone(), note.clone(), recording.to_path_buf());
     glib::spawn_future_local(async move {
         let Ok(made) = rx.recv().await else { return };
         buttons.iter().for_each(|b| b.set_sensitive(true));
-        let text = match made {
-            Ok(text) => text,
+        // (the files made for it, the OTIO's sound tracks, go unless the project file is written: cancelled, they go
+        // with the dialog)
+        let (text, files) = match made {
+            Ok(made) => made,
             Err(why) => {
                 note.set_label(&why);
                 return;
@@ -986,8 +988,14 @@ fn export(win: &gtk::Window, recording: &Path, kind: Kind, note: &gtk::Label, bu
             glib::spawn_future_local(async move {
                 let Ok(done) = rx.recv().await else { return };
                 note.set_label(&match done {
-                    Ok(()) => trf("Saved {file}. {how}", &[("file", file_name(&target)), ("how", kind.how_to_open().to_string())]),
-                    Err(why) => trf("Could not save: {why}", &[("why", why)]),
+                    Ok(()) => {
+                        files.keep();
+                        trf("Saved {file}. {how}", &[("file", file_name(&target)), ("how", kind.how_to_open().to_string())])
+                    }
+                    Err(why) => {
+                        drop(files);
+                        trf("Could not save: {why}", &[("why", cast_core::text::humane(&why))])
+                    }
                 });
                 note.set_visible(true);
             });

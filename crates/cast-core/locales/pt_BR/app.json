@@ -1436,5 +1436,11 @@
   "{sources} have sent no new picture for a while: the recording keeps showing their last ones. If something on them should be moving, their capture stopped (a screen turned off or locked, a window minimised): stop and record again": "{sources} não mandam imagem nova há algum tempo: a gravação continua mostrando as últimas. Se algo nelas devia estar se mexendo, a captura parou (tela desligada ou bloqueada, janela minimizada): pare e grave de novo",
   "{source} sends pictures again": "{source} voltou a mandar imagens",
   "{sources} send pictures again": "{sources} voltaram a mandar imagens",
-  "The microphone is back: what it captures is recorded again": "O microfone voltou: o que ele capta volta a ser gravado"
+  "The microphone is back: what it captures is recorded again": "O microfone voltou: o que ele capta volta a ser gravado",
+  "Already paused.": "Já está pausada.",
+  "{request} is not answered by Kalango Cast.": "O Kalango Cast não responde a {request}.",
+  "the program that asked has disconnected": "o programa que pediu se desconectou",
+  "The program connected by obs-websocket that asked has disconnected: nothing was done.": "O programa conectado pelo obs-websocket que pediu se desconectou: nada foi feito.",
+  "Too many tries from here: try again later.": "Tentativas demais daqui: tente de novo mais tarde.",
+  "Imported, but not its folder: {why} The Studio keeps saving in {dir}.": "Importado, menos a pasta: {why} O Estúdio continua salvando em {dir}."
 }

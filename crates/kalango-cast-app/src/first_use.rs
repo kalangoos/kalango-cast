@@ -375,13 +375,13 @@ impl Studio {
 /// card among `cards`; what `note` says is how it went. The profile imported, or why not.
 fn import_into(st: &Studio, cards: &[(Profile, gtk::ToggleButton)], note: &gtk::Label, path: &std::path::Path) -> Result<Profile, String> {
     let widgets = st.widgets();
-    match crate::control::read_file(path, &widgets.choices()) {
-        Ok(c) => {
+    match crate::control::import_choices(path, &widgets.choices()) {
+        Ok((c, said)) => {
             widgets.apply(&c);
             if let Some((_, b)) = cards.iter().find(|(p, _)| *p == c.profile) {
                 b.set_active(true);
             }
-            note.set_label(tr("Imported: the Studio now uses these choices."));
+            note.set_label(&cast_core::text::escape_unsafe(&said));
             Ok(c.profile)
         }
         Err(e) => {
