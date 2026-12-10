@@ -3335,6 +3335,18 @@ fn describe_scene_sources(scene: &Scene, found: &Seen) -> String {
     seen.join("; ")
 }
 
+/// What the meters ask, one whole sentence for each set of sounds (a sound's name put into another sentence came out as
+/// "de o microfone" in Portuguese).
+fn levels_question(mic: bool, computer: bool) -> &'static str {
+    match (mic, computer) {
+        (true, true) => {
+            n_("Show the sound levels of the microphone and of the computer's sound in Kalango Cast's meters. Nothing is recorded, kept or sent.")
+        }
+        (true, false) => n_("Show the sound levels of the microphone in Kalango Cast's meters. Nothing is recorded, kept or sent."),
+        _ => n_("Show the sound levels of the computer's sound in Kalango Cast's meters. Nothing is recorded, kept or sent."),
+    }
+}
+
 /// What request `o` records, as the person reads it: a scene's every source (its scene and the ones it may switch to,
 /// each once), or the one source (`window`: the app and title of the one window recorded; `found`: what the
 /// compositor and PipeWire told about the other sources, a scene's windows and the cameras).
@@ -3629,18 +3641,7 @@ impl Daemon {
             scopes: asks.scopes(),
             ..Facts::default()
         };
-        let what = trf(
-            "Show the sound levels of {sounds} in Kalango Cast's meters. Nothing is recorded, kept or sent.",
-            &[(
-                "sounds",
-                match (sounds.mic, sounds.computer) {
-                    (true, true) => tr("the microphone and the computer's sound"),
-                    (true, false) => tr("the microphone"),
-                    _ => tr("the computer's sound"),
-                }
-                .to_string(),
-            )],
-        );
+        let what = tr(levels_question(sounds.mic, sounds.computer)).to_string();
         let _asking = lock(&self.asking);
         self.prompt_gate(&key, requester, None, exe, &asks)?;
         match self.check_consent(key, what, facts, requester, None, exe, &asks)? {
@@ -5232,6 +5233,21 @@ pub fn request(socket: &Path, method: &str, params: Value) -> std::io::Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The meters' question reads as good Portuguese for every set of sounds, and names those sounds only (a sound's
+    /// name put into another sentence came out as "níveis de som de o microfone").
+    #[test]
+    fn the_meters_question_is_good_portuguese_for_every_set_of_sounds() {
+        let pt = cast_core::i18n::catalog(Some("pt_BR"));
+        for (mic, computer) in [(true, true), (true, false), (false, true)] {
+            let said = pt.get(levels_question(mic, computer)).unwrap_or_else(|| panic!("{mic} {computer}: no pt_BR"));
+            for wrong in [" de o ", " de a ", " de os ", " de as ", " em o ", " em a "] {
+                assert!(!said.contains(wrong), "{said}");
+            }
+            assert_eq!(said.contains("microfone"), mic, "{said}");
+            assert_eq!(said.contains("som do computador"), computer, "{said}");
+        }
+    }
     use std::sync::atomic::AtomicUsize;
 
     /// Ends the test thread's watch when the test ends (its thread's locals are dropped then).
