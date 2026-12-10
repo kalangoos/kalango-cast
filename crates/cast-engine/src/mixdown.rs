@@ -187,7 +187,7 @@ impl Limiter {
     }
 
     fn run(&mut self, pcm: &mut [f32]) {
-        for lr in pcm.chunks_exact_mut(CH) {
+        for lr in pcm.as_chunks_mut::<CH>().0 {
             // (a broken sample never reaches the encoder)
             for s in lr.iter_mut().filter(|s| !s.is_finite()) {
                 *s = 0.0;

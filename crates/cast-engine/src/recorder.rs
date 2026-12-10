@@ -4136,7 +4136,7 @@ mod tests {
             if v.len() < start + pcm.len() / 2 {
                 v.resize(start + pcm.len() / 2, f32::NAN);
             }
-            for (i, lr) in pcm.chunks_exact(2).enumerate() {
+            for (i, lr) in pcm.as_chunks::<2>().0.iter().enumerate() {
                 assert_eq!(lr[0], lr[1], "{what}: track {track}: both channels alike");
                 assert!(v[start + i].is_nan(), "{what}: track {track} given sample {} twice", start + i);
                 v[start + i] = lr[0];

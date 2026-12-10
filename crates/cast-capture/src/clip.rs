@@ -259,6 +259,9 @@ pub fn read_pictures(
     }
 }
 
+/// A sound track's sink, and its stream's id.
+type SoundSink = (gst_app::AppSink, Option<String>);
+
 /// Reads the sound of `path` from `from` to `to`: 48 kHz stereo, interleaved, as long as the stretch (silence where there
 /// is none); empty when the file has no sound. Never louder than full. With `track` (a track's id: a recording's mix,
 /// which has every sound in it), that track alone; without, or when no stream is that track, every sound track mixed.
@@ -271,7 +274,7 @@ pub fn read_sound(path: &Path, (from, to): (Duration, Duration), track: Option<u
         .field("channels", CHANNELS as i32)
         .build();
     // each sound track's sink, and its stream's id (the demuxer's, ending in its track's: "…/002", "…/002:<uid>")
-    let sinks: std::sync::Arc<Mutex<Vec<(gst_app::AppSink, Option<String>)>>> = Default::default();
+    let sinks: std::sync::Arc<Mutex<Vec<SoundSink>>> = Default::default();
     let reading = {
         let sinks = sinks.clone();
         open(path, move |pipeline, pad, video| {
@@ -285,7 +288,7 @@ pub fn read_sound(path: &Path, (from, to): (Duration, Duration), track: Option<u
         })?
     };
     reading.go(from, to, cancel)?;
-    let sinks: Vec<(gst_app::AppSink, Option<String>)> = lock(&sinks).clone();
+    let sinks: Vec<SoundSink> = lock(&sinks).clone();
     if sinks.is_empty() {
         return Ok(Vec::new());
     }
