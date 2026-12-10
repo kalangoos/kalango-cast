@@ -26,8 +26,11 @@ use serde_json::{json, Value};
 use crate::planned::{caps, empty_panel, header, page_root, wrap};
 use crate::ui::widgets::{hbox, label, line_height, vbox};
 
-/// What came just before, for the comparison.
-const BEFORE_S: f64 = 60.0;
+/// What came just before, for the comparison: the sentences of the 45 s before (with the real model, 30 s were too
+/// little to know the subject by, and a minute held the subject before it too).
+const BEFORE_S: f64 = 45.0;
+/// Less than this said before a sentence (the first words): nothing to compare it with yet.
+const LEAST_BEFORE_S: f64 = 10.0;
 /// No other chapter this soon after one (a subject announced in one line and started in the next is one chapter).
 const COOLDOWN_S: f64 = 45.0;
 /// A summary at most this often.
@@ -38,14 +41,16 @@ pub fn in_cooldown(at: f64, last: f64) -> bool {
     at - last < COOLDOWN_S
 }
 
-/// The next line worth asking the model about (each once, in order): lines with nothing before them (the first words)
-/// or just after a chapter (one subject is one chapter) are passed over. Moves `judged` past what it looked at.
-pub fn next_judgement(lines: &[(f64, String)], judged: &mut f64, last_chapter: f64) -> Option<(Vec<Value>, Vec<Value>, f64)> {
+/// The next sentence worth asking the model about (each once, in order): sentences with too little said before them
+/// (the first words) or just after a chapter (one subject is one chapter) are passed over. Moves `judged` past what it
+/// looked at.
+pub fn next_judgement(lines: &[(f64, String)], judged: &mut f64, last_chapter: f64) -> Option<Window> {
     loop {
-        let (before, now, at) = next_window(lines, *judged)?;
-        *judged = at;
-        if !before.is_empty() && !in_cooldown(at, last_chapter) {
-            return Some((before, now, at));
+        let w = next_window(lines, *judged)?;
+        *judged = w.at;
+        let said_before = w.before.first().and_then(|b| b["at_s"].as_f64()).map_or(0.0, |first| w.at - first);
+        if said_before >= LEAST_BEFORE_S && !in_cooldown(w.at, last_chapter) {
+            return Some(w);
         }
     }
 }
@@ -56,7 +61,9 @@ pub fn next_judgement(lines: &[(f64, String)], judged: &mut f64, last_chapter: f
 /// Director for the rest of the recording, and a mark far from anything said is no chapter.
 pub fn chapter_at(at: f64, times: &[f64]) -> Option<f64> {
     let (first, last) = (times.iter().copied().fold(f64::INFINITY, f64::min), times.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-    if !at.is_finite() || times.is_empty() || at < first || at > last + PIECE_S {
+    // (a hair before the first is it: a moment read back from the model's JSON may come one bit short, 101.33333333333331
+    // for 101.33333333333333, and the sentences' moments are seldom whole seconds)
+    if !at.is_finite() || times.is_empty() || at < first - 0.01 || at > last + PIECE_S {
         return None;
     }
     times.iter().copied().min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()))
@@ -109,18 +116,85 @@ fn as_json(l: &[&(f64, String)]) -> Vec<Value> {
     l.iter().map(|(at, t)| json!({"at_s": at, "texto": t})).collect()
 }
 
-/// Lines judged together: caption pieces are 4 s, too short alone; with the real model, three (12 s) found the change of
-/// subject exactly at its first line, and two missed it.
-const WINDOW_LINES: usize = 3;
+/// The longest a sentence is let grow when nothing ends it (captions with no full stop): it is judged then.
+const LONGEST_SENTENCE_S: f64 = 16.0;
 
-/// The next line to judge (each once, in order): (the minute before it, it and the lines after it, its moment). It waits
-/// until those lines came.
-pub fn next_window(lines: &[(f64, String)], judged: f64) -> Option<(Vec<Value>, Vec<Value>, f64)> {
-    let i = lines.iter().position(|(at, _)| *at > judged)?;
-    let now: Vec<&(f64, String)> = lines.get(i..i + WINDOW_LINES)?.iter().collect();
-    let line = &lines[i];
-    let before: Vec<&(f64, String)> = lines[..i].iter().filter(|(at, _)| *at >= line.0 - BEFORE_S).collect();
-    Some((as_json(&before), as_json(&now), line.0))
+/// Whether a caption word ends a sentence. "..." and "…" do not: the captions end a piece cut mid-sentence with them.
+fn ends_sentence(word: &str) -> bool {
+    word.ends_with(['.', '!', '?']) && !word.ends_with("..")
+}
+
+/// What was said, as whole sentences: (its moment, its text), in order. A sentence's moment is the line it starts in,
+/// moved on by how far into the line's piece its first word is (a subject often starts mid-piece: "…puta. Mudando
+/// completamente de assunto,"). The last one only once it ended: a full stop, a silence after it, or too long.
+pub fn sentences(lines: &[(f64, String)]) -> Vec<(f64, String)> {
+    let mut out = Vec::new();
+    let (mut start, mut words): (f64, Vec<&str>) = (0.0, Vec::new());
+    for (n, (at, text)) in lines.iter().enumerate() {
+        let all: Vec<&str> = text.split_whitespace().collect();
+        for (k, w) in all.iter().enumerate() {
+            let moment = at + PIECE_S * k as f64 / all.len() as f64;
+            if words.is_empty() {
+                start = moment;
+            }
+            words.push(w);
+            if ends_sentence(w) || moment - start >= LONGEST_SENTENCE_S {
+                out.push((start, words.join(" ")));
+                words.clear();
+            }
+        }
+        // a silence after it ends it too (no line came for a while)
+        let silence = lines.get(n + 1).is_some_and(|(next, _)| next - at > PIECE_S + 2.0);
+        if silence && !words.is_empty() {
+            out.push((start, words.join(" ")));
+            words.clear();
+        }
+    }
+    out
+}
+
+/// What is said after the sentence judged, for the chapter's title (as the highlights name a moment of whole sentences):
+/// its sentences that start this soon after it. One sentence alone was too little ("Let's switch to history now." was
+/// titled "História do Brasil").
+const AFTER_S: f64 = 12.0;
+/// The judgement waits until something is said this long after the sentence's start (its title then has the sentences
+/// after it).
+const WAIT_AFTER_S: f64 = 8.0;
+
+/// One question to the Director: is `now` a new subject after `before`?
+#[derive(Debug)]
+pub struct Window {
+    /// The sentences of the [`BEFORE_S`] before it.
+    pub before: Vec<Value>,
+    /// The sentence judged.
+    pub now: Vec<Value>,
+    /// The sentences right after it ([`AFTER_S`]), for the title.
+    pub after: Vec<Value>,
+    /// Its moment.
+    pub at: f64,
+}
+
+impl Window {
+    /// The question as kalango-agente's `diretor` reads it.
+    pub fn question(&self) -> Value {
+        json!({"antes": self.before, "agora": self.now, "depois": self.after})
+    }
+}
+
+/// The next sentence to judge (each once, in order), with what was said before and right after it. One whole sentence,
+/// like the highlights' moments: B made of caption pieces (three, 12 s) began mid-sentence, mixed the end of a subject
+/// with the next one's start, and the model said "the same subject" to everything. It waits until the sentence ended and
+/// something was said [`WAIT_AFTER_S`] after its start.
+pub fn next_window(lines: &[(f64, String)], judged: f64) -> Option<Window> {
+    let all = sentences(lines);
+    let i = all.iter().position(|(at, _)| *at > judged)?;
+    let at = all[i].0;
+    if !all[i + 1..].iter().any(|(t, _)| *t >= at + WAIT_AFTER_S) {
+        return None;
+    }
+    let before: Vec<&(f64, String)> = all[..i].iter().filter(|(t, _)| *t >= at - BEFORE_S).collect();
+    let after: Vec<&(f64, String)> = all[i + 1..].iter().filter(|(t, _)| *t < at + AFTER_S).collect();
+    Some(Window { before: as_json(&before), now: as_json(&[&all[i]]), after: as_json(&after), at })
 }
 
 /// "1:05", "1:02:03".
@@ -1685,8 +1759,8 @@ pub fn page() -> gtk::Box {
                 return;
             }
             let s2 = &mut *st;
-            let Some((before, now, _at)) = next_judgement(&s2.lines, &mut s2.judged, s2.last_chapter) else { return };
-            let times: Vec<f64> = now.iter().filter_map(|v| v["at_s"].as_f64()).collect();
+            let Some(window) = next_judgement(&s2.lines, &mut s2.judged, s2.last_chapter) else { return };
+            let times: Vec<f64> = window.now.iter().filter_map(|v| v["at_s"].as_f64()).collect();
             st.busy = true;
             let (session, recording) = (st.session, st.target());
             drop(st);
@@ -1694,7 +1768,7 @@ pub fn page() -> gtk::Box {
             let (proposal_row, done_row, add_history, select) = (proposal_row.clone(), done_row.clone(), add_history.clone(), select.clone());
             let save_clip = save_clip.clone();
             off_thread(
-                move || ask(&bin, &json!({"antes": before, "agora": now})),
+                move || ask(&bin, &window.question()),
                 move |r| {
                     if !state.borrow_mut().answered(session) {
                         // asked about a recording that is over: its answer is not this one's
@@ -1980,8 +2054,9 @@ mod tests {
         assert_eq!(captions_title(&crate::captions::Status { language: "en".into(), ..Default::default() }), "English");
     }
 
+    /// A sentence a line.
     fn lines(at: &[f64]) -> Vec<(f64, String)> {
-        at.iter().map(|t| (*t, format!("fala {t}"))).collect()
+        at.iter().map(|t| (*t, format!("fala {t}."))).collect()
     }
 
     fn names(n: &[&str]) -> Vec<String> {
@@ -2810,6 +2885,7 @@ mod tests {
             assert_eq!(chapter_at(bad, &times), None, "{bad}");
         }
         assert_eq!(chapter_at(60.0, &[]), None);
+        assert_eq!(chapter_at(101.33333333333331, &[101.33333333333333]), Some(101.33333333333333), "one bit short is the sentence");
         // the answer as the page reads it
         assert_eq!(chapter_of(&json!({"novo": true, "at_s": 64.2, "titulo": "Pão"}), &times), Some((64.0, "Pão".to_string())));
         assert_eq!(chapter_of(&json!({"novo": true, "at_s": 1e12, "titulo": "Pão"}), &times), None, "the silencing moment");
@@ -2827,19 +2903,54 @@ mod tests {
     }
 
     #[test]
-    fn each_line_is_judged_once_with_the_next_and_the_minute_before() {
-        let l = lines(&[0.0, 4.0]);
-        assert!(next_window(&l, -1.0).is_none(), "the lines after it have not come yet");
+    fn each_sentence_is_judged_once_with_what_was_said_before() {
         let l = lines(&(0..30).map(|i| i as f64 * 4.0).collect::<Vec<_>>());
-        let (before, now, at) = next_window(&l, -1.0).unwrap();
-        assert!(before.is_empty(), "the first line has nothing before it");
-        assert_eq!((now.len(), at), (3, 0.0));
-        let (before, now, at) = next_window(&l, 64.0).unwrap();
-        assert_eq!(at, 68.0, "the next line after the one judged");
-        assert_eq!((now[0]["at_s"].clone(), now[2]["at_s"].clone()), (json!(68.0), json!(76.0)));
-        assert_eq!(before.first().unwrap()["at_s"], 8.0, "the minute before");
-        assert_eq!(before.last().unwrap()["at_s"], 64.0);
-        assert!(next_window(&l, 108.0).is_none(), "the last lines wait for two after them");
+        let w = next_window(&l, -1.0).unwrap();
+        assert!(w.before.is_empty(), "the first sentence has nothing before it");
+        assert_eq!((w.now.len(), w.at), (1, 0.0));
+        let w = next_window(&l, 64.0).unwrap();
+        assert_eq!(w.at, 68.0, "the next sentence after the one judged");
+        assert_eq!(w.now, vec![json!({"at_s": 68.0, "texto": "fala 68."})]);
+        assert_eq!(w.before.first().unwrap()["at_s"], 24.0, "the 45 s before");
+        assert_eq!(w.before.last().unwrap()["at_s"], 64.0);
+        assert_eq!(w.after, vec![json!({"at_s": 72.0, "texto": "fala 72."}), json!({"at_s": 76.0, "texto": "fala 76."})], "the 12 s after");
+        assert_eq!(w.question()["depois"], json!(w.after));
+        assert_eq!(next_window(&l, 104.0).unwrap().at, 108.0);
+        assert!(next_window(&l, 108.0).is_none(), "the last ones wait for what is said 8 s after them");
+    }
+
+    /// The sentences of the captions: a subject that starts mid-piece starts there (its moment by how far into the piece
+    /// it is), a piece cut mid-sentence ("e...") goes on in the next, and the last waits until it ends.
+    #[test]
+    fn the_captions_are_read_as_whole_sentences() {
+        let l = |v: &[(f64, &str)]| v.iter().map(|(a, t)| (*a, t.to_string())).collect::<Vec<_>>();
+        let said = l(&[
+            (0.0, "Primeiro a gente escolhe os switches, depois solda tudo na placa e..."),
+            (4.0, "final testa cada tecla. É um projeto divertido."),
+            (8.0, "Cuporra seu filho da puta. Mudando completamente de assunto,"),
+            (12.0, "agora vou ensinar uma receita de bolo de chocolate. Primeiro separo..."),
+        ]);
+        let s = sentences(&said);
+        let texts: Vec<&str> = s.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Primeiro a gente escolhe os switches, depois solda tudo na placa e... final testa cada tecla.",
+                "É um projeto divertido.",
+                "Cuporra seu filho da puta.",
+                "Mudando completamente de assunto, agora vou ensinar uma receita de bolo de chocolate.",
+            ],
+            "the last (\"Primeiro separo...\") has not ended"
+        );
+        // "Mudando" is the 6th of the 9 words of the piece at 8 s; "É", the 5th of 8 of the one at 4 s
+        assert!((s[3].0 - (8.0 + 4.0 * 5.0 / 9.0)).abs() < 1e-9, "{}", s[3].0);
+        assert!((s[1].0 - 6.0).abs() < 1e-9, "{}", s[1].0);
+        assert_eq!(s[0].0, 0.0);
+        // a silence ends one; one with no full stop is cut once it is long
+        let s = sentences(&l(&[(0.0, "bom dia"), (10.0, "tudo bem")]));
+        assert_eq!(s, vec![(0.0, "bom dia".to_string())]);
+        let s = sentences(&l(&[(0.0, "a b"), (4.0, "c d"), (8.0, "e f"), (12.0, "g h"), (16.0, "i j")]));
+        assert_eq!(s, vec![(0.0, "a b c d e f g h i".to_string())]);
     }
 
     // the GTK thread the page tests share (GTK refuses a second thread)
@@ -3018,17 +3129,67 @@ mod tests {
         assert!(for_recording(json!({"at_s": 1.0}), &None).get("path").is_none());
     }
 
+    /// F20, a measure with the real model (`KALANGO_AGENTE`, its LFM3 1.7B): the Director over three recordings with
+    /// known changes of subject (tests-data/assuntos-diretor.tsv: a vlog and a podcast in Portuguese, a class in
+    /// English), as it runs during a recording — each sentence once, the cooldown after a chapter. A change is marked when
+    /// a chapter falls on its sentence or the next (at most 8 s after it); any other chapter is a false one. Before: one
+    /// of the 8 changes marked (the model said "the same subject" to everything).
+    #[test]
+    #[ignore = "a measure with the real model (KALANGO_AGENTE)"]
+    fn the_director_marks_the_changes_of_subject_with_the_real_model() {
+        let bin = crate::captions::transcriber().expect("KALANGO_AGENTE");
+        let mut texts: Vec<(String, Vec<(f64, String)>, Vec<f64>)> = Vec::new();
+        for row in include_str!("../tests-data/assuntos-diretor.tsv").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = row.splitn(3, '\t').collect();
+            if texts.last().is_none_or(|(n, _, _)| n != f[0]) {
+                texts.push((f[0].to_string(), Vec::new(), Vec::new()));
+            }
+            let t = texts.last_mut().unwrap();
+            if f[1] == "troca" {
+                t.2.push(f[2].parse().unwrap());
+            } else {
+                t.1.push((f[1].parse().unwrap(), f[2].to_string()));
+            }
+        }
+        let (mut marked, mut changes, mut false_ones) = (0, 0, 0);
+        for (name, lines, truth) in &texts {
+            let (mut judged, mut last) = (-1.0, f64::NEG_INFINITY);
+            let mut chapters = Vec::new();
+            while let Some(w) = next_judgement(lines, &mut judged, last) {
+                let times: Vec<f64> = w.now.iter().filter_map(|v| v["at_s"].as_f64()).collect();
+                let v = ask(&bin, &w.question()).expect("the Director answers");
+                if let Some((at, title)) = chapter_of(&v, &times) {
+                    last = at;
+                    chapters.push((at, title));
+                }
+            }
+            let mut hit = vec![false; truth.len()];
+            let mut wrong = Vec::new();
+            for (at, title) in &chapters {
+                match truth.iter().position(|c| (-0.01..=8.0).contains(&(at - c))) {
+                    Some(k) if !hit[k] => hit[k] = true,
+                    _ => wrong.push(format!("{} {title}", clock(*at))),
+                }
+            }
+            let n = hit.iter().filter(|h| **h).count();
+            eprintln!("{name}: {n} of {} changes marked, {} false {wrong:?}; chapters {chapters:?}", truth.len(), wrong.len());
+            (marked, changes, false_ones) = (marked + n, changes + truth.len(), false_ones + wrong.len());
+        }
+        eprintln!("TOTAL: {marked} of {changes} changes marked, {false_ones} false chapters");
+        assert!(marked * 4 >= changes * 3, "at least 3 changes in 4 marked: {marked} of {changes}");
+        assert!(false_ones <= 1, "{false_ones} false chapters");
+    }
+
     #[test]
     fn the_model_is_asked_only_about_lines_worth_it() {
-        let l: Vec<(f64, String)> = (0..30).map(|i| (i as f64 * 4.0, format!("fala {i}"))).collect();
+        let l: Vec<(f64, String)> = (0..30).map(|i| (i as f64 * 4.0, format!("fala {i}."))).collect();
         let mut judged = -1.0;
-        // the first line has nothing before it: the next one is the first asked about
-        let (_, _, at) = next_judgement(&l, &mut judged, f64::NEG_INFINITY).unwrap();
-        assert_eq!(at, 4.0);
+        // the first words have nothing (or too little) before them: the first sentence with 10 s said before it is the
+        // first asked about
+        assert_eq!(next_judgement(&l, &mut judged, f64::NEG_INFINITY).unwrap().at, 12.0);
         // a chapter at 36 s: nothing is asked about until 45 s after it
         let mut judged = 36.0;
-        let (_, _, at) = next_judgement(&l, &mut judged, 36.0).unwrap();
-        assert_eq!(at, 84.0, "the first line 45 s after the chapter");
+        assert_eq!(next_judgement(&l, &mut judged, 36.0).unwrap().at, 84.0, "the first sentence 45 s after the chapter");
         assert!(undone(&json!({"removed": true})));
         assert!(!undone(&json!({"removed": false})));
     }
