@@ -1086,7 +1086,9 @@ impl App {
         let preset = self.model.borrow().profile.preset();
         self.w.desktop_switch.set_active(preset.desktop_audio);
         self.w.mic_switch.set_active(preset.mic);
-        self.w.replay_check.set_active(preset.replay);
+        // the replay buffer as the person left it for this profile (kept), else the profile's own
+        let replay = crate::performance::kept_replay(self.model.borrow().profile).unwrap_or(preset.replay);
+        crate::performance::applying_profile(|| self.w.replay_check.set_active(replay));
     }
 
     /// Starts (or finds) the daemon without blocking the window.

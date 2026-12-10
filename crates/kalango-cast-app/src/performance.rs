@@ -1,7 +1,8 @@
 //! "Desempenho" (page "34 · Kalango Cast", frame "Desempenho"): what the recording costs, read live. The indicators and
 //! the frame path come from the engine's `record.status` while it records; GPU and VRAM from NVML, CPU from
 //! `/proc/stat` (sampled each second while the page is open); the encoders from `cast_encode::probe`; the capacity
-//! test runs real encoder sessions (`cast_encode::capacity`); the energy profile is power-profiles-daemon's.
+//! test runs real encoder sessions (`cast_encode::capacity`); the energy profile is power-profiles-daemon's, or (with no
+//! such service) the app's own: how fast the Studio's preview runs.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -428,28 +429,93 @@ fn prefs_path() -> std::path::PathBuf {
     glib::user_config_dir().join("kalango").join("cast").join("desempenho.json")
 }
 
-/// Whether the preview is kept light out of focus, as kept in `path` (on when nothing says otherwise, as drawn).
-fn load_light(path: &std::path::Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.get("light_preview").and_then(Value::as_bool))
-        .unwrap_or(true)
+/// The page's choices kept in `path` (nothing kept, or a broken file: none).
+fn load_prefs(path: &std::path::Path) -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
-/// Keeps the choice in `path` (a new file renamed over it: never half written).
-fn save_light(path: &std::path::Path, on: bool) -> std::io::Result<()> {
+/// Keeps `key` as `value` in `path`, the other choices as they were (a new file renamed over it: never half written).
+fn save_pref(path: &std::path::Path, key: &str, value: Value) -> std::io::Result<()> {
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
     std::fs::create_dir_all(dir)?;
+    let mut all = load_prefs(path);
+    all.insert(key.to_string(), value);
     let tmp = dir.join(format!(".desempenho-{}", std::process::id()));
-    std::fs::write(&tmp, json!({"light_preview": on}).to_string())?;
+    std::fs::write(&tmp, Value::Object(all).to_string())?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
 
+/// Whether the preview is kept light out of focus, as kept in `path` (on when nothing says otherwise, as drawn).
+fn load_light(path: &std::path::Path) -> bool {
+    load_prefs(path).get("light_preview").and_then(Value::as_bool).unwrap_or(true)
+}
+
+/// Keeps the choice in `path`.
+fn save_light(path: &std::path::Path, on: bool) -> std::io::Result<()> {
+    save_pref(path, "light_preview", json!(on))
+}
+
+/// The replay buffer as the person left it for `profile` in `path` (None: never changed there: the profile's own).
+fn load_replay(path: &std::path::Path, profile: crate::model::Profile) -> Option<bool> {
+    load_prefs(path).get("replay")?.get(crate::scenes::profile_key(profile))?.as_bool()
+}
+
+/// Keeps the replay buffer's choice for `profile` in `path` (X09: it went back off at the next start).
+fn save_replay(path: &std::path::Path, profile: crate::model::Profile, on: bool) -> std::io::Result<()> {
+    let mut by_profile = load_prefs(path).get("replay").and_then(Value::as_object).cloned().unwrap_or_default();
+    by_profile.insert(crate::scenes::profile_key(profile).to_string(), json!(on));
+    save_pref(path, "replay", Value::Object(by_profile))
+}
+
+/// Reduced animations as the person chose them in `path` (None: never chosen: the system's).
+fn load_reduced(path: &std::path::Path) -> Option<bool> {
+    load_prefs(path).get("reduced_animations").and_then(Value::as_bool)
+}
+
+/// The app's own energy profile kept in `path`, used while the system has no energy profiles service.
+fn load_energy(path: &std::path::Path) -> Option<String> {
+    load_prefs(path).get("energy").and_then(Value::as_str).filter(|k| PROFILES.contains(k)).map(str::to_string)
+}
+
+/// The replay buffer as the person left it for `profile` (None: the profile's own).
+pub fn kept_replay(profile: crate::model::Profile) -> Option<bool> {
+    load_replay(&prefs_path(), profile)
+}
+
+/// Runs `f` (the profile's switches being set) without taking what it sets for the person's choice.
+pub fn applying_profile(f: impl FnOnce()) {
+    APPLYING.with(|a| a.set(true));
+    f();
+    APPLYING.with(|a| a.set(false));
+}
+
+fn keep(what: std::io::Result<()>) {
+    if let Err(e) = what {
+        crate::say!("kalango-cast-app: {}: {e}", prefs_path().display());
+    }
+}
+
 thread_local! {
     static LIGHT: Cell<Option<bool>> = const { Cell::new(None) };
+    /// The profile's switches are being set (not the person's choice).
+    static APPLYING: Cell<bool> = const { Cell::new(false) };
+    /// The app's own energy profile, while the system has no energy profiles service (None: the system has one, or
+    /// not known yet).
+    static OWN_ENERGY: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The app's own energy profile when the system's is missing (X07: the three buttons were off with a tooltip): what
+/// the light-preview switch and the Saver choice make of it.
+fn own_profile(saver: bool, light: bool) -> &'static str {
+    if saver {
+        "power-saver"
+    } else if light {
+        "balanced"
+    } else {
+        "performance"
+    }
 }
 
 /// Whether the Studio's preview gets lighter while the window is not in focus (the page's switch; read once).
@@ -465,14 +531,14 @@ pub fn light_preview() -> bool {
 
 fn set_light_preview(on: bool) {
     LIGHT.with(|l| l.set(Some(on)));
-    if let Err(e) = save_light(&prefs_path(), on) {
-        crate::say!("kalango-cast-app: {}: {e}", prefs_path().display());
-    }
+    keep(save_light(&prefs_path(), on));
 }
 
-/// Whether the preview runs slow now: the window out of focus (`active` false) and the person keeps it light.
+/// Whether the preview runs slow now: the window out of focus (`active` false) and the person keeps it light; or,
+/// with the app's own energy profile, Saver (always).
 pub fn preview_is_slow(active: bool) -> bool {
-    !active && light_preview()
+    let saver = OWN_ENERGY.with(|e| e.borrow().as_deref() == Some("power-saver"));
+    saver || (!active && light_preview())
 }
 
 /// The Composition stage of a recording started now with the collection of `profile`: its number of scenes and the
@@ -634,6 +700,7 @@ pub fn page(
     let show_stages: ShowStages = {
         let (st_comp, comp_sub, comp_val, st_live, live_sub, live_val) =
             (st_comp.clone(), comp_sub.clone(), comp_val.clone(), st_live.clone(), live_sub.clone(), live_val.clone());
+        let profiles = profiles.clone();
         Rc::new(move |dmabuf: bool, live: Option<&Value>| {
             let profile = profiles.iter().find(|(_, b)| b.is_active()).map_or(crate::model::Profile::Work, |(p, _)| *p);
             match composition(&scenes.borrow(), profile) {
@@ -838,6 +905,14 @@ pub fn page(
         seg_btns.push((key, b));
     }
     energy.append(&seg);
+    // without the system's energy profiles, the three choices are the app's own: what the preview costs
+    let own_note = wrap(
+        tr("This system has no energy profiles service: these three choices are Kalango Cast's own. Performance: the preview at 20 fps always; Balanced: 10 fps out of focus; Saver: 10 fps always."),
+        &["t11", "muted"],
+    );
+    own_note.set_margin_top(8);
+    own_note.set_visible(false);
+    energy.append(&own_note);
     // the rows 26 px apart from 14 px under the choice (the design has three, 30 apart; the replay buffer is a fourth)
     let first_row = Cell::new(true);
     let switch_row = |text: &str, on: bool, live: bool, why: &str| {
@@ -871,11 +946,30 @@ pub fn page(
         "",
     );
     replay.bind_property("active", &replay_sw, "active").bidirectional().sync_create().build();
+    {
+        // the person's choice, for the profile in use, is kept (the profile's own start is not a choice)
+        let profiles = profiles.clone();
+        replay_sw.connect_active_notify(move |sw| {
+            if APPLYING.with(Cell::get) {
+                return;
+            }
+            if let Some((p, _)) = profiles.iter().find(|(_, b)| b.is_active()) {
+                keep(save_replay(&prefs_path(), *p, sw.is_active()));
+            }
+        });
+    }
     let settings = gtk::Settings::default();
+    // a choice made here is kept (X10: back on the system's at the next start); none made: the system's
+    if let (Some(s), Some(r)) = (settings.as_ref(), load_reduced(&prefs_path())) {
+        s.set_gtk_enable_animations(!r);
+    }
     let reduced =
         switch_row(tr("Reduced animations (follows the system)"), settings.as_ref().is_some_and(|s| !s.is_gtk_enable_animations()), true, "");
     if let Some(s) = settings {
-        reduced.connect_active_notify(move |sw| s.set_gtk_enable_animations(!sw.is_active()));
+        reduced.connect_active_notify(move |sw| {
+            s.set_gtk_enable_animations(!sw.is_active());
+            keep(save_pref(&prefs_path(), "reduced_animations", json!(sw.is_active())));
+        });
     }
     bottom.append(&energy);
     body.append(&bottom);
@@ -1037,40 +1131,83 @@ pub fn page(
         });
     }
 
-    // energy
+    // energy: the system's profiles (power-profiles-daemon); without them, the app's own (what its preview costs)
     {
-        let (power_l, all_btns) = (power_l.clone(), seg_btns.clone());
-        let refresh: Rc<dyn Fn()> = Rc::new(move || {
-            let seg_btns = &all_btns;
-            let (power_l, seg_btns) = (power_l.clone(), seg_btns.clone());
-            glib::spawn_future_local(async move {
-                let (profile, battery) = power_state().await;
-                let name = profile.as_deref().filter(|p| PROFILES.contains(p)).map(profile_name).unwrap_or(tr("unknown"));
-                let plug = if battery == Some(true) { tr("on battery") } else { tr("plugged in") };
-                power_l.set_label(&trf("Energy: {profile} · {plug}", &[("profile", name.to_string()), ("plug", plug.to_string())]));
+        // the system's profiles answered last time (the buttons set theirs), else the app's own
+        let system = Rc::new(Cell::new(false));
+        let battery_now: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
+        let show_own: Rc<dyn Fn()> = {
+            let (power_l, seg_btns, light, battery_now) = (power_l.clone(), seg_btns.clone(), light.clone(), battery_now.clone());
+            Rc::new(move || {
+                let saver = OWN_ENERGY.with(|e| e.borrow().as_deref() == Some("power-saver"));
+                let own = own_profile(saver, light.is_active());
+                let plug = if battery_now.get() == Some(true) { tr("on battery") } else { tr("plugged in") };
+                power_l.set_label(&trf(
+                    "Energy: {profile} (Kalango Cast) · {plug}",
+                    &[("profile", profile_name(own).to_string()), ("plug", plug.to_string())],
+                ));
                 for (k, b) in &seg_btns {
-                    if Some(*k) == profile.as_deref() {
+                    if *k == own {
                         b.add_css_class("on");
                     } else {
                         b.remove_css_class("on");
                     }
-                    b.set_sensitive(profile.is_some());
                 }
-                if profile.is_none() {
-                    seg_btns
-                        .iter()
-                        .for_each(|(_, b)| b.set_tooltip_text(Some(tr("The energy profiles service (power-profiles-daemon) is not running."))));
-                }
-            });
-        });
+            })
+        };
+        let refresh: Rc<dyn Fn()> = {
+            let (power_l, seg_btns, own_note, system, show_own, battery_now) =
+                (power_l.clone(), seg_btns.clone(), own_note.clone(), system.clone(), show_own.clone(), battery_now.clone());
+            Rc::new(move || {
+                let (power_l, seg_btns, own_note, system, show_own, battery_now) =
+                    (power_l.clone(), seg_btns.clone(), own_note.clone(), system.clone(), show_own.clone(), battery_now.clone());
+                glib::spawn_future_local(async move {
+                    let (profile, battery) = power_state().await;
+                    battery_now.set(battery);
+                    system.set(profile.is_some());
+                    own_note.set_visible(profile.is_none());
+                    let Some(profile) = profile else {
+                        // the app's own, as kept (Balanced or Performance follow the light-preview switch)
+                        OWN_ENERGY.with(|e| *e.borrow_mut() = Some(load_energy(&prefs_path()).unwrap_or_else(|| "balanced".into())));
+                        return show_own();
+                    };
+                    OWN_ENERGY.with(|e| *e.borrow_mut() = None);
+                    let name = Some(profile.as_str()).filter(|p| PROFILES.contains(p)).map(profile_name).unwrap_or(tr("unknown"));
+                    let plug = if battery == Some(true) { tr("on battery") } else { tr("plugged in") };
+                    power_l.set_label(&trf("Energy: {profile} · {plug}", &[("profile", name.to_string()), ("plug", plug.to_string())]));
+                    for (k, b) in &seg_btns {
+                        if *k == profile {
+                            b.add_css_class("on");
+                        } else {
+                            b.remove_css_class("on");
+                        }
+                    }
+                });
+            })
+        };
         for (key, b) in &seg_btns {
-            let (key, refresh) = (*key, refresh.clone());
+            let (key, refresh, system, show_own, light) = (*key, refresh.clone(), system.clone(), show_own.clone(), light.clone());
             b.connect_clicked(move |_| {
+                if !system.get() {
+                    // the app's own: Saver kept as such; Performance and Balanced are the light-preview switch
+                    OWN_ENERGY.with(|e| *e.borrow_mut() = Some(key.to_string()));
+                    keep(save_pref(&prefs_path(), "energy", json!(key)));
+                    light.set_active(key != "performance");
+                    return show_own();
+                }
                 let refresh = refresh.clone();
                 glib::spawn_future_local(async move {
                     let _ = set_profile(key).await;
                     refresh();
                 });
+            });
+        }
+        {
+            let (system, show_own) = (system.clone(), show_own.clone());
+            light.connect_active_notify(move |_| {
+                if !system.get() {
+                    show_own();
+                }
             });
         }
         let r2 = refresh.clone();
@@ -1316,7 +1453,8 @@ mod tests {
         assert_eq!(live_stage(&json!({})), None, "an old engine's answer");
     }
 
-    /// Out of focus and kept light: slow; in focus, or the choice off: the whole rate.
+    /// Out of focus and kept light: slow; in focus, or the choice off: the whole rate. With the app's own energy
+    /// profile (no system service), Saver is slow even in focus.
     #[test]
     fn the_preview_is_slow_only_out_of_focus_and_when_chosen() {
         LIGHT.with(|l| l.set(Some(true)));
@@ -1324,6 +1462,40 @@ mod tests {
         assert!(!preview_is_slow(true));
         LIGHT.with(|l| l.set(Some(false)));
         assert!(!preview_is_slow(false));
+        OWN_ENERGY.with(|e| *e.borrow_mut() = Some("power-saver".into()));
+        assert!(preview_is_slow(true), "Saver: slow always");
+        OWN_ENERGY.with(|e| *e.borrow_mut() = Some("performance".into()));
+        assert!(!preview_is_slow(false));
+        OWN_ENERGY.with(|e| *e.borrow_mut() = None);
+        assert_eq!(own_profile(true, false), "power-saver");
+        assert_eq!(own_profile(false, true), "balanced");
+        assert_eq!(own_profile(false, false), "performance");
+    }
+
+    /// Every choice of the page is kept, each beside the others (X09, X10: the replay buffer and reduced animations
+    /// were not; writing one never drops another).
+    #[test]
+    fn every_choice_of_the_page_is_kept_beside_the_others() {
+        use crate::model::Profile;
+        let dir = cast_core::testing::path("kalango-cast-app-perf-all");
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("desempenho.json");
+        assert_eq!(load_replay(&f, Profile::Gamer), None, "never changed: the profile's own");
+        assert_eq!(load_reduced(&f), None, "never chosen: the system's");
+        save_replay(&f, Profile::Gamer, true).unwrap();
+        save_light(&f, false).unwrap();
+        save_pref(&f, "reduced_animations", json!(true)).unwrap();
+        save_pref(&f, "energy", json!("power-saver")).unwrap();
+        save_replay(&f, Profile::Work, false).unwrap();
+        assert_eq!(load_replay(&f, Profile::Gamer), Some(true));
+        assert_eq!(load_replay(&f, Profile::Work), Some(false));
+        assert_eq!(load_replay(&f, Profile::Podcast), None);
+        assert!(!load_light(&f));
+        assert_eq!(load_reduced(&f), Some(true));
+        assert_eq!(load_energy(&f).as_deref(), Some("power-saver"));
+        save_pref(&f, "energy", json!("turbo")).unwrap();
+        assert_eq!(load_energy(&f), None, "a profile that does not exist is none");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn cap(fps: &[[f64; 3]; 3]) -> Capacity {
