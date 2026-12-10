@@ -635,7 +635,10 @@ fn toolbar_fit(w: i32) -> (i32, bool) {
 /// The rule is the Streaming page's own ([`crate::broadcast::Air`]): its chip says the same.
 pub(crate) fn live_badge_text(v: &serde_json::Value) -> String {
     use crate::broadcast::Air;
+    // a destination on the air over a network slower than the live (it goes out late, or loses frames): said here too
+    let slow = v["live"].as_array().is_some_and(|a| a.iter().any(|d| d["state"] == "live" && d["slow"] == true));
     match Air::of(v) {
+        Air::Live if slow => tr("On air · slow network"),
         Air::Live => tr("On air"),
         Air::Reconnecting => tr("Reconnecting…"),
         Air::Connecting => tr("Connecting…"),
@@ -2329,6 +2332,9 @@ mod tests {
         assert_eq!(of(&["reconnecting", "live"]), tr("On air"));
         assert_eq!(of(&["connecting", "reconnecting"]), tr("Reconnecting…"));
         assert_eq!(of(&[]), tr("Off"));
+        // on the air over a network slower than the live: said in the block too
+        let slow = serde_json::json!({"live": [{"state": "live", "slow": true}, {"state": "live", "slow": false}]});
+        assert_eq!(live_badge_text(&slow), tr("On air · slow network"));
     }
 
     /// The narrow window as the design draws it (960 px): scenes as a strip, "Programa | Prévia" tabs with the

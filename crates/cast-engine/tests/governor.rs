@@ -144,6 +144,120 @@ fn a_governed_live_follows_a_throttled_uplink() {
     assert!(p.contains("h264"), "{p}");
 }
 
+/// The video packets `path` holds (counted, not decoded).
+fn packets(path: &std::path::Path) -> u64 {
+    let o = cast_core::fork::output(
+        std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
+            .arg(path),
+    )
+    .unwrap();
+    String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0)
+}
+
+/// A live with no governor sends 2 Mbit/s into a 600 kbit/s uplink: the status says what really went out (the rate the
+/// uplink carries, the bytes TCP confirmed), says the network is slower than the live, keeps the delay bounded by
+/// leaving frames out from a keyframe on, and counts every frame left out. At the end, what the server got is what the
+/// status said: the frames written reached it, and written + left out is every frame fed.
+#[test]
+fn an_ungoverned_live_on_a_slow_uplink_says_what_went_out() {
+    let d = dir("cast-slow-uplink");
+    let port = quiet_port();
+    let out = d.join("got.flv");
+    let server = rtmp_server(port, "s", &out);
+    let bucket = Bucket::new(600);
+    let proxy = Throttle::start(port, bucket.clone());
+    let (rv, _bv) = mpsc::sync_channel(64);
+    let (rp, _bp) = mpsc::sync_channel(64);
+    let dest = Destination { name: "Lenta".into(), url: format!("rtmp://127.0.0.1:{}/live", proxy.port), key: "s".into() };
+    let live = Live::start(vec![dest], 0, rv, rp).unwrap();
+    let t0 = Instant::now();
+    while live.status()[0].state != "live" && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(live.status()[0].state, "live", "{:?}", live.status());
+    // 2 Mbit/s of video, 30 frames a second, a keyframe every 2 s, for 20 s
+    let tap = live.tap();
+    let (fps, kbps, secs) = (30u64, 2000u64, 20u64);
+    let feeder = std::thread::spawn(move || {
+        let params: &[u8] =
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let avcc = cast_mux::avc::avcc(params).unwrap();
+        tap.send(LiveIn::Header { avcc, width: 1280, height: 720, fps: fps as u32, kbps: kbps as u32 }).unwrap();
+        let (mut fed, mut refused) = (0u64, 0u64);
+        let start = Instant::now();
+        for i in 0..fps * secs {
+            let key = i % (2 * fps) == 0;
+            let size = (kbps * 1000 / 8 / fps) as usize * if key { 3 } else { 9 } / 10;
+            let sample = [&(size as u32).to_be_bytes()[..], &[if key { 0x65 } else { 0x41 }], &vec![0x5a; size - 1]].concat();
+            let mut body = Vec::new();
+            cast_engine::live::video_body_into(&sample, key, &mut body);
+            match tap.try_send(LiveIn::Video { body, pts_ns: i * 1_000_000_000 / fps, key }) {
+                Ok(()) => fed += 1,
+                Err(_) => refused += 1,
+            }
+            if let Some(wait) = Duration::from_nanos((i + 1) * 1_000_000_000 / fps).checked_sub(start.elapsed()) {
+                std::thread::sleep(wait);
+            }
+        }
+        (fed, refused)
+    });
+    // the status every 250 ms while the frames go in
+    let (mut slow_seen, mut warning, mut max_delay, mut rates) = (false, None, 0u32, Vec::new());
+    while !feeder.is_finished() {
+        let s = live.status()[0].clone();
+        slow_seen |= s.slow;
+        if s.slow && warning.is_none() {
+            warning = s.warning.clone();
+        }
+        max_delay = max_delay.max(s.delay_ms);
+        if t0.elapsed() > Duration::from_secs(6) && s.kbps > 0 {
+            rates.push(s.kbps);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let (fed, refused) = feeder.join().unwrap();
+    // nothing more goes in: the queue empties at the uplink's pace
+    let t1 = Instant::now();
+    while live.status()[0].delay_ms > 0 && t1.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let before_end = live.status()[0].clone();
+    let ended = live.stop();
+    // the proxy passes on what it still holds; the server ends when it has it all
+    let mut last = (0u64, Instant::now());
+    while last.1.elapsed() < Duration::from_secs(2) && t1.elapsed() < Duration::from_secs(40) {
+        let len = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        if len != last.0 {
+            last = (len, Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    drop(proxy);
+    wait_exit(server);
+    let got_bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    let got_frames = packets(&out);
+    rates.sort_unstable();
+    let median = rates.get(rates.len() / 2).copied().unwrap_or(0);
+    let e = &ended[0];
+    eprintln!(
+        "fed {fed} (refused at the tap {refused}) · written {} · left out {} · server got {got_frames} frames, {got_bytes} bytes · \
+         status said {} bytes · rate median {median} kbit/s (uplink 600) · delay at most {max_delay} ms · warning {warning:?} · \
+         before the end {before_end:?}",
+        e.frames, e.dropped, e.sent_bytes
+    );
+    assert!(slow_seen, "the network slower than the live is said");
+    assert!(warning.as_deref().is_some_and(|w| w.contains("10 s") || w.contains(" s ")), "in words: {warning:?}");
+    assert!(e.dropped > 0, "frames were left out, and counted");
+    assert!(max_delay < cast_engine::live::FLUSH_MS + 3000, "the delay stays bounded: {max_delay} ms");
+    assert!((450..=750).contains(&median), "the rate said is what the uplink carries: {median} kbit/s ({rates:?})");
+    assert_eq!(got_frames, e.frames, "every frame written reached the server");
+    assert_eq!(e.frames + e.dropped, fed, "written + left out is every frame fed");
+    let ratio = e.sent_bytes as f64 / got_bytes as f64;
+    assert!((0.95..=1.08).contains(&ratio), "the bytes said went out are what the server got: {} vs {got_bytes}", e.sent_bytes);
+    assert_eq!(e.reconnects, 0, "never off the air: {e:?}");
+}
+
 /// A 256 × 256 picture of noise in `d`: what an encoder cannot make small.
 fn noise(d: &std::path::Path) -> std::path::PathBuf {
     let mut seed = 0x1234_5678u32;

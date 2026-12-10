@@ -1279,6 +1279,9 @@ mod tests {
             status_line(&json!({"state": "live", "kbps": 1, "live_s": 1.0, "warning": "AAC: sem codificador"})).ends_with("AAC: sem codificador"),
             "a warning is shown, not hidden by the state"
         );
+        // a key the server refused: the destination is off, and says why
+        let refused = json!({"state": "stopped", "error": "chave recusada: o servidor recusou a transmissão"});
+        assert!(status_line(&refused).contains("chave recusada"), "{}", status_line(&refused));
         assert!(PRESETS.iter().filter(|(n, _)| *n != "RTMP").all(|(_, u)| u.starts_with("rtmps://")), "the platforms' keys go over TLS");
     }
 

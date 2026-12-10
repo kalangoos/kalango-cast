@@ -3205,6 +3205,42 @@ fn check_single_window(id: u64, options: &RecordOptions, open: &[cast_capture::s
     crate::scene::check_window(id, &options.approved_windows, open)
 }
 
+/// Whether a recording can go to `path`, asked of the file system before anyone is asked anything (the person never
+/// approves a recording that could not be written): its folder exists and this process may write in it, and nothing
+/// is at `path` unless `overwrite` (a link is something: it is never followed). Ok(true): a file there would be
+/// replaced. [`Recorder::prepare`] checks again when the file is opened.
+pub fn check_output_path(path: &Path, overwrite: bool) -> Result<bool, String> {
+    if !path.is_absolute() {
+        return Err(tr("The path must be absolute").into());
+    }
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("/"));
+    let shown = |p: &Path| cast_core::text::escape_unsafe(&p.display().to_string());
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(trf("{path} is not a folder", &[("path", shown(dir))])),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(trf("The folder {path} does not exist", &[("path", shown(dir))])),
+        Err(e) => return Err(cast_core::text::humane(&format!("{}: {e}", shown(dir)))),
+    }
+    // writable and searchable by this process, as the file's creation will be checked (its effective ids)
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| tr("The path must not contain a NUL byte").to_string())?;
+    // SAFETY: a NUL-terminated path that lives through the call; faccessat only reads it.
+    let r = unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) };
+    if r != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(match e.raw_os_error() {
+            Some(libc::EACCES | libc::EPERM) => trf("You may not write in the folder {path}", &[("path", shown(dir))]),
+            Some(libc::EROFS) => trf("The folder {path} is on a disk that cannot be written to", &[("path", shown(dir))]),
+            _ => cast_core::text::humane(&format!("{}: {e}", shown(dir))),
+        });
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Err(trf("{path} is a folder", &[("path", shown(path))])),
+        Ok(_) if !overwrite => Err(tr("The file already exists").into()),
+        Ok(_) => Ok(true),
+        Err(_) => Ok(false),
+    }
+}
+
 impl Recorder {
     /// Starts recording; returns once the encoder is running (or with why it could not start).
     pub fn start(options: RecordOptions) -> Result<Recorder, String> {

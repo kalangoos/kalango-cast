@@ -2,8 +2,14 @@
 //!
 //! The hub thread mixes the sound tracks (20 ms frames by media time) into one stereo stream, encodes it to AAC once
 //! and hands the same FLV bodies (shared, not copied) to each destination's thread. A destination that cannot keep up
-//! drops video up to the next keyframe; one that loses its connection reconnects (1, 2, 4… up to 30 s). Neither ever
-//! slows the recording: everything here is fed with `try_send`.
+//! drops video up to the next keyframe; one that loses its connection reconnects (1, 2, 4… up to 30 s), and one whose
+//! server refuses the stream (a wrong key) stops trying and says so. Neither ever slows the recording: everything here
+//! is fed with `try_send`.
+//!
+//! What a destination says it sent is what its server confirmed (the kernel's `TCP_INFO`), not what was written into
+//! the socket: on a network slower than the live, the rate is the network's, how late the live goes out is said, and
+//! past a few seconds the media waiting is dropped up to the next keyframe (counted as lost) so the delay never grows
+//! without bound.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -60,20 +66,35 @@ pub fn video_body_into(sample: &[u8], key: bool, out: &mut Vec<u8>) {
 }
 
 /// What a destination's thread is doing.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct DestStatus {
     pub name: String,
     /// "connecting", "live", "reconnecting", "stopped".
     pub state: &'static str,
     pub error: Option<String>,
+    /// Bytes the server confirmed it received (all connections), where the system says it (Linux); else the bytes
+    /// written into the connection.
     pub sent_bytes: u64,
+    /// What the server confirmed per second lately (the network's rate when it is slower than the live).
     pub kbps: u32,
-    /// Frames left out because the connection could not keep up.
+    /// Frames left out because the connection could not keep up (the queue full, or media dropped up to the next
+    /// keyframe because the live went out too late).
     pub dropped: u64,
+    /// Sound frames (AAC) left out the same way.
+    pub dropped_audio: u64,
+    /// Video frames written into the connection.
+    pub frames: u64,
+    /// Bytes waiting in the connection: written, not yet confirmed by the server.
+    pub queued_bytes: u64,
+    /// How late the live goes out: the media waiting in the queue and in the connection, ms.
+    pub delay_ms: u32,
+    /// The network is slower than the live (it goes out late, or frames are being left out): said in `warning`.
+    pub slow: bool,
     pub reconnects: u32,
     /// Seconds on the air (since the last connection).
     pub live_s: f64,
-    /// Something wrong that does not stop the live (no sound: the AAC encoder is missing).
+    /// Something wrong that does not stop the live (no sound: the AAC encoder is missing; a network slower than the
+    /// live).
     pub warning: Option<String>,
 }
 
@@ -82,57 +103,215 @@ struct DestShared {
     sock: Mutex<Option<std::net::TcpStream>>,
     /// Something wrong that does not stop the live (the sound encoder missing).
     warning: Mutex<Option<String>>,
-    born: Instant,
-    /// When bytes last went out (ms since `born`): a blocked send shows 0 kbit/s, not the last rate.
-    sent_at_ms: AtomicU64,
+    /// The network slower than the live, in words (the hub's look; None when it keeps up).
+    slow: Mutex<Option<String>>,
     state: Mutex<(&'static str, Option<String>, Option<Instant>)>,
+    /// Media bytes written into the connections (what is said where the system does not say what was confirmed).
     sent: AtomicU64,
+    /// What the server confirmed of the connections before this one, and of this one since it went on the air.
+    acked_before: AtomicU64,
+    acked_now: AtomicU64,
+    /// The kernel's count of confirmed bytes when this connection went on the air (the handshake's).
+    acked_base: AtomicU64,
+    /// The system said what was confirmed at least once (Linux): `sent_bytes` and the rate are the confirmed ones.
+    measured: AtomicBool,
     kbps: AtomicU32,
+    /// Bytes written and not yet confirmed (the socket's send queue), and how late the live goes out (ms).
+    queued: AtomicU64,
+    delay_ms: AtomicU32,
+    /// The rate the live is made at (kbit/s, video and sound): sizes the socket's unsent bytes, and says how long
+    /// the bytes waiting take when nothing was confirmed lately.
+    nominal_kbps: AtomicU32,
     dropped: AtomicU64,
+    /// The frames of `dropped` that were left out by a flush (stale media dropped at the destination): the governor
+    /// counts only the others (its own step down flushes).
+    stale: AtomicU64,
+    dropped_audio: AtomicU64,
+    frames: AtomicU64,
     reconnects: AtomicU32,
     /// The media time (ms) of the last frame sent on the connection ([`NOTHING_SENT`] before any): what waits is the
     /// media between it and the last frame offered.
     sent_ms: AtomicU32,
-    /// Video before this media time (ms) is stale: not sent (the governor stepped down; 0: none).
+    /// Media before this time (ms) is stale: not sent (the governor stepped down, or the live went out too late; 0:
+    /// none).
     flush_before_ms: AtomicU32,
-    /// The connection's unsent bytes are kept small (the governor's live: what waits stays in the queue, where it can
-    /// be measured and dropped, not in the kernel's).
-    small_buffer: bool,
 }
 
 /// [`DestShared::sent_ms`] before anything was sent.
 const NOTHING_SENT: u32 = u32::MAX;
-/// What the kernel may hold unsent for a governed live (TCP_NOTSENT_LOWAT): a few frames.
-const NOTSENT_LOWAT: libc::c_int = 128 << 10;
+/// What the kernel may hold unsent (TCP_NOTSENT_LOWAT): a quarter of a second of the live, within these bounds. What
+/// waits beyond it stays in the destination's queue, where it is measured and can be dropped (the kernel's cannot).
+const NOTSENT_MIN: u64 = 16 << 10;
+const NOTSENT_MAX: u64 = 128 << 10;
+/// The live is late when this much media waits (said), and the media waiting is dropped up to the next keyframe
+/// when it is this late (ms).
+pub const SLOW_MS: u32 = 2000;
+pub const FLUSH_MS: u32 = 4000;
+/// The live keeps up again once it is this little late and nothing was left out for [`DROPS_WINDOW`].
+const CAUGHT_UP_MS: u32 = 1000;
+/// The time the rate is measured over, and the time the frames left out are said for.
+const RATE_WINDOW: Duration = Duration::from_secs(2);
+const DROPS_WINDOW: Duration = Duration::from_secs(10);
+/// A server that closes the connection before taking the stream this many times in a row is taken for a no.
+pub const REFUSALS: u32 = 3;
 
 impl Default for DestShared {
     fn default() -> DestShared {
         DestShared {
             sock: Mutex::new(None),
             warning: Mutex::new(None),
-            born: Instant::now(),
-            sent_at_ms: AtomicU64::new(0),
+            slow: Mutex::new(None),
             state: Mutex::new(("connecting", None, None)),
             sent: AtomicU64::new(0),
+            acked_before: AtomicU64::new(0),
+            acked_now: AtomicU64::new(0),
+            acked_base: AtomicU64::new(0),
+            measured: AtomicBool::new(false),
             kbps: AtomicU32::new(0),
+            queued: AtomicU64::new(0),
+            delay_ms: AtomicU32::new(0),
+            nominal_kbps: AtomicU32::new(0),
             dropped: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
+            dropped_audio: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
             reconnects: AtomicU32::new(0),
             sent_ms: AtomicU32::new(NOTHING_SENT),
             flush_before_ms: AtomicU32::new(0),
-            small_buffer: false,
         }
     }
 }
 
 impl DestShared {
-    /// The rate, or 0 when nothing went out for 2 s (a send blocked on the server).
+    /// The rate lately (what the server confirmed per second; 0 when nothing went out: a send blocked on the server).
     fn kbps_now(&self) -> u32 {
-        let idle = (self.born.elapsed().as_millis() as u64).saturating_sub(self.sent_at_ms.load(Ordering::Relaxed));
-        if idle > 2000 {
-            0
+        self.kbps.load(Ordering::Relaxed)
+    }
+
+    /// What went out: what the server confirmed, where the system says it; else what was written.
+    fn sent_bytes(&self) -> u64 {
+        if self.measured.load(Ordering::Relaxed) {
+            self.acked_before.load(Ordering::Relaxed) + self.acked_now.load(Ordering::Relaxed)
         } else {
-            self.kbps.load(Ordering::Relaxed)
+            self.sent.load(Ordering::Relaxed)
         }
+    }
+
+    /// A look at the connection's socket (with its lock held, as the destination takes it away): what the server
+    /// confirmed since the connection went on the air, and what waits in the socket. Nothing while there is none.
+    fn sample(&self, sock: &std::net::TcpStream) {
+        if let Some(i) = rtmp::tcp_info(sock) {
+            self.measured.store(true, Ordering::Relaxed);
+            self.acked_now.store(i.bytes_acked.saturating_sub(self.acked_base.load(Ordering::Relaxed)), Ordering::Relaxed);
+        }
+        self.queued.store(rtmp::send_queue(sock).unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// The connection went on the air: what its handshake took is not the live's.
+    fn on_the_air(&self) {
+        if let Some(sock) = lock(&self.sock).as_ref() {
+            if let Some(i) = rtmp::tcp_info(sock) {
+                self.acked_base.store(i.bytes_acked, Ordering::Relaxed);
+            }
+            self.acked_now.store(0, Ordering::Relaxed);
+            set_send_buffer(sock, self.nominal_kbps.load(Ordering::Relaxed));
+        }
+    }
+
+    /// The connection ends (`was_live`: it was on the air): what its server confirmed is kept, and its socket goes now
+    /// (the server sees the end at once, not at the next try).
+    fn end_connection(&self, was_live: bool) {
+        let mut sock = lock(&self.sock);
+        if was_live {
+            if let Some(s) = sock.as_ref() {
+                self.sample(s);
+            }
+            self.acked_before.fetch_add(self.acked_now.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        }
+        *sock = None;
+        self.queued.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The hub's look at one destination's rate and losses: a few recent samples (no allocation after the start).
+struct Gauge {
+    /// (when, bytes that went out) over the last [`RATE_WINDOW`]; (when, frames lost) over the last [`DROPS_WINDOW`].
+    rate: VecDeque<(Instant, u64)>,
+    drops: VecDeque<(Instant, u64)>,
+    /// (when, bytes that went out) over the last [`DROPS_WINDOW`], and the rate over it (kbit/s; over what there is
+    /// from one second on): how fast what waits in the socket drains, steadier than the rate lately (a server that
+    /// stalls for a moment does not make the live seem half a minute late).
+    long: VecDeque<(Instant, u64)>,
+    drain_kbps: u32,
+    /// Looks in a row the live was late.
+    late: u32,
+    /// What the words said last (seconds late, frames lost lately).
+    said: Option<(u32, u64)>,
+}
+
+impl Default for Gauge {
+    fn default() -> Gauge {
+        Gauge {
+            rate: VecDeque::with_capacity(16),
+            drops: VecDeque::with_capacity(48),
+            long: VecDeque::with_capacity(48),
+            drain_kbps: 0,
+            late: 0,
+            said: None,
+        }
+    }
+}
+
+impl Gauge {
+    /// Takes a sample at `now` of the bytes that went out and the frames lost so far: the rate over the window (kbit/s)
+    /// and the frames lost over theirs.
+    fn look(&mut self, now: Instant, bytes: u64, lost: u64) -> (u32, u64) {
+        let keep = |q: &mut VecDeque<(Instant, u64)>, window: Duration, v: u64| {
+            while q.len() > 1 && q.get(1).is_some_and(|(t, _)| now.duration_since(*t) >= window) {
+                q.pop_front();
+            }
+            q.push_back((now, v));
+        };
+        keep(&mut self.rate, RATE_WINDOW, bytes);
+        keep(&mut self.drops, DROPS_WINDOW, lost);
+        keep(&mut self.long, DROPS_WINDOW, bytes);
+        let (l0, lb) = self.long.front().copied().unwrap_or((now, bytes));
+        let long_ms = now.duration_since(l0).as_millis() as u64;
+        self.drain_kbps = if long_ms >= 1000 { (bytes.saturating_sub(lb) * 8 / long_ms).min(u64::from(u32::MAX)) as u32 } else { 0 };
+        let (t0, b0) = self.rate.front().copied().unwrap_or((now, bytes));
+        let ms = now.duration_since(t0).as_millis() as u64;
+        // half the window at least: a rate from one look is noise
+        let kbps =
+            if ms * 2 >= RATE_WINDOW.as_millis() as u64 { (bytes.saturating_sub(b0) * 8 / ms.max(1)).min(u64::from(u32::MAX)) as u32 } else { 0 };
+        let lost_lately = lost.saturating_sub(self.drops.front().map_or(lost, |(_, l)| *l));
+        (kbps, lost_lately)
+    }
+}
+
+/// Keeps a connection's unsent bytes to a quarter of a second of the live (TCP_NOTSENT_LOWAT, within
+/// [`NOTSENT_MIN`]..[`NOTSENT_MAX`]): a send waits once that much is unsent, and what waits beyond it stays in the
+/// destination's queue (measured, and dropped when stale), never in the kernel's.
+fn set_send_buffer(sock: &std::net::TcpStream, kbps: u32) {
+    use std::os::fd::AsRawFd;
+    let bytes = (u64::from(kbps) * 1000 / 8 / 4).clamp(NOTSENT_MIN, NOTSENT_MAX) as libc::c_int;
+    // SAFETY: a plain int option on the connection's own socket, open while borrowed.
+    unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&bytes as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+}
+
+/// The words for a network slower than the live: how late it goes out, or the frames it left out lately.
+fn slow_words(delay_ms: u32, lost_lately: u64) -> String {
+    if lost_lately > 0 {
+        cast_core::trf("The network is slower than the live: {n} frames left out in the last 10 s", &[("n", lost_lately.to_string())])
+    } else {
+        cast_core::trf("The network is slower than the live: it goes out {s} s late", &[("s", format!("{:.0}", f64::from(delay_ms) / 1000.0))])
     }
 }
 
@@ -246,7 +425,7 @@ impl Live {
         let mut threads = Vec::new();
         for (d, target) in dests.iter().zip(targets) {
             let (tx, rx) = mpsc::sync_channel::<Out>(DEST_QUEUE);
-            let s = Arc::new(DestShared { small_buffer: gov.is_some(), ..DestShared::default() });
+            let s = Arc::new(DestShared::default());
             let (s2, stop2, key) = (s.clone(), stop.clone(), d.key.clone());
             threads.push(
                 std::thread::Builder::new()
@@ -254,7 +433,7 @@ impl Live {
                     .spawn(move || destination(target, key, rx, s2, stop2))
                     .map_err(|e| e.to_string())?,
             );
-            outs.push(DestOut { tx, skip_to_key: false, shared: s.clone() });
+            outs.push(DestOut::new(tx, s.clone()));
             shared.push(s);
         }
         let (tx, rx) = mpsc::sync_channel::<LiveIn>(HUB_QUEUE);
@@ -325,16 +504,27 @@ impl Live {
             .zip(&self.dests)
             .map(|(name, s)| {
                 let (state, error, since) = lock(&s.state).clone();
+                let on = state == "live";
+                let slow = if on { lock(&s.slow).clone() } else { None };
+                let warning = match (lock(&s.warning).clone(), slow.clone()) {
+                    (Some(a), Some(b)) => Some(format!("{a} · {b}")),
+                    (a, b) => a.or(b),
+                };
                 DestStatus {
                     name: name.clone(),
                     state,
                     error,
-                    sent_bytes: s.sent.load(Ordering::Relaxed),
-                    kbps: s.kbps_now(),
+                    sent_bytes: s.sent_bytes(),
+                    kbps: if on { s.kbps_now() } else { 0 },
                     dropped: s.dropped.load(Ordering::Relaxed),
+                    dropped_audio: s.dropped_audio.load(Ordering::Relaxed),
+                    frames: s.frames.load(Ordering::Relaxed),
+                    queued_bytes: if on { s.queued.load(Ordering::Relaxed) } else { 0 },
+                    delay_ms: if on { s.delay_ms.load(Ordering::Relaxed) } else { 0 },
+                    slow: slow.is_some(),
                     reconnects: s.reconnects.load(Ordering::Relaxed),
                     live_s: since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
-                    warning: lock(&s.warning).clone(),
+                    warning,
                 }
             })
             .collect()
@@ -383,10 +573,50 @@ struct DestOut {
     /// The queue was full: video waits for the next keyframe (the frames after a lost one could not be decoded).
     skip_to_key: bool,
     shared: Arc<DestShared>,
+    /// The hub's look at its rate and losses.
+    gauge: Gauge,
+    /// A new video track that found the queue full: it goes before anything else (the frames after it could not be
+    /// decoded without it).
+    header: Option<Out>,
 }
 
 impl DestOut {
+    fn new(tx: SyncSender<Out>, shared: Arc<DestShared>) -> DestOut {
+        DestOut { tx, skip_to_key: false, shared, gauge: Gauge::default(), header: None }
+    }
+
+    /// Counts `out` as left out (the connection could not keep up).
+    fn lost(&mut self, out: &Out) {
+        match out {
+            Out::Video { .. } => {
+                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+                self.skip_to_key = true;
+            }
+            Out::Audio { .. } => {
+                self.shared.dropped_audio.fetch_add(1, Ordering::Relaxed);
+            }
+            Out::Header { .. } => {}
+        }
+    }
+
     fn offer(&mut self, out: Out) {
+        if let Some(h) = self.header.take() {
+            match self.tx.try_send(h) {
+                Ok(()) => {}
+                Err(TrySendError::Full(h)) => {
+                    match out {
+                        // a newer track replaces it
+                        Out::Header { .. } => self.header = Some(out),
+                        _ => {
+                            self.header = Some(h);
+                            self.lost(&out);
+                        }
+                    }
+                    return;
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+            }
+        }
         let video_key = match &out {
             Out::Video { key, .. } => Some(*key),
             _ => None,
@@ -403,12 +633,11 @@ impl DestOut {
                     self.skip_to_key = false;
                 }
             }
-            Err(TrySendError::Full(o)) => {
-                if matches!(o, Out::Video { .. }) {
-                    self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-                    self.skip_to_key = true;
-                }
+            Err(TrySendError::Full(o @ Out::Header { .. })) => {
+                self.header = Some(o);
+                self.skip_to_key = true;
             }
+            Err(TrySendError::Full(o)) => self.lost(&o),
             Err(TrySendError::Disconnected(_)) => {}
         }
     }
@@ -508,6 +737,8 @@ struct Hub {
     governed: Option<Governed>,
     /// The media time (ms) of the last frame offered to the destinations.
     last_video_ms: u32,
+    /// When the destinations were last looked at ([`Hub::watch`]).
+    last_watch: Instant,
     /// The allocations made inside the AAC encoder's calls (push, pull): the encoder's, not the hub's (for the test).
     #[cfg(test)]
     encoder_allocations: u64,
@@ -587,6 +818,7 @@ impl Hub {
             sei: Vec::with_capacity(160),
             governed: None,
             last_video_ms: 0,
+            last_watch: Instant::now(),
             #[cfg(test)]
             encoder_allocations: 0,
         }
@@ -649,7 +881,8 @@ impl Hub {
         g.dropped.resize(self.outs.len(), 0);
         for (o, was) in self.outs.iter().zip(g.dropped.iter_mut()) {
             let s = &o.shared;
-            let dropped = s.dropped.load(Ordering::Relaxed);
+            // (not the stale media a flush dropped: the governor's own step down makes that)
+            let dropped = s.dropped.load(Ordering::Relaxed).saturating_sub(s.stale.load(Ordering::Relaxed));
             h.dropped += dropped.saturating_sub(*was);
             *was = dropped;
             if lock(&s.state).0 != "live" {
@@ -666,6 +899,73 @@ impl Hub {
             }
         }
         h
+    }
+
+    /// The look at every destination (4 a second, governed or not): what its server confirmed and the rate lately, what
+    /// waits in its socket, how late the live goes out there. A live [`FLUSH_MS`] late has the media waiting dropped up
+    /// to the next keyframe (counted as lost: the delay never grows without bound), and a network slower than the live
+    /// is said ([`DestStatus::warning`]).
+    fn watch(&mut self, now: Instant) {
+        if now.duration_since(self.last_watch) < GOVERN_EVERY {
+            return;
+        }
+        self.last_watch = now;
+        let last = self.last_video_ms;
+        for o in &mut self.outs {
+            let s = &o.shared;
+            let live = lock(&s.state).0 == "live";
+            if live {
+                if let Some(sock) = lock(&s.sock).as_ref() {
+                    s.sample(sock);
+                }
+            }
+            let (kbps, lost_lately) = o.gauge.look(now, s.sent_bytes(), s.dropped.load(Ordering::Relaxed));
+            s.kbps.store(kbps, Ordering::Relaxed);
+            if !live {
+                s.delay_ms.store(0, Ordering::Relaxed);
+                o.gauge.late = 0;
+                o.gauge.said = None;
+                *lock(&s.slow) = None;
+                continue;
+            }
+            // how late: the media waiting in the queue, and the bytes waiting in the socket at the rate they drain (the
+            // last 10 s; the rate lately before that, the live's own rate while nothing was confirmed)
+            let sent = s.sent_ms.load(Ordering::Relaxed);
+            let media = if sent == NOTHING_SENT { 0 } else { last.saturating_sub(sent) };
+            let drain = [o.gauge.drain_kbps, kbps].into_iter().find(|k| *k > 0);
+            let rate = u64::from(drain.unwrap_or_else(|| s.nominal_kbps.load(Ordering::Relaxed).max(1)));
+            let in_socket = (s.queued.load(Ordering::Relaxed) * 8 / rate).min(u64::from(u32::MAX)) as u32;
+            let delay = media.saturating_add(in_socket);
+            s.delay_ms.store(delay, Ordering::Relaxed);
+            // too late: what waits in the queue is dropped up to the next keyframe (once: a flush the destination has
+            // not gone past yet is not made again)
+            if delay >= FLUSH_MS && media > 0 && sent >= s.flush_before_ms.load(Ordering::Relaxed) {
+                s.flush_before_ms.store(last.saturating_add(1), Ordering::Relaxed);
+                o.skip_to_key = true;
+            }
+            // said once late for two looks in a row, or frames were left out lately; quiet again once caught up
+            o.gauge.late = if delay >= SLOW_MS { o.gauge.late + 1 } else { 0 };
+            let mut slow = lock(&s.slow);
+            if lost_lately > 0 || o.gauge.late >= 2 || (slow.is_some() && delay >= CAUGHT_UP_MS) {
+                // (the words are made again only when what they say changes)
+                let what = (if lost_lately > 0 { 0 } else { delay / 1000 }, lost_lately);
+                if o.gauge.said != Some(what) || slow.is_none() {
+                    *slow = Some(slow_words(delay, lost_lately));
+                    o.gauge.said = Some(what);
+                }
+            } else {
+                *slow = None;
+                o.gauge.said = None;
+            }
+        }
+    }
+
+    /// The rate the live is made at from now on (video `kbps`, and the sound and the protocol): for the destinations'
+    /// socket buffers and their delay while nothing was confirmed.
+    fn set_nominal(&self, kbps: u32) {
+        for o in &self.outs {
+            o.shared.nominal_kbps.store(kbps.saturating_add(crate::governor::OVERHEAD_KBPS), Ordering::Relaxed);
+        }
     }
 
     /// The governor's look: a new rung for the live's own encoder when the destinations say so; a step down drops the
@@ -708,6 +1008,7 @@ impl Hub {
                     }
                 }
                 (self.fps, self.nal_len) = track;
+                self.set_nominal(kbps);
                 if let Out::Header { meta, video, audio } = h {
                     for o in &mut self.outs {
                         o.offer(Out::Header { meta: meta.clone(), video: video.clone(), audio: audio.clone() });
@@ -726,6 +1027,7 @@ impl Hub {
                 let Some(g) = self.governed.as_mut().filter(|g| !g.failed) else { return };
                 g.recycle = Some(recycle);
                 (self.fps, self.nal_len) = (fps.max(1), cast_mux::cea608::nal_length_size(&avcc));
+                self.set_nominal(kbps);
                 let h = self.headers(&avcc, width, height, fps, kbps);
                 self.offer_header(h);
             }
@@ -820,7 +1122,9 @@ fn hub(
         if let Some(m) = msg {
             hub.handle(m);
         }
-        hub.govern(Instant::now());
+        let now = Instant::now();
+        hub.watch(now);
+        hub.govern(now);
     }
     // the destinations see their queues close and say goodbye
     drop(hub);
@@ -872,27 +1176,37 @@ fn wait_draining(rx: &Receiver<Out>, header: &mut Option<Headers>, d: Duration, 
     !stop.load(Ordering::Acquire)
 }
 
-/// Keeps a connection's unsent bytes to a few frames (TCP_NOTSENT_LOWAT): a send waits once that much is unsent.
-fn small_send_buffer(sock: &std::net::TcpStream) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: a plain int option on the connection's own socket, open while borrowed.
-    unsafe {
-        libc::setsockopt(
-            sock.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_NOTSENT_LOWAT,
-            (&NOTSENT_LOWAT as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
+/// What the server's refusals so far say: None to try again, or the words a destination stops with. A sure no (the
+/// server said so) stops at once; a connection closed before the stream was taken stops at the [`REFUSALS`]th in a
+/// row (a network that drops just then looks the same once, not every time); anything else is the network's.
+fn refused_for_good(e: &std::io::Error, in_a_row: &mut u32) -> Option<String> {
+    match rtmp::refusal(e) {
+        Some(r) if r.sure => Some(r.to_string()),
+        Some(_) => {
+            *in_a_row += 1;
+            (*in_a_row >= REFUSALS).then(|| {
+                cast_core::trf(
+                    "key refused: the server closed the connection {n} times before taking the stream (check the stream key)",
+                    &[("n", in_a_row.to_string())],
+                )
+            })
+        }
+        None => {
+            *in_a_row = 0;
+            None
+        }
+    }
 }
 
-/// One destination: connect, send the headers, wait for a keyframe, then forward; on an error, wait and reconnect.
-/// Ending the live shuts its socket down (see [`Live::stop`]): a send or a connect blocked on the server ends at once,
-/// and what is still queued is not sent.
+/// One destination: connect, send the headers, wait for a keyframe, then forward; on an error, wait and reconnect
+/// (a server that refuses the stream ends the destination: trying again would not help). Ending the live shuts its
+/// socket down (see [`Live::stop`]): a send or a connect blocked on the server ends at once, and what is still queued
+/// is not sent.
 fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared>, stop: Arc<AtomicBool>) {
     let mut header: Option<Headers> = None;
     let mut backoff = Duration::from_millis(500);
+    // the server closed the connection before taking the stream, this many times in a row
+    let mut refusals = 0u32;
     let set = |state: &'static str, error: Option<String>, since: Option<Instant>| *lock(&s.state) = (state, error, since);
     loop {
         if stop.load(Ordering::Acquire) {
@@ -917,33 +1231,35 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
             Ok(p) => p,
             Err(e) => {
                 // that connection's socket goes now (the server sees the end at once, not at the next try)
-                *lock(&s.sock) = None;
+                s.end_connection(false);
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                // the server said no: said, and not tried again (no reconnection counted)
+                if let Some(why) = refused_for_good(&e, &mut refusals) {
+                    set("stopped", Some(redact(&why, &key)), None);
+                    break;
+                }
+                s.reconnects.fetch_add(1, Ordering::Relaxed);
                 set("reconnecting", Some(redact(&crate::rtmp::said(&e), &key)), None);
                 backoff = next_backoff(backoff, Duration::ZERO);
-                s.reconnects.fetch_add(1, Ordering::Relaxed);
                 if !wait_draining(&rx, &mut header, backoff, &stop) {
                     break;
                 }
                 continue;
             }
         };
+        refusals = 0;
         let up = Instant::now();
-        // a governed live keeps what waits in its queue (measured, and dropped when stale), not in the kernel's
-        if s.small_buffer {
-            if let Some(sock) = lock(&s.sock).as_ref() {
-                small_send_buffer(sock);
-            }
-        }
+        // what the server confirmed counts from here (not the handshake), and the socket holds little unsent: what
+        // waits stays in the queue, where it is measured and dropped when stale, not in the kernel's
+        s.on_the_air();
         s.sent_ms.store(NOTHING_SENT, Ordering::Relaxed);
         set("live", None, Some(up));
         let mut sent_headers = false;
         let mut base_ms: Option<u32> = None;
         // the time (on this connection) of the last frame or sound sent
         let mut last_ms = 0u32;
-        let (mut window_start, mut window_bytes) = (Instant::now(), 0u64);
         // the connection lives in this block only: whatever ends it, it is closed before any wait (the platform sees
         // the end at once)
         let result: std::io::Result<()> = {
@@ -970,11 +1286,19 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                // video the governor made stale (it stepped down): not sent, the next frame is a keyframe
-                if let Out::Video { ms, .. } = &out {
-                    if *ms < s.flush_before_ms.load(Ordering::Relaxed) {
+                // media made stale (the governor stepped down, or the live went out too late): not sent, and counted as
+                // lost; the next frame sent is a keyframe
+                match &out {
+                    Out::Video { ms, .. } if *ms < s.flush_before_ms.load(Ordering::Relaxed) => {
+                        s.dropped.fetch_add(1, Ordering::Relaxed);
+                        s.stale.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
+                    Out::Audio { ms, .. } if *ms < s.flush_before_ms.load(Ordering::Relaxed) => {
+                        s.dropped_audio.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    _ => {}
                 }
                 // (the video's time only: the sound comes out of the mixer and the AAC encoder a little later, and the
                 // wait is measured against the frames offered)
@@ -985,10 +1309,14 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 let at = on_this_connection(&out, sent_headers, &mut base_ms);
                 let n = match (out, at) {
                     // a new video track while on the air (the governor's live: another size or rate): its header
-                    // goes now, at this moment of the connection (the sound's stays)
+                    // goes now, at this moment of the connection (the sound's stays), and the socket's unsent bytes
+                    // follow the new rate
                     (Out::Header { meta, video, audio }, _) if sent_headers && base_ms.is_some() => {
                         p.video(last_ms, &video)?;
                         header = Some((meta, video, audio));
+                        if let Some(sock) = lock(&s.sock).as_ref() {
+                            set_send_buffer(sock, s.nominal_kbps.load(Ordering::Relaxed));
+                        }
                         0
                     }
                     (Out::Header { meta, video, audio }, _) => {
@@ -999,6 +1327,7 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                     (Out::Video { body, .. }, Some(ms)) => {
                         p.video(ms, body.as_slice())?;
                         last_ms = ms;
+                        s.frames.fetch_add(1, Ordering::Relaxed);
                         body.as_slice().len()
                     }
                     (Out::Audio { body, .. }, Some(ms)) => {
@@ -1010,16 +1339,9 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 };
                 if n > 0 {
                     s.sent.fetch_add(n as u64, Ordering::Relaxed);
-                    s.sent_at_ms.store(s.born.elapsed().as_millis() as u64, Ordering::Relaxed);
                     if let Some(m) = media_ms {
                         s.sent_ms.store(m, Ordering::Relaxed);
                     }
-                }
-                window_bytes += n as u64;
-                let el = window_start.elapsed();
-                if el >= Duration::from_secs(1) {
-                    s.kbps.store((window_bytes * 8 / el.as_millis().max(1) as u64) as u32, Ordering::Relaxed);
-                    (window_start, window_bytes) = (Instant::now(), 0);
                 }
             })();
             if r.is_ok() && !stop.load(Ordering::Acquire) {
@@ -1027,7 +1349,8 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
             }
             r
         };
-        s.kbps.store(0, Ordering::Relaxed);
+        // what this connection's server confirmed is kept; its socket goes
+        s.end_connection(true);
         match result {
             Ok(()) => break,
             Err(e) if stop.load(Ordering::Acquire) => {
@@ -1035,7 +1358,6 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 break;
             }
             Err(e) => {
-                *lock(&s.sock) = None;
                 set("reconnecting", Some(redact(&crate::rtmp::said(&e), &key)), None);
                 s.reconnects.fetch_add(1, Ordering::Relaxed);
                 backoff = next_backoff(backoff, up.elapsed());
@@ -1045,7 +1367,7 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
             }
         }
     }
-    *lock(&s.sock) = None;
+    s.end_connection(false);
     let error = lock(&s.state).1.clone();
     *lock(&s.state) = ("stopped", error, None);
     s.kbps.store(0, Ordering::Relaxed);
@@ -1164,15 +1486,72 @@ mod tests {
         assert_eq!(redact("a b", ""), "a b");
     }
 
+    /// The rate is what went out over the last 2 s (none from a single look), and a send blocked on the server shows
+    /// none; the frames lost are said for the last 10 s.
     #[test]
-    fn a_blocked_send_shows_no_rate() {
-        let d = DestShared::default();
-        d.kbps.store(6000, Ordering::Relaxed);
-        d.sent_at_ms.store(d.born.elapsed().as_millis() as u64, Ordering::Relaxed);
-        assert_eq!(d.kbps_now(), 6000);
-        d.sent_at_ms.store(0, Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(2100));
-        assert_eq!(d.kbps_now(), 0, "nothing went out for 2 s");
+    fn the_rate_is_what_went_out_lately_and_a_blocked_send_shows_none() {
+        let mut g = Gauge::default();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert_eq!(g.look(at(0), 0, 0), (0, 0));
+        assert_eq!(g.look(at(250), 3_750, 0).0, 0, "a quarter of a second is not a rate yet");
+        // 15 kB a second: 120 kbit/s
+        let mut kbps = 0;
+        for k in 2..=12u64 {
+            kbps = g.look(at(k * 250), k * 3_750, 0).0;
+        }
+        assert!((115..=125).contains(&kbps), "{kbps}");
+        assert!((115..=125).contains(&g.drain_kbps), "the drain over what there is: {}", g.drain_kbps);
+        // nothing more goes out (a send blocked on the server): the rate falls to nothing within the window
+        let mut last = (0, 0);
+        for k in 13..=24u64 {
+            last = g.look(at(k * 250), 12 * 3_750, 5);
+        }
+        assert_eq!(last, (0, 5), "no rate, and the 5 frames lost lately");
+        assert!(g.drain_kbps > 0, "a stall of 3 s: what waits still drains at the rate of the last 10 s");
+        for k in 25..=70u64 {
+            last = g.look(at(k * 250), 12 * 3_750, 5);
+        }
+        assert_eq!(last.1, 0, "frames lost more than 10 s ago are not said");
+    }
+
+    /// The words for a slow network: the frames left out lately, or how late it goes out.
+    #[test]
+    fn a_slow_network_is_said_in_words() {
+        assert_eq!(slow_words(3400, 0), cast_core::trf("The network is slower than the live: it goes out {s} s late", &[("s", "3".into())]));
+        assert_eq!(
+            slow_words(9000, 42),
+            cast_core::trf("The network is slower than the live: {n} frames left out in the last 10 s", &[("n", "42".into())])
+        );
+    }
+
+    /// A server's refusal: a sure one stops at once, a connection closed before the stream was taken stops at the
+    /// third in a row, the network's errors never (and they start the count over).
+    #[test]
+    fn a_refused_stream_stops_and_a_network_that_drops_does_not() {
+        use crate::rtmp::{Refused, Stage};
+        use std::io::{Error, ErrorKind};
+        let closed = || Error::new(ErrorKind::UnexpectedEof, Refused { stage: Stage::Publish, sure: false, said: String::new() });
+        let sure = Error::new(ErrorKind::PermissionDenied, Refused { stage: Stage::Publish, sure: true, said: "NetStream.Publish.BadName".into() });
+        let mut n = 0;
+        assert!(refused_for_good(&sure, &mut n).is_some_and(|w| w.contains("NetStream.Publish.BadName")));
+        assert!(refused_for_good(&closed(), &mut n).is_none());
+        assert!(refused_for_good(&closed(), &mut n).is_none());
+        assert!(refused_for_good(&Error::from(ErrorKind::ConnectionRefused), &mut n).is_none(), "the network's");
+        assert_eq!(n, 0, "starts the count over");
+        assert!(refused_for_good(&closed(), &mut n).is_none());
+        assert!(refused_for_good(&closed(), &mut n).is_none());
+        let said = refused_for_good(&closed(), &mut n).expect("the third in a row");
+        assert_eq!(
+            said,
+            cast_core::trf(
+                "key refused: the server closed the connection {n} times before taking the stream (check the stream key)",
+                &[("n", "3".into())]
+            )
+        );
+        for _ in 0..50 {
+            assert!(refused_for_good(&Error::from(ErrorKind::TimedOut), &mut n).is_none(), "a network that drops is tried for ever");
+        }
     }
 
     #[test]
@@ -1260,7 +1639,7 @@ mod tests {
         let (rv, back_v) = mpsc::sync_channel(64);
         let (rp, _back_p) = mpsc::sync_channel(64);
         let (tx, rx) = mpsc::sync_channel::<Out>(DEST_QUEUE);
-        let mut hub = Hub::new(vec![DestOut { tx, skip_to_key: false, shared: Arc::new(DestShared::default()) }], 0, rv, rp);
+        let mut hub = Hub::new(vec![DestOut::new(tx, Arc::new(DestShared::default()))], 0, rv, rp);
         // an avcC with 4-byte lengths, 60 frames a second
         hub.handle(LiveIn::Header { avcc: vec![1, 0x64, 0, 0x1F, 0xFF, 0xE1], width: 1280, height: 720, fps: 60, kbps: 4000 });
         let _ = rx.try_iter().count();
@@ -1298,7 +1677,7 @@ mod tests {
         let (rp, _back_p) = mpsc::sync_channel(64);
         let (tx, rx) = mpsc::sync_channel::<Out>(DEST_QUEUE);
         let gov = crate::live_encoder::GovShared::new(crate::governor::ladder(1280, 720, 60, 4000, crate::governor::Keep::Sharpness));
-        let outs = vec![DestOut { tx, skip_to_key: false, shared: Arc::new(DestShared::default()) }];
+        let outs = vec![DestOut::new(tx, Arc::new(DestShared::default()))];
         let mut hub = Hub { governed: Some(Governed::new(gov)), ..Hub::new(outs, 0, rv, rp) };
         let avcc = || vec![1, 0x64, 0, 0x1F, 0xFF, 0xE1];
         hub.handle(LiveIn::Header { avcc: avcc(), width: 1280, height: 720, fps: 60, kbps: 4000 });
@@ -1404,7 +1783,7 @@ mod tests {
         let (rv, back_v) = mpsc::sync_channel(64);
         let (rp, _back_p) = mpsc::sync_channel(64);
         let (tx, rx) = mpsc::sync_channel::<Out>(DEST_QUEUE);
-        let mut hub = Hub::new(vec![DestOut { tx, skip_to_key: false, shared: Arc::new(DestShared::default()) }], 0, rv, rp);
+        let mut hub = Hub::new(vec![DestOut::new(tx, Arc::new(DestShared::default()))], 0, rv, rp);
         hub.handle(LiveIn::Header { avcc: avcc.expect("the avcC"), width: 640, height: 360, fps: 30, kbps: 2000 });
         let mut file = cast_mux::flv::FlvFile::new(std::fs::File::create(&out).unwrap(), false).unwrap();
         let said = ["Que porra é essa, o jogo travou bem na hora do gol!", "Ação à vista: até amanhã, pessoal."];
@@ -1481,7 +1860,7 @@ mod tests {
         let (mut queues, mut outs) = (Vec::new(), Vec::new());
         for _ in 0..2 {
             let (tx, rx) = mpsc::sync_channel::<Out>(DEST_QUEUE);
-            outs.push(DestOut { tx, skip_to_key: false, shared: Arc::new(DestShared::default()) });
+            outs.push(DestOut::new(tx, Arc::new(DestShared::default())));
             queues.push(rx);
         }
         let mut hub = Hub::new(outs, tracks, rv, rp);
@@ -1586,7 +1965,7 @@ mod tests {
     fn a_full_destination_waits_for_the_next_keyframe() {
         let (tx, rx) = mpsc::sync_channel::<Out>(2);
         let shared = Arc::new(DestShared::default());
-        let mut o = DestOut { tx, skip_to_key: false, shared: shared.clone() };
+        let mut o = DestOut::new(tx, shared.clone());
         let body = || Arc::new(vec![1u8]);
         o.offer(Out::Video { ms: 0, key: true, body: body() });
         o.offer(Out::Video { ms: 16, key: false, body: body() });

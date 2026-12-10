@@ -1349,8 +1349,16 @@ struct Core {
     shutting_down: AtomicBool,
     /// Signalled when a start ends (a shutdown waits on it).
     changed: std::sync::Condvar,
-    /// The final word of the last recording that failed (where what it recorded was kept), for a stop that waited.
-    last_failed: Mutex<Option<(u64, String)>>,
+    /// The final word of the last recording that failed (where what it recorded was kept), for a stop that waited, and
+    /// its place in [`Core::error_seq`]. Only a recording that starts takes it away: a request never does (round F8: any
+    /// program could hide another's failure from everybody by asking for a recording that is refused).
+    last_failed: Mutex<Option<(u64, String, u64)>>,
+    /// The newest `record.start` of each program that started nothing (its folder, the person's denial, its expiry…),
+    /// by who asked, with its place in [`Core::error_seq`]: `record.status` says it to that program alone, when it is
+    /// newer than the last recording's failure. At most [`START_ERRORS`], the oldest forgotten first.
+    start_errors: Mutex<std::collections::VecDeque<RefusedStart>>,
+    /// The order of the errors `record.status` may say (the newest is said).
+    error_seq: AtomicU64,
     /// What the last recording stopped here covered (its file, who it is, its last stretch without a pause and its media
     /// time at the end): `record.status` says it after the stop, so what was said up to the stop is placed in it.
     last_recording: Mutex<Option<Value>>,
@@ -1411,6 +1419,8 @@ impl Default for Core {
             watch_exit: Mutex::new(None),
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
+            start_errors: Mutex::new(std::collections::VecDeque::new()),
+            error_seq: AtomicU64::new(0),
             last_recording: Mutex::new(None),
             finishing: Mutex::new(Vec::new()),
             clips_ended: Mutex::new(std::collections::VecDeque::new()),
@@ -1634,8 +1644,44 @@ impl Core {
         done
     }
 
+    /// The error `record.status` says to `reader`: the newest of the last recording's failure and the reader's own last
+    /// request that started nothing.
+    fn newest_error(&self, reader: Option<(u32, u64)>) -> Option<String> {
+        let failed = lock(&self.last_failed).as_ref().map(|(_, e, seq)| (*seq, e.clone()));
+        let own = reader.and_then(|r| lock(&self.start_errors).iter().find(|(who, ..)| *who == r).map(|(_, seq, e)| (*seq, e.clone())));
+        match (failed, own) {
+            (Some(f), Some(o)) => Some(if o.0 > f.0 { o.1 } else { f.1 }),
+            (f, o) => f.or(o).map(|(_, e)| e),
+        }
+    }
+
+    /// `who`'s request started nothing, saying `msg`: its newest error from now on (for it alone).
+    fn note_start_error(&self, who: Option<(u32, u64)>, msg: &str) {
+        let Some(who) = who else { return };
+        // only the words: what follows a mark is for the answer's data
+        let words = [ID_MARK, CLIP_MARK, ENDED_MARK].into_iter().fold(msg, |m, mark| m.split(mark).next().unwrap_or(m));
+        let mut errors = lock(&self.start_errors);
+        errors.retain(|(w, ..)| *w != who);
+        if errors.len() >= START_ERRORS {
+            errors.pop_front();
+        }
+        errors.push_back((who, self.error_seq.fetch_add(1, Ordering::Relaxed), words.to_string()));
+    }
+
+    /// `who` asks again: its own last request's error is not its newest any more.
+    fn forget_start_error(&self, who: Option<(u32, u64)>) {
+        if let Some(who) = who {
+            lock(&self.start_errors).retain(|(w, ..)| *w != who);
+        }
+    }
+
     /// Recording `id`'s finish ended with `r`: the event first, then it leaves the list, then whoever waits is answered.
     fn finished(&self, id: u64, path: String, tell: Tell, r: Result<(cast_mux::Summary, Status), String>, done: &Done) {
+        // a recording ended (not a clip of it): a request refused before it is not the newest error any more (a program
+        // whose second start was refused while it recorded is not told that refusal once its recording ends)
+        if !matches!(tell, Tell::Clip) {
+            lock(&self.start_errors).clear();
+        }
         let r = match tell {
             Tell::Failed { error } => {
                 // its final word: what finishing it said (where it was kept), or the failure itself
@@ -1643,7 +1689,7 @@ impl Core {
                     Err(e) if !e.is_empty() => e,
                     _ => error,
                 };
-                *lock(&self.last_failed) = Some((id, word.clone()));
+                *lock(&self.last_failed) = Some((id, word.clone(), self.error_seq.fetch_add(1, Ordering::Relaxed)));
                 self.emit(Event::RecordingFailed { path, error: word.clone() });
                 Err(word)
             }
@@ -1915,10 +1961,13 @@ impl Daemon {
         self
     }
 
-    /// Whether `path` exists, asked on a thread of its own and waited for at most `fs_wait`: a folder that never answers
-    /// (a network or FUSE mount that hangs) costs this request a refusal, never the daemon (no lock is held, other
-    /// requests go on). Programs other than the window have at most `MAX_FS_CHECKS` checks waiting at once.
-    fn exists_within(&self, path: &Path, window: bool) -> Result<bool, RpcError> {
+    /// Whether a recording can go to `path` ([`crate::recorder::check_output_path`]: its folder there and writable,
+    /// nothing at `path` unless `overwrite`) and whether it would replace a file, asked of the file system before the
+    /// person is asked anything (they never approve a recording that could not be written). Asked on a thread of its
+    /// own and waited for at most `fs_wait`: a folder that never answers (a network or FUSE mount that hangs) costs this
+    /// request a refusal, never the daemon (no lock is held, other requests go on). Programs other than the window have
+    /// at most `MAX_FS_CHECKS` checks waiting at once.
+    fn path_within(&self, path: &Path, overwrite: bool, window: bool) -> Result<bool, RpcError> {
         let stuck = || {
             (
                 -32000,
@@ -1937,8 +1986,9 @@ impl Daemon {
         let (p, check, checks) = (path.to_path_buf(), self.file_exists.clone(), self.fs_checks.clone());
         let spawned = std::thread::Builder::new().name("cast-fs-check".into()).spawn(move || {
             let r = match check {
-                Some(f) => f(&p),
-                None => std::fs::symlink_metadata(&p).is_ok(),
+                // (the tests' file system: whether a file is there)
+                Some(f) => Ok(f(&p)),
+                None => crate::recorder::check_output_path(&p, overwrite),
             };
             if counted {
                 checks.fetch_sub(1, Ordering::AcqRel);
@@ -1951,7 +2001,7 @@ impl Daemon {
             }
             return Err(stuck());
         }
-        rx.recv_timeout(self.limits.fs_wait).map_err(|_| stuck())
+        rx.recv_timeout(self.limits.fs_wait).map_err(|_| stuck())?.map_err(|e| (-32000, e))
     }
 
     /// Replaces where the sound devices come from (tests).
@@ -1963,6 +2013,11 @@ impl Daemon {
     /// Replaces how recordings are started (tests; the default starts a real [`Recorder`]).
     pub fn with_starter(mut self, starter: Starter) -> Self {
         self.starter = Some(starter);
+        // a stand-in recorder writes nothing where the path says: the file system is asked only whether a file is
+        // there (unless the test says otherwise), never about the folder
+        if self.file_exists.is_none() {
+            self.file_exists = Some(Arc::new(|p: &Path| std::fs::symlink_metadata(p).is_ok()));
+        }
         self
     }
 
@@ -2269,16 +2324,16 @@ impl Daemon {
         slot.is_some()
     }
 
-    /// Whether `ctx` may resume a paused recording (capture again). Where the person approves recordings (`Ask`), only
-    /// the registered handler's connection, and never without one: no handler (a daemon started by hand, the handler's
-    /// connection gone) means no program can resume, not that every program can. With `Allow` the person chose that
-    /// any client of theirs may record, so any may resume.
-    fn may_resume(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
-        self.only_the_handler(ctx, tr("Only Kalango Cast, open, can resume a paused recording (the person decides)"))
+    /// Whether `ctx` may send the recording off this computer (start a live). Where the person approves recordings
+    /// (`Ask`), only the registered handler's connection, and never without one: no handler (a daemon started by hand,
+    /// the handler's connection gone) means no program can, not that every program can. With `Allow` the person chose
+    /// that any client of theirs may record, so any may.
+    fn may_go_live(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
+        self.only_the_handler(ctx, tr("Only Kalango Cast, open, can start a live (the person decides)"))
     }
 
     /// Whether `ctx` may change what a running recording captures (another scene of what was approved): the same rule
-    /// as resuming.
+    /// as starting a live.
     fn may_switch(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
         self.only_the_handler(ctx, tr("Only Kalango Cast, open, can switch the scene of a recording (the person decides)"))
     }
@@ -2416,6 +2471,10 @@ impl Daemon {
 const LIVE_WATCH_EVERY: Duration = Duration::from_secs(2);
 /// How long the person's app may go without asking about the live.
 const LIVE_UNSEEN: Duration = Duration::from_secs(15);
+/// The most programs whose last request's error is kept for their status (the oldest is forgotten first).
+const START_ERRORS: usize = 32;
+/// A program's last request that started nothing: who asked (pid, start), its place in the errors' order, its words.
+type RefusedStart = ((u32, u64), u64, String);
 /// Who asks: the peer's process by pid and start, when both are known (never pid 0, another namespace's); a call from
 /// inside the daemon (no connection, which no other program can make) is the daemon's own.
 fn requester_of(ctx: Option<&ConnCtx>) -> Option<(u32, u64)> {
@@ -3532,7 +3591,17 @@ impl Daemon {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or(json!({}));
+        if method == "record.start" {
+            // this program's new request: its own last one's error is not its newest any more (another's never changes)
+            self.core.forget_start_error(requester_of(ctx));
+        }
         let result = self.call(ctx, method, &params);
+        if let ("record.start", Err((code, msg))) = (method, &result) {
+            // a request that started nothing (held for the person is not an end): its error, for this program's status
+            if *code != CONSENT_REQUIRED {
+                self.core.note_start_error(requester_of(ctx), msg);
+            }
+        }
         let id = id?;
         let mut reply = match result {
             Ok(v) => json!({"jsonrpc": "2.0", "id": id, "result": v}),
@@ -4398,8 +4467,9 @@ impl Daemon {
                         // opens), its app and title for the person, and its capture held to that app
                         let window = self.single_window(&o)?;
                         let shown = window.as_ref().map(|(_, a, t)| (a.as_str(), t.as_str()));
-                        // whether it would replace a recording: asked of the file system with a deadline
-                        let exists = self.exists_within(&o.path, self.is_window(requester))?;
+                        // whether it can be written there at all, and would replace a recording: asked of the file
+                        // system with a deadline, before the person is asked
+                        let exists = self.path_within(&o.path, o.overwrite, self.is_window(requester))?;
                         let mut facts = facts_of(&o, shown, &found);
                         // checked against the process that connected only with its pidfd; said so otherwise
                         let verified = ctx.is_some_and(|c| c.pidfd.is_some());
@@ -4562,8 +4632,10 @@ impl Daemon {
                         *slot = Slot::Running { id, rec, live: live.clone(), notified: false };
                         drop(slot);
                         let status = live.status();
-                        // a new recording: the last one's failure is no longer what the status says
+                        // a new recording (approved, past every gate): the last one's failure, and the requests that
+                        // started nothing, are no longer what the status says
                         *lock(&self.core.last_failed) = None;
+                        lock(&self.core.start_errors).clear();
                         self.emit(Event::RecordingStarted { path });
                         if let Some(e) = early_failure {
                             self.core.recording_failed(id, e);
@@ -4690,9 +4762,9 @@ impl Daemon {
                 }
             }
             "live.start" => {
-                // sending the screen off this computer is a decision like capturing again: only the app the person uses
-                // (or, under Allow, any client of theirs)
-                self.may_resume(ctx)?;
+                // sending the screen off this computer is the person's decision: only the app the person uses (or, under
+                // Allow, any client of theirs)
+                self.may_go_live(ctx)?;
                 let dests = destinations(params)?;
                 // the quality governor (the live's own encoder), when asked: {"kbps": top rate or 0, "keep": "sharpness" | "smoothness"}
                 let governor: Option<crate::governor::GovernorAsk> = match params.get("governor") {
@@ -4835,17 +4907,17 @@ impl Daemon {
                 Ok(covers.status())
             }
             "record.pause" | "record.resume" => {
-                // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only
-                // the registered handler (the app the person uses) may take it, never another program of the user
-                if method == "record.resume" {
-                    self.may_resume(ctx)?;
-                }
+                // the same rule both ways, the one of the recording's start: who may control it (the program the
+                // person approved it for, which paused it, or the app), never another program. Resuming only captures
+                // again what the person approved; a pause nobody may undo would leave a recording stuck without the app
+                // (a service run by itself), and anybody who may pause may resume
                 self.running_live(ctx, exe.as_ref())?.set_paused(method == "record.pause").map_err(app)?;
                 Ok(json!({"paused": method == "record.pause"}))
             }
             "record.status" => {
-                // the last recording's failure stays said until the next start: a client that only polls learns it
-                let last_error = lock(&self.core.last_failed).as_ref().map(|(_, e)| e.clone());
+                // the newest error for this reader: the last recording's failure (until a recording starts), or its own
+                // last request that started nothing when that is newer; never another program's request
+                let last_error = self.core.newest_error(requester_of(ctx));
                 // what is being finished on disk (and, of a recording that failed, why), whatever runs now
                 let finishing = self.core.finishing_json();
                 let failing = lock(&self.core.finishing).iter().rev().find_map(|f| f.error.clone());
@@ -5342,9 +5414,11 @@ mod tests {
         watch();
         let log = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
+        // (made-up folders: the file system is asked only whether a file is there, as before the folder was checked)
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_consent(consent)
             .with_limits(Limits { prompt_gap: Duration::ZERO, read_time: Duration::ZERO, deny_backoff: Duration::ZERO, ..Limits::default() })
+            .with_file_exists(Arc::new(|p: &Path| std::fs::symlink_metadata(p).is_ok()))
             .with_devices(lab_devices(Arc::default()))
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
@@ -5556,17 +5630,7 @@ mod tests {
             if !self.live_on.load(Ordering::SeqCst) {
                 return Vec::new();
             }
-            vec![crate::live::DestStatus {
-                name: "YouTube".into(),
-                state: "live",
-                error: None,
-                sent_bytes: 0,
-                kbps: 0,
-                dropped: 0,
-                reconnects: 0,
-                live_s: 0.0,
-                warning: None,
-            }]
+            vec![crate::live::DestStatus { name: "YouTube".into(), state: "live", ..Default::default() }]
         }
         fn unmark(&self, at_s: f64, label: &str) -> Result<(bool, Saving), String> {
             self.touch_unless_quiet();
@@ -5608,10 +5672,11 @@ mod tests {
         assert!(!paused.load(Ordering::SeqCst));
     }
 
-    /// Resuming captures again: with a handler registered, only the handler may; pausing is for the program that started
-    /// the recording (and the window).
+    /// Pausing and resuming follow the same rule, the one of the recording's start: the program the person approved it
+    /// for (which paused it) and the window may do both; another program neither (a pause it could make and nobody
+    /// undo would stop someone's recording in silence).
     #[test]
-    fn only_the_registered_handler_resumes() {
+    fn pause_and_resume_follow_the_rule_of_the_start() {
         let paused = Arc::new(AtomicBool::new(false));
         let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
         let rec = Box::new(Fake { path: "/home/me/Videos/h.mp4".into(), paused: paused.clone(), ..Fake::default() }) as Box<dyn Running>;
@@ -5619,13 +5684,19 @@ mod tests {
         let me = my_uid();
         let (ui, _ui_in) = conn(1, me);
         let (other, _other_in) = conn(2, me);
+        let (intruder, _intruder_in) = conn(3, me);
         assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
         // `other` started it
         *lock(&d.core.started_by) = Some(StartedBy { requester: requester_of(Some(&other)), exe: None, window: false });
-        assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true, "its program may stop capturing");
-        assert_eq!(call_from(&d, &other, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "another program may not capture again");
+        assert_eq!(call_from(&d, &intruder, "record.pause", json!({}))["error"]["code"], NOT_YOURS, "another program may not pause");
+        assert!(!paused.load(Ordering::SeqCst));
+        assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true, "its program may pause");
+        assert_eq!(call_from(&d, &intruder, "record.resume", json!({}))["error"]["code"], NOT_YOURS, "nor resume");
         assert!(paused.load(Ordering::SeqCst), "still paused");
-        assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false);
+        assert_eq!(call_from(&d, &other, "record.resume", json!({}))["result"]["paused"], false, "and what paused it may resume");
+        assert!(!paused.load(Ordering::SeqCst));
+        assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true);
+        assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false, "the window may too");
         assert!(!paused.load(Ordering::SeqCst));
     }
 
@@ -5666,22 +5737,22 @@ mod tests {
         assert!(!pushing.join().unwrap(), "the push to a handler that does not read fails");
     }
 
+    /// Without the app (a service run by itself), a recording paused by the program the person approved it for is
+    /// never stuck: that program resumes it; another program can do neither.
     #[test]
-    fn without_a_handler_nobody_resumes_where_the_person_approves() {
+    fn without_the_app_the_program_that_paused_resumes() {
         let paused = Arc::new(AtomicBool::new(false));
-        let fake = Arc::new(Mutex::new(Some(Fake { path: "/home/me/Videos/n.mp4".into(), paused: paused.clone(), ..Fake::default() })));
-        let d = Daemon::default().with_consent(Consent::Ask).with_starter(Arc::new(move |_, _| {
-            fake.lock().unwrap().take().map(|f| Box::new(f) as Box<dyn Running>).ok_or_else(|| StartError::environment("no encoder"))
-        }));
-        // the recording runs (put in place as an approved start would)
+        let d = Daemon::default().with_consent(Consent::Ask);
         let rec = Box::new(Fake { path: "/home/me/Videos/n.mp4".into(), paused: paused.clone(), ..Fake::default() }) as Box<dyn Running>;
         *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
-        let (anyone, _in) = conn(7, my_uid());
-        *lock(&d.core.started_by) = Some(StartedBy { requester: requester_of(Some(&anyone)), exe: None, window: false });
-        assert_eq!(call_from(&d, &anyone, "record.pause", json!({}))["result"]["paused"], true);
-        assert_eq!(call_from(&d, &anyone, "record.resume", json!({}))["error"]["code"], NOT_HANDLER);
-        assert_eq!(call(&d, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "nor without a connection");
+        let (starter, _in) = conn(7, my_uid());
+        let (intruder, _in2) = conn(8, my_uid());
+        *lock(&d.core.started_by) = Some(StartedBy { requester: requester_of(Some(&starter)), exe: None, window: false });
+        assert_eq!(call_from(&d, &starter, "record.pause", json!({}))["result"]["paused"], true);
+        assert_eq!(call_from(&d, &intruder, "record.resume", json!({}))["error"]["code"], NOT_YOURS);
         assert!(paused.load(Ordering::SeqCst), "still paused");
+        assert_eq!(call_from(&d, &starter, "record.resume", json!({}))["result"]["paused"], false, "not stuck without the app");
+        assert!(!paused.load(Ordering::SeqCst));
     }
 
     /// Words go on the person's live only from the app that holds the daemon's secret, only while a live is on, and
@@ -7839,7 +7910,8 @@ mod tests {
         }));
         let r = call(&d, "record.start", start_params(Path::new("/home/me/Videos/a.mp4")));
         assert_eq!(r["error"]["message"], tr("The start failed unexpectedly"), "{r}");
-        assert_eq!(call(&d, "record.status", json!({}))["result"], json!({"recording": false}));
+        // not left starting; to whoever asked, its failed start is its newest error
+        assert_eq!(call(&d, "record.status", json!({}))["result"], json!({"recording": false, "last_error": tr("The start failed unexpectedly")}));
         let r = call(&d, "record.start", start_params(Path::new("/home/me/Videos/a.mp4")));
         assert!(r.get("error").is_none(), "a new start is accepted: {r}");
     }
@@ -9061,6 +9133,173 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A recording that could not be written where it is asked (a folder that does not exist or may not be written in,
+    /// a file already there or a link, without `overwrite`) is refused before the person is asked anything; the program
+    /// that asked reads its refusal as its newest error, while the window still reads the last recording's failure.
+    #[test]
+    fn a_path_that_cannot_be_written_is_refused_before_the_person_is_asked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("path-before-consent");
+        let (d, log) = spawned_daemon();
+        let me = my_uid();
+        let (ui, _ui_in) = conn(1, me);
+        let (program, _p) = conn(2, me);
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        let shut = dir.join("fechada");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::write(dir.join("existe.mp4"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("nada"), dir.join("elo.mp4")).unwrap();
+        let shown = |p: &Path| p.display().to_string();
+        let cases = [
+            (shut.join("a.mp4"), trf("You may not write in the folder {path}", &[("path", shown(&shut))])),
+            (dir.join("nao/existe/a.mp4"), trf("The folder {path} does not exist", &[("path", shown(&dir.join("nao/existe")))])),
+            (dir.join("existe.mp4"), tr("The file already exists").to_string()),
+            (dir.join("elo.mp4"), tr("The file already exists").to_string()),
+            (dir.join("existe.mp4/a.mp4"), trf("{path} is not a folder", &[("path", shown(&dir.join("existe.mp4")))])),
+        ];
+        for (path, said) in cases {
+            disk_full(&d);
+            let r = call_from(&d, &program, "record.start", start_params(&path));
+            assert_eq!(r["error"]["message"], json!(said), "{}: {r}", path.display());
+            assert!(lock(&d.pending).is_none(), "nothing held for the person: {}", path.display());
+            let st = call_from(&d, &program, "record.status", json!({}));
+            assert_eq!(st["result"], json!({"recording": false, "last_error": said}), "its newest error: {st}");
+            let st = call_from(&d, &ui, "record.status", json!({}));
+            assert_eq!(st["result"]["last_error"], "Disco cheio", "the window's is still the recording's failure: {st}");
+        }
+        assert!(!log.lock().unwrap().iter().any(|e| matches!(e, Event::ConsentRequested { .. })), "the person was never asked");
+        // a folder that can be written in: asked, as always
+        let r = call_from(&d, &program, "record.start", start_params(&dir.join("boa.mp4")));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        let _ = std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The last recording failed ("Disco cheio").
+    fn disk_full(d: &Daemon) {
+        *lock(&d.core.last_failed) = Some((1, "Disco cheio".into(), d.core.error_seq.fetch_add(1, Ordering::Relaxed)));
+    }
+
+    /// No request hides a recording's failure from whoever reads the status (round F8's review: a request cleared it for
+    /// everybody, so any program could hide another's failure by asking for a recording that is refused). Each way a
+    /// request ends without a recording — refused for its folder, denied by the person, expired, refused because another
+    /// program's request waits, asked again by an id that is another program's — × each reader (the recording's
+    /// program, the window, a process the kernel did not name, the program that asked): the failure stays said to all
+    /// but the asker, which reads its own newest error; a held request changes nothing; only a recording that starts
+    /// takes the failure away.
+    #[test]
+    fn a_request_never_hides_another_programs_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("failure-per-reader");
+        let shut = dir.join("fechada");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let ttl = Duration::from_millis(400);
+        let (d, _log) = spawned_daemon();
+        let mut d = d
+            .with_limits(Limits {
+                ttl,
+                handler_wait: TEST_HANDLER_WAIT,
+                prompt_gap: Duration::ZERO,
+                read_time: Duration::ZERO,
+                deny_backoff: Duration::ZERO,
+                ..Limits::default()
+            })
+            .with_starter(Arc::new(|o, _| Ok(Box::new(Fake { path: o.path.display().to_string(), ..Fake::default() }) as Box<dyn Running>)));
+        // the folders are real here: they are checked as the service checks them
+        d.file_exists = None;
+        let me = my_uid();
+        let (ui, mut ui_in) = conn(1, me);
+        let (owner, _o) = conn(2, me);
+        let (asker, _a) = conn(3, me);
+        let (nameless, _n) = conn_of(4, me, None);
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        let mut code = || loop {
+            let ev = next_event(&mut ui_in);
+            if ev["type"] == "consent_requested" {
+                return ev["token"].as_str().unwrap().to_string();
+            }
+        };
+        let said_to = |who: &ConnCtx| call_from(&d, who, "record.status", json!({}))["result"]["last_error"].clone();
+        let held = |who: &ConnCtx, name: &str| {
+            let r = call_from(&d, who, "record.start", start_params(&dir.join(name)));
+            assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+            r["error"]["data"]["request_id"].as_str().unwrap().to_string()
+        };
+        let again = |who: &ConnCtx, id: &str, name: &str| {
+            let mut p = start_params(&dir.join(name));
+            p["request_id"] = json!(id);
+            call_from(&d, who, "record.start", p)
+        };
+        // every reader but the asker still reads the recording's failure; the asker reads `own`
+        let check = |case: &str, own: &Value| {
+            for (who, name) in [(&owner, "the recording's program"), (&ui, "the window"), (&nameless, "a nameless process")] {
+                assert_eq!(said_to(who), json!("Disco cheio"), "{case}: {name}");
+            }
+            assert_eq!(&said_to(&asker), own, "{case}: the asker");
+        };
+        disk_full(&d);
+        check("nothing asked yet", &json!("Disco cheio"));
+        // refused for its folder, before the person is asked
+        let r = call_from(&d, &asker, "record.start", start_params(&shut.join("a.mp4")));
+        assert_ne!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        check("refused", &r["error"]["message"]);
+        // held for the person: its own old error is not its newest any more, and nobody else's changes
+        let id = held(&asker, "b.mp4");
+        let _ = code();
+        check("held", &json!("Disco cheio"));
+        // another program's request takes the place of the held one (each program its own newest; nobody else's changes)
+        let theirs = held(&owner, "c.mp4");
+        let their_token = code();
+        let r = again(&asker, &id, "b.mp4");
+        assert_eq!(r["error"]["code"], REPLACED, "{r}");
+        let asker_own = r["error"]["message"].clone();
+        check("replaced", &asker_own);
+        // asked again by an id that is another program's: refused, and said to that program alone
+        let r = again(&owner, &id, "b.mp4");
+        assert!(r.get("error").is_some_and(|e| e["code"] != CONSENT_REQUIRED), "{r}");
+        assert_eq!(said_to(&owner), r["error"]["message"], "the owner's own refusal is its newest");
+        assert_eq!((said_to(&ui), said_to(&nameless), said_to(&asker)), (json!("Disco cheio"), json!("Disco cheio"), asker_own.clone()));
+        // denied by the person (the owner's request, asked again by the owner)
+        let theirs_again = held(&owner, "c.mp4");
+        assert_eq!(theirs_again, theirs, "the same request, still held");
+        let r = call_from(&d, &ui, "consent.deny", json!({"token": their_token}));
+        assert_eq!(r["result"]["denied"], true, "{r}");
+        let r = again(&owner, &theirs, "c.mp4");
+        assert_eq!(r["error"]["code"], DENIED, "{r}");
+        assert_eq!(said_to(&owner), r["error"]["message"], "denied: the program that asked");
+        assert_eq!((said_to(&ui), said_to(&nameless)), (json!("Disco cheio"), json!("Disco cheio")), "denied");
+        assert_eq!(said_to(&asker), asker_own, "another's denial changes nothing of the asker's");
+        // expired without an answer
+        let id = held(&asker, "d.mp4");
+        let _ = code();
+        std::thread::sleep(ttl + Duration::from_millis(150));
+        let r = again(&asker, &id, "d.mp4");
+        assert_eq!(r["error"]["code"], EXPIRED, "{r}");
+        assert_eq!((said_to(&ui), said_to(&nameless)), (json!("Disco cheio"), json!("Disco cheio")), "expired");
+        assert_eq!(said_to(&asker), r["error"]["message"], "expired: the asker");
+        // a failure newer than the asker's own error is said to it too
+        disk_full(&d);
+        check("a newer failure", &json!("Disco cheio"));
+        // only a recording that starts takes the failure away, for everybody
+        let params = start_params(&dir.join("e.mp4"));
+        assert_eq!(call_from(&d, &ui, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": code()}))["result"]["approved"], true);
+        assert!(call_from(&d, &ui, "record.start", params)["result"].is_object());
+        // a start asked while it records is refused; once the recording ends that refusal is not said either
+        for who in [&ui, &asker] {
+            let r = call_from(&d, who, "record.start", start_params(&shut.join("f.mp4")));
+            assert!(r.get("error").is_some(), "{r}");
+        }
+        assert!(call_from(&d, &ui, "record.stop", json!({}))["result"].is_object());
+        for who in [&owner, &ui, &nameless, &asker] {
+            assert_eq!(said_to(who), Value::Null, "a recording started: no old failure");
+        }
+        let _ = std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Only the program that started a recording, or the window, may pause, resume, mark, save a replay of or stop it:
     /// any other program of the person is refused (round 20: a python3 with no approval put a mark in the app's file,
     /// saved a replay in the person's folder and paused it). A recording another program started is that program's
@@ -9097,7 +9336,7 @@ mod tests {
             let r = call_from(&d, &intruder, method, p);
             assert_eq!(r["error"]["code"], NOT_YOURS, "{method}: {r}");
         }
-        assert_eq!(call_from(&d, &intruder, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "resuming is the window's");
+        assert_eq!(call_from(&d, &intruder, "record.resume", json!({}))["error"]["code"], NOT_YOURS, "nor resuming");
         assert!(marks.lock().unwrap().is_empty(), "no mark written");
         assert!(!paused.load(Ordering::SeqCst), "not paused");
         assert_eq!(call_from(&d, &intruder, "record.status", json!({}))["result"]["recording"], true, "still recording");

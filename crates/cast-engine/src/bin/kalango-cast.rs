@@ -12,7 +12,10 @@
 //! kalango-cast openh264 download
 //! kalango-cast rpc MÉTODO [JSON] [--socket CAMINHO]
 //! kalango-cast approve CÓDIGO [--socket CAMINHO]
+//! kalango-cast help [COMANDO]          (ou --help, ou COMANDO --help)
 //! ```
+//! The same, in the person's language, is what `--help` shows ([`help`], [`help_of`]); a wrong line says what is wrong
+//! and ends with code 2, a failure with code 1.
 //! `record` asks kalango-castd (the service the app starts, or one started by hand) to record, and so asks the person,
 //! like any other program: nothing is captured in this process, and nothing without the person's yes (the app's dialog,
 //! or `kalango-cast approve` on the service's terminal). It waits for that answer, then for the time asked; Ctrl+C stops
@@ -256,8 +259,8 @@ struct RecordArgs {
 }
 
 impl RecordArgs {
-    /// None: a wrong command line.
-    fn parse(args: &[String]) -> Option<RecordArgs> {
+    /// What is wrong with the command line, in words.
+    fn parse(args: &[String]) -> Result<RecordArgs, String> {
         let mut a = RecordArgs {
             source: None,
             seconds: 10.0,
@@ -275,24 +278,52 @@ impl RecordArgs {
         };
         let mut it = args.iter();
         while let Some(arg) = it.next() {
-            let mut val = || it.next().cloned();
-            match arg.as_str() {
+            let opt = arg.as_str();
+            let mut val = || it.next().cloned().ok_or_else(|| trf("{opt} needs a value", &[("opt", shown(opt))]));
+            // a value that is not what the option takes: said with what it takes
+            let whole = |v: &str| trf("{opt} takes a whole number, not '{value}'", &[("opt", opt.to_string()), ("value", shown(v))]);
+            match opt {
                 "--monitor" => a.source = Some(Source::Monitor { connector: val()? }),
-                "--window" => a.source = Some(Source::Window { id: val()?.parse().ok()? }),
-                "--area" => a.source = Some(parse_area(&val()?)?),
+                "--window" => {
+                    let v = val()?;
+                    a.source = Some(Source::Window { id: v.parse().map_err(|_| whole(&v))? })
+                }
+                "--area" => {
+                    let v = val()?;
+                    a.source = Some(parse_area(&v).ok_or_else(|| {
+                        trf("--area takes CONNECTOR:X,Y,WxH (for example DP-1:0,0,1280x720), not '{value}'", &[("value", shown(&v))])
+                    })?)
+                }
                 // any number here; its range is checked after (said in words, before anything starts)
-                "--seconds" => a.seconds = val()?.parse().ok()?,
+                "--seconds" => {
+                    let v = val()?;
+                    a.seconds =
+                        v.parse().map_err(|_| trf("{opt} takes a number, not '{value}'", &[("opt", opt.to_string()), ("value", shown(&v))]))?
+                }
                 "--out" => a.out = Some(PathBuf::from(val()?)),
-                "--encoder" => a.encoder = Some(EncoderKind::parse(&val()?)?),
+                "--encoder" => {
+                    let v = val()?;
+                    a.encoder = Some(
+                        EncoderKind::parse(&v)
+                            .ok_or_else(|| trf("--encoder takes nvenc, vaapi or openh264, not '{value}'", &[("value", shown(&v))]))?,
+                    )
+                }
                 "--codec" => {
-                    a.codec = match val()?.as_str() {
+                    let v = val()?;
+                    a.codec = match v.as_str() {
                         "h264" => VideoCodec::H264,
                         "hevc" | "h265" => VideoCodec::Hevc,
-                        _ => return None,
+                        _ => return Err(trf("--codec takes h264 or hevc, not '{value}'", &[("value", shown(&v))])),
                     }
                 }
-                "--fps" => a.fps = val()?.parse().ok()?,
-                "--bitrate" => a.bitrate = val()?.parse().ok()?,
+                "--fps" => {
+                    let v = val()?;
+                    a.fps = v.parse().map_err(|_| whole(&v))?
+                }
+                "--bitrate" => {
+                    let v = val()?;
+                    a.bitrate = v.parse().map_err(|_| whole(&v))?
+                }
                 "--no-desktop" => a.desktop = AudioChoice::Off,
                 "--no-mic" => a.mic = AudioChoice::Off,
                 "--desktop-sink" => a.desktop = AudioChoice::Named(val()?),
@@ -301,10 +332,11 @@ impl RecordArgs {
                 "--overwrite" => a.overwrite = true,
                 "--socket" => a.socket = Some(PathBuf::from(val()?)),
                 "--json" => a.json = true,
-                _ => return None,
+                o if o.starts_with('-') => return Err(trf("unknown option for {cmd}: {opt}", &[("cmd", "record".into()), ("opt", shown(o))])),
+                o => return Err(trf("record takes no '{value}' (the file goes after --out)", &[("value", shown(o))])),
             }
         }
-        Some(a)
+        Ok(a)
     }
 
     /// What `record.start` is asked: the same recording, each choice said (what the person approves is what runs).
@@ -362,14 +394,55 @@ fn recover_file(path: &Path) -> Result<String, String> {
     Ok(said)
 }
 
-/// A command's one operand, after an optional `--` (the suggested commands put one before a quoted name, so a name that
-/// starts with `-` is never read as an option).
-fn operand(rest: &[String]) -> Option<&String> {
-    match rest.first().map(String::as_str) {
-        Some("--") => rest.get(1),
-        // an option is never taken for a file or a code (a name starting with "-" goes after "--")
-        Some(o) if o.starts_with('-') => None,
-        _ => rest.first(),
+/// Something typed, fit to show on a terminal (a control character never does anything there).
+fn shown(s: &str) -> String {
+    cast_core::text::escape_unsafe(s)
+}
+
+/// A simple command's line: its operands, and the options it takes (each with a value).
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    operands: Vec<String>,
+    values: Vec<(&'static str, String)>,
+}
+
+impl Args {
+    fn value(&self, opt: &str) -> Option<&str> {
+        self.values.iter().rev().find(|(o, _)| *o == opt).map(|(_, v)| v.as_str())
+    }
+}
+
+/// `cmd`'s line `rest`: operands and the `options` it takes (each with a value), what is wrong said in words. The
+/// argument after a `--` is an operand whatever it starts with (the suggested commands put one before a quoted name or
+/// code, so one that starts with `-` is never read as an option), and options may still follow it (`approve -- CODE
+/// --socket PATH`, as before); otherwise an option is never taken for a file or a code.
+fn args_of(cmd: &str, rest: &[String], options: &[&'static str]) -> Result<Args, String> {
+    let mut a = Args::default();
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            if let Some(next) = it.next() {
+                a.operands.push(next.clone());
+            }
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            let Some(opt) = options.iter().find(|o| **o == arg) else {
+                return Err(trf("unknown option for {cmd}: {opt}", &[("cmd", cmd.to_string()), ("opt", shown(arg))]));
+            };
+            let v = it.next().ok_or_else(|| trf("{opt} needs a value", &[("opt", opt.to_string())]))?;
+            a.values.push((opt, v.clone()));
+        } else {
+            a.operands.push(arg.clone());
+        }
+    }
+    Ok(a)
+}
+
+/// The one file (or code) `cmd` takes, and nothing more.
+fn one_operand(cmd: &str, a: &Args, missing: String) -> Result<String, String> {
+    match a.operands.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(missing),
+        [_, extra, ..] => Err(trf("too many arguments for {cmd}: {extra}", &[("cmd", cmd.to_string()), ("extra", shown(extra))])),
     }
 }
 
@@ -378,18 +451,68 @@ fn wants_help(rest: &[String]) -> bool {
     rest.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h")
 }
 
-fn usage_line() -> &'static str {
-    tr("usage: kalango-cast record|recover|sources|caps|inspect|openh264|rpc …  (see the source's header or the README)")
+/// Every command, with what it does.
+fn help() -> &'static str {
+    tr("usage: kalango-cast COMMAND [OPTIONS]\n\nCommands:\n  record     record the screen, a window or an area (through kalango-castd: the person approves)\n  approve    approve a recording request with the code kalango-castd showed\n  rpc        call a method of kalango-castd and show its answer (JSON)\n  sources    list the screens and windows that can be recorded\n  caps       list the video encoders of this computer\n  inspect    show the tracks and fragments of an MP4 recording\n  recover    finish a recording that was cut short (a crash, a full disk)\n  openh264   download Cisco's OpenH264 encoder\n\nkalango-cast COMMAND --help shows the options of a command.")
 }
 
-fn usage() -> ! {
-    say!("{}", usage_line());
+/// A command's help: what it takes and does (None: no such command).
+fn help_of(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "record" => tr("usage: kalango-cast record [OPTIONS]\n\nWhat to record (one of them; the first screen when none is given):\n  --monitor CONNECTOR          a whole screen (DP-1, HDMI-A-1…)\n  --window ID                  one window (the compositor's id)\n  --area CONNECTOR:X,Y,WxH     an area of a screen (for example DP-1:0,0,1280x720)\n\nOptions:\n  --seconds N                  how long, in seconds (default 10; at most 7 days)\n  --out FILE                   where (default kalango-cast-PID.mp4 in this folder)\n  --overwrite                  replace FILE if it exists\n  --encoder nvenc|vaapi|openh264\n  --codec h264|hevc            (default h264)\n  --fps N                      frames per second (default 60)\n  --bitrate KBIT               video rate in kbit/s (default: by the size and the frames per second)\n  --no-desktop                 without the computer's sound\n  --no-mic                     without the microphone\n  --desktop-sink NAME          the computer's sound from this output\n  --mic-source NAME            this microphone\n  --no-cursor                  without the mouse pointer\n  --socket PATH                kalango-castd's socket\n  --json                       the result as JSON\n\nCtrl+C stops early (and withdraws a request the person has not answered)."),
+        "approve" => tr("usage: kalango-cast approve CODE [--socket PATH]\n\nApproves the recording request whose code kalango-castd showed on its terminal (a CODE that starts with - goes after --)."),
+        "rpc" => tr("usage: kalango-cast rpc METHOD [JSON] [--socket PATH]\n\nCalls a method of kalango-castd and shows its answer (record.start, record.status, record.pause, record.resume, record.stop, live.start, live.status… the README lists them all); an error answer ends with code 1. A record.start held for the person's approval waits for it."),
+        "sources" => tr("usage: kalango-cast sources [--bus ADDRESS]\n\nLists the screens and windows the compositor offers (JSON). --bus: another D-Bus session bus."),
+        "caps" => tr("usage: kalango-cast caps\n\nLists the video encoders of this computer and what they can do (JSON)."),
+        "inspect" => tr("usage: kalango-cast inspect FILE\n\nShows the tracks of an MP4 (id, kind, codec, samples, from–to) and its fragments. A file that is not an MP4 is an error."),
+        "recover" => tr("usage: kalango-cast recover FILE\n\nFinishes a recording that was cut short (a crash, a full disk) without encoding it again; its torn end is kept in .recuperação beside it."),
+        "openh264" => tr("usage: kalango-cast openh264 download\n\nDownloads Cisco's OpenH264 (Cisco licenses the H.264 patents for its binary) and checks it by its SHA-256."),
+        _ => return None,
+    })
+}
+
+/// A wrong command line: what is wrong, and where the help is (exit code 2).
+fn wrong(cmd: Option<&str>, why: impl std::fmt::Display) -> ! {
+    say!("kalango-cast: {why}");
+    match cmd {
+        Some(c) => say!("{}", trf("kalango-cast {cmd} --help shows its options.", &[("cmd", c.to_string())])),
+        None => say!("{}", tr("kalango-cast --help lists the commands.")),
+    }
     std::process::exit(2)
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     say!("kalango-cast: {msg}");
     std::process::exit(1)
+}
+
+/// What `inspect` shows of `path`: an error for anything that is not an MP4 (a folder, an empty file, another kind of
+/// file), never a made-up summary.
+fn inspect_lines(path: &Path) -> Result<Vec<String>, String> {
+    let name = shown(&path.display().to_string());
+    let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
+    if meta.is_dir() {
+        return Err(trf("{path} is a folder, not a video file", &[("path", name)]));
+    }
+    if meta.len() == 0 {
+        return Err(trf("{path} is empty", &[("path", name)]));
+    }
+    let i = cast_mux::inspect::inspect_file(path).map_err(|e| format!("{name}: {e}"))?;
+    if i.brand.is_empty() && i.tracks.is_empty() && i.fragments == 0 {
+        return Err(trf("{path} is not an MP4 video", &[("path", name)]));
+    }
+    let mut lines: Vec<String> =
+        i.tracks.iter().map(|t| format!("{} {} {} · {} · {:.3}–{:.3} s", t.id, t.handler, t.codec, t.samples, t.start_s(), t.end_s())).collect();
+    lines.push(format!("{} {} · mfra {} · tail {}", i.fragments, tr("fragments"), i.has_mfra, i.tail_bytes));
+    Ok(lines)
+}
+
+/// The socket of `kalango-castd`: `--socket`, or the user's.
+fn socket_or_fail(a: &Args) -> PathBuf {
+    a.value("--socket")
+        .map(PathBuf::from)
+        .or_else(cast_engine::rpc::default_socket)
+        .unwrap_or_else(|| fail(tr("XDG_RUNTIME_DIR is not set: pass --socket")))
 }
 
 fn parse_area(s: &str) -> Option<Source> {
@@ -463,12 +586,39 @@ fn not_allowed(reply: &serde_json::Value) -> Option<&'static str> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(cmd) = args.first() else { usage() };
+    let Some(cmd) = args.first() else {
+        say!("{}", help());
+        std::process::exit(2)
+    };
     let rest = &args[1..];
-    if cmd == "--help" || cmd == "-h" || wants_help(rest) {
-        put!("{}", usage_line());
+    // the help: of everything, or of a command (asked as `--help`, `-h` or `help COMMAND`)
+    match cmd.as_str() {
+        "--help" | "-h" => {
+            put!("{}", help());
+            std::process::exit(0);
+        }
+        "help" => match rest.first() {
+            None => {
+                put!("{}", help());
+                std::process::exit(0);
+            }
+            Some(c) => match help_of(c) {
+                Some(h) => {
+                    put!("{h}");
+                    std::process::exit(0);
+                }
+                None => wrong(None, trf("unknown command: {cmd}", &[("cmd", shown(c))])),
+            },
+        },
+        _ => {}
+    }
+    let Some(this_help) = help_of(cmd) else { wrong(None, trf("unknown command: {cmd}", &[("cmd", shown(cmd))])) };
+    if wants_help(rest) {
+        put!("{this_help}");
         std::process::exit(0);
     }
+    let c = Some(cmd.as_str());
+    let too_many = |extra: &str| trf("too many arguments for {cmd}: {extra}", &[("cmd", cmd.clone()), ("extra", shown(extra))]);
     match cmd.as_str() {
         "record" => {
             let service = |asked| socket_of(asked).map(|s| Arc::new(Socket(s)));
@@ -476,28 +626,41 @@ fn main() {
             std::process::exit(code)
         }
         "sources" => {
-            let bus = rest.iter().position(|a| a == "--bus").and_then(|i| rest.get(i + 1)).cloned();
-            let cast = cast_capture::ScreenCast::connect(bus.as_deref()).unwrap_or_else(|e| fail(e));
+            let a = args_of(cmd, rest, &["--bus"]).unwrap_or_else(|e| wrong(c, e));
+            if let Some(extra) = a.operands.first() {
+                wrong(c, too_many(extra));
+            }
+            let cast = cast_capture::ScreenCast::connect(a.value("--bus")).unwrap_or_else(|e| fail(e));
             let s = cast.sources().unwrap_or_else(|e| fail(e));
             put!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
         }
-        "caps" => put!("{}", serde_json::to_string_pretty(&cast_encode::probe()).unwrap_or_default()),
-        "recover" => {
-            let path = operand(rest).unwrap_or_else(|| usage());
-            match recover_file(std::path::Path::new(path)) {
-                Ok(said) => say!("{said}"),
-                Err(e) => fail(e),
+        "caps" => {
+            let a = args_of(cmd, rest, &[]).unwrap_or_else(|e| wrong(c, e));
+            if let Some(extra) = a.operands.first() {
+                wrong(c, too_many(extra));
+            }
+            put!("{}", serde_json::to_string_pretty(&cast_encode::probe()).unwrap_or_default())
+        }
+        "recover" | "inspect" => {
+            let a = args_of(cmd, rest, &[]).unwrap_or_else(|e| wrong(c, e));
+            let path = one_operand(cmd, &a, trf("{cmd} needs a file", &[("cmd", cmd.clone())])).unwrap_or_else(|e| wrong(c, e));
+            let path = std::path::Path::new(&path);
+            if cmd == "recover" {
+                match recover_file(path) {
+                    Ok(said) => say!("{said}"),
+                    Err(e) => fail(e),
+                }
+            } else {
+                for line in inspect_lines(path).unwrap_or_else(|e| fail(e)) {
+                    put!("{line}");
+                }
             }
         }
-        "inspect" => {
-            let path = rest.first().unwrap_or_else(|| usage());
-            let i = cast_mux::inspect::inspect_file(std::path::Path::new(path)).unwrap_or_else(|e| fail(e));
-            for t in &i.tracks {
-                put!("{} {} {} · {} · {:.3}–{:.3} s", t.id, t.handler, t.codec, t.samples, t.start_s(), t.end_s());
+        "openh264" => {
+            let a = args_of(cmd, rest, &[]).unwrap_or_else(|e| wrong(c, e));
+            if a.operands != ["download"] {
+                wrong(c, tr("openh264 takes one thing: kalango-cast openh264 download"));
             }
-            put!("{} {} · mfra {} · tail {}", i.fragments, tr("fragments"), i.has_mfra, i.tail_bytes);
-        }
-        "openh264" if rest.first().map(String::as_str) == Some("download") => {
             let dir = cast_encode::openh264::download::cache_dir().unwrap_or_else(|| fail("HOME"));
             say!("{}", tr("Downloading OpenH264 from Cisco (openh264.org); Cisco licenses the H.264 patents for its binary."));
             match cast_encode::openh264::download::fetch(&dir) {
@@ -506,14 +669,9 @@ fn main() {
             }
         }
         "approve" => {
-            let token = operand(rest).unwrap_or_else(|| usage());
-            let socket = rest
-                .iter()
-                .position(|a| a == "--socket")
-                .and_then(|i| rest.get(i + 1))
-                .map(PathBuf::from)
-                .or_else(cast_engine::rpc::default_socket)
-                .unwrap_or_else(|| fail(tr("XDG_RUNTIME_DIR is not set: pass --socket")));
+            let a = args_of(cmd, rest, &["--socket"]).unwrap_or_else(|e| wrong(c, e));
+            let token = one_operand(cmd, &a, tr("approve needs the code kalango-castd showed").into()).unwrap_or_else(|e| wrong(c, e));
+            let socket = socket_or_fail(&a);
             match cast_engine::rpc::request(&socket, "consent.approve", serde_json::json!({"token": token})) {
                 Ok(v) if v.get("error").is_none() => {
                     say!("{}", tr("Approved: the program that asked can start the held recording now (a waiting kalango-cast rpc record.start does it by itself)"))
@@ -523,20 +681,21 @@ fn main() {
             }
         }
         "rpc" => {
-            let method = rest.first().unwrap_or_else(|| usage());
-            let params = rest
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
-                .map(|p| serde_json::from_str(p).unwrap_or_else(|e| fail(e)))
-                .unwrap_or(serde_json::json!({}));
-            let socket = rest
-                .iter()
-                .position(|a| a == "--socket")
-                .and_then(|i| rest.get(i + 1))
-                .map(PathBuf::from)
-                .or_else(cast_engine::rpc::default_socket)
-                .unwrap_or_else(|| fail(tr("XDG_RUNTIME_DIR is not set: pass --socket")));
-            match cast_engine::rpc::request(&socket, method, params.clone()) {
+            let a = args_of(cmd, rest, &["--socket"]).unwrap_or_else(|e| wrong(c, e));
+            let (method, params) = match a.operands.as_slice() {
+                [] => wrong(c, tr("rpc needs a method (record.status, live.status…)")),
+                [m] => (m.clone(), serde_json::json!({})),
+                [m, p] => {
+                    let p = serde_json::from_str(p).unwrap_or_else(|e: serde_json::Error| {
+                        let at = [("line", e.line().to_string()), ("column", e.column().to_string())];
+                        wrong(c, trf("the parameters are not valid JSON (line {line}, column {column})", &at))
+                    });
+                    (m.clone(), p)
+                }
+                [_, _, extra, ..] => wrong(c, too_many(extra)),
+            };
+            let socket = socket_or_fail(&a);
+            match cast_engine::rpc::request(&socket, &method, params.clone()) {
                 Ok(v) => {
                     let v = if method == "record.start" { wait_for_approval(&socket, params, v) } else { v };
                     put!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -544,11 +703,15 @@ fn main() {
                     if let Some(why) = (method == "record.start").then(|| not_allowed(&v)).flatten() {
                         fail(why);
                     }
+                    // the service's error answer is not a success either (a script sees it in the exit code)
+                    if v.get("error").is_some() {
+                        std::process::exit(1);
+                    }
                 }
                 Err(e) => fail(format!("{}: {e}", socket.display())),
             }
         }
-        _ => usage(),
+        _ => wrong(None, trf("unknown command: {cmd}", &[("cmd", shown(cmd))])),
     }
 }
 
@@ -660,9 +823,13 @@ fn record<S: Service>(args: &[String], service: impl FnOnce(Option<PathBuf>) -> 
     // Ctrl+C, SIGTERM and SIGHUP (the terminal closing) end the recording cleanly (the service finishes the file, or
     // takes back the question): held from the very start, before any thread exists, and waited for
     let set = hold_signals();
-    let Some(a) = RecordArgs::parse(args) else {
-        con.say(usage_line());
-        return 2;
+    let a = match RecordArgs::parse(args) {
+        Ok(a) => a,
+        Err(why) => {
+            con.say(format_args!("kalango-cast: {why}"));
+            con.say(trf("kalango-cast {cmd} --help shows its options.", &[("cmd", "record".into())]));
+            return 2;
+        }
     };
     if !seconds_ok(a.seconds) {
         con.say(format_args!(
@@ -1463,17 +1630,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The suggested commands put `--` before the quoted name: it is skipped, and a name after it is taken as it is.
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The suggested commands put `--` before the quoted name: it is skipped, and a name after it is taken as it is;
+    /// before it, an option is never a file, and one the command does not take is said.
     #[test]
     fn an_operand_comes_after_an_optional_double_dash() {
-        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(operand(&v(&["--", "-a.mp4"])).map(String::as_str), Some("-a.mp4"));
-        assert_eq!(operand(&v(&["a.mp4"])).map(String::as_str), Some("a.mp4"));
-        assert_eq!(operand(&v(&["--"])), None);
-        assert_eq!(operand(&v(&["--help"])), None, "an option is no file");
-        assert_eq!(operand(&v(&["-x.mp4"])), None);
+        let one = |a: &[&str]| args_of("inspect", &v(a), &[]).and_then(|a| one_operand("inspect", &a, "missing".into()));
+        assert_eq!(one(&["--", "-a.mp4"]), Ok("-a.mp4".into()));
+        assert_eq!(one(&["a.mp4"]), Ok("a.mp4".into()));
+        assert_eq!(one(&["--"]), Err("missing".into()));
+        assert_eq!(one(&[]), Err("missing".into()));
+        assert_eq!(one(&["-x.mp4"]), Err(trf("unknown option for {cmd}: {opt}", &[("cmd", "inspect".into()), ("opt", "-x.mp4".into())])));
+        assert_eq!(
+            one(&["a.mp4", "b.mp4"]),
+            Err(trf("too many arguments for {cmd}: {extra}", &[("cmd", "inspect".into()), ("extra", "b.mp4".into())]))
+        );
         assert!(wants_help(&v(&["--help"])) && wants_help(&v(&["a.mp4", "-h"])));
         assert!(!wants_help(&v(&["--", "--help"])), "after -- it is a name");
-        assert_eq!(operand(&v(&[])), None);
+        let a = args_of("approve", &v(&["--socket", "/s", "CODE"]), &["--socket"]).unwrap();
+        assert_eq!((a.operands.clone(), a.value("--socket")), (v(&["CODE"]), Some("/s")));
+        // the suggested command, with the socket after it (as scripts do)
+        let a = args_of("approve", &v(&["--", "-c0de", "--socket", "/s"]), &["--socket"]).unwrap();
+        assert_eq!((a.operands.clone(), a.value("--socket")), (v(&["-c0de"]), Some("/s")));
+        assert_eq!(args_of("approve", &v(&["CODE", "--socket"]), &["--socket"]), Err(trf("{opt} needs a value", &[("opt", "--socket".into())])));
+    }
+
+    /// A wrong `record` line says what is wrong: the option, the value and what it takes; a right one is read.
+    #[test]
+    fn a_wrong_record_line_says_what_is_wrong() {
+        let err = |a: &[&str]| RecordArgs::parse(&v(a)).err().expect("refused");
+        assert_eq!(err(&["--fps"]), trf("{opt} needs a value", &[("opt", "--fps".into())]));
+        assert_eq!(err(&["--fps", "abc"]), trf("{opt} takes a whole number, not '{value}'", &[("opt", "--fps".into()), ("value", "abc".into())]));
+        assert_eq!(err(&["--seconds", "x"]), trf("{opt} takes a number, not '{value}'", &[("opt", "--seconds".into()), ("value", "x".into())]));
+        assert_eq!(err(&["--codec", "av1"]), trf("--codec takes h264 or hevc, not '{value}'", &[("value", "av1".into())]));
+        assert_eq!(err(&["--encoder", "x264"]), trf("--encoder takes nvenc, vaapi or openh264, not '{value}'", &[("value", "x264".into())]));
+        assert!(err(&["--area", "DP-1"]).starts_with("--area"));
+        assert_eq!(err(&["--bogus"]), trf("unknown option for {cmd}: {opt}", &[("cmd", "record".into()), ("opt", "--bogus".into())]));
+        assert_eq!(err(&["a.mp4"]), trf("record takes no '{value}' (the file goes after --out)", &[("value", "a.mp4".into())]));
+        // a control character typed is shown, never sent to the terminal as it is
+        assert!(!err(&["--fps", "1\u{1b}[2J"]).contains('\u{1b}'));
+        let a = RecordArgs::parse(&v(&["--window", "7", "--fps", "30", "--seconds", "2.5", "--no-mic", "--json"])).expect("a right line");
+        assert_eq!((a.fps, a.seconds, a.json), (30, 2.5, true));
+        assert!(matches!(a.source, Some(Source::Window { id: 7 })));
+    }
+
+    /// The help lists every command, and each command's help every option it reads.
+    #[test]
+    fn the_help_lists_every_command_and_option() {
+        let commands = ["record", "approve", "rpc", "sources", "caps", "inspect", "recover", "openh264"];
+        for c in commands {
+            assert!(help().contains(&format!("  {c} ")), "{c} missing from the help");
+            assert!(help_of(c).is_some_and(|h| h.contains(&format!("kalango-cast {c}"))), "{c} has its own help");
+        }
+        assert!(help_of("bogus").is_none());
+        // every option `record` reads is in its help (the options are the match arms of its parser)
+        let source = include_str!("kalango-cast.rs");
+        let parser = &source[source.find("fn parse(args: &[String])").unwrap()..source.find("fn start_params").unwrap()];
+        let read: Vec<&str> = parser.split('"').filter(|s| s.starts_with("--") && s.len() > 2 && !s.contains(' ')).collect();
+        assert!(read.len() >= 17, "{read:?}");
+        for o in read {
+            assert!(help_of("record").unwrap().contains(o), "{o} missing from record's help");
+        }
+        for (c, o) in [("approve", "--socket"), ("rpc", "--socket"), ("sources", "--bus")] {
+            assert!(help_of(c).unwrap().contains(o), "{o} missing from {c}'s help");
+        }
+    }
+
+    /// `inspect` of anything but an MP4 is an error (a folder, an empty file, a text file, nothing there); of a
+    /// recording, its tracks.
+    #[test]
+    fn inspect_refuses_what_is_not_an_mp4() {
+        let dir = cast_core::testing::path("kalango-cast-cli-inspect");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = dir.join("txt.mp4");
+        std::fs::write(&text, b"hello\n").unwrap();
+        let empty = dir.join("vazio.mp4");
+        std::fs::write(&empty, b"").unwrap();
+        let name = |p: &Path| p.display().to_string();
+        assert_eq!(inspect_lines(&text), Err(trf("{path} is not an MP4 video", &[("path", name(&text))])));
+        assert_eq!(inspect_lines(&dir), Err(trf("{path} is a folder, not a video file", &[("path", name(&dir))])));
+        assert_eq!(inspect_lines(&empty), Err(trf("{path} is empty", &[("path", name(&empty))])));
+        assert!(inspect_lines(&dir.join("nada.mp4")).is_err());
+        // a file with an MP4's start is one (even torn)
+        let mp4 = dir.join("a.mp4");
+        std::fs::write(&mp4, [&[0, 0, 0, 16][..], b"ftypisom", &[0, 0, 2, 0]].concat()).unwrap();
+        assert!(inspect_lines(&mp4).is_ok_and(|l| l.last().is_some_and(|t| t.contains("mfra"))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

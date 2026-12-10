@@ -1428,5 +1428,6 @@
   "track": "faixa",
   "{file} has no such sound track.": "{file} não tem essa faixa de som.",
   "Could not copy the sound {name} of {file}: {why}": "Não foi possível copiar o som {name} de {file}: {why}",
-  "{w}×{h} · {encoder} · picture only, in its own ISO file": "{w}×{h} · {encoder} · só a imagem, no próprio arquivo ISO"
+  "{w}×{h} · {encoder} · picture only, in its own ISO file": "{w}×{h} · {encoder} · só a imagem, no próprio arquivo ISO",
+  "On air · slow network": "No ar · rede lenta"
 }
