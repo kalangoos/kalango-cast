@@ -1345,5 +1345,9 @@
   "Nothing here could open it (the desktop's portal, gio and xdg-open were tried: {why}). It is here:": "Nada aqui conseguiu abri-la (foram tentados o portal da área de trabalho, o gio e o xdg-open: {why}). Ela fica aqui:",
   "Copy path": "Copiar caminho",
   "Path copied": "Caminho copiado",
-  "not installed": "não instalado"
+  "not installed": "não instalado",
+  "the portal: {why}": "o portal: {why}",
+  "ended with code {code}": "terminou com o código {code}",
+  "stopped by signal {signal}": "parou pelo sinal {signal}",
+  "Nothing here could open its folder (the desktop's portal, gio and xdg-open were tried: {why}). The file is here:": "Nada aqui conseguiu abrir a pasta dele (foram tentados o portal da área de trabalho, o gio e o xdg-open: {why}). O arquivo fica aqui:"
 }

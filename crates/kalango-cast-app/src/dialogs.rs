@@ -287,7 +287,7 @@ pub fn reveal(parent: &gtk::Window, what: Reveal) {
         if e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled) || e.matches(gio::IOErrorEnum::Cancelled) {
             return;
         }
-        let portal = e.message().to_string();
+        let portal = cast_core::trf("the portal: {why}", &[("why", e.message().to_string())]);
         let folder = asked.folder();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
@@ -333,7 +333,7 @@ fn open_with(openers: &[Opener], dir: &std::ffi::OsStr, folder: &std::path::Path
             match child.try_wait() {
                 Ok(Some(st)) if st.success() => return Ok(()),
                 Ok(Some(st)) => {
-                    said.push(format!("{}: {st}", o.program));
+                    said.push(format!("{}: {}", o.program, ended(st)));
                     break;
                 }
                 Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
@@ -352,6 +352,16 @@ fn open_with(openers: &[Opener], dir: &std::ffi::OsStr, folder: &std::path::Path
     Err(said.join("; "))
 }
 
+/// How a program ended, in the person's words ("ended with code 4"), not the system's.
+fn ended(st: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt as _;
+    match (st.code(), st.signal()) {
+        (Some(code), _) => cast_core::trf("ended with code {code}", &[("code", code.to_string())]),
+        (None, Some(signal)) => cast_core::trf("stopped by signal {signal}", &[("signal", signal.to_string())]),
+        (None, None) => st.to_string(),
+    }
+}
+
 /// Says over `parent` that nothing could show `what` (`why`), where it is, and offers to copy its path.
 fn could_not_open(parent: &gtk::Window, what: &Reveal, why: &str) {
     let path = match what {
@@ -364,13 +374,13 @@ fn could_not_open(parent: &gtk::Window, what: &Reveal, why: &str) {
     root.append(&line());
     let body = vbox(10);
     body.add_css_class("approve-body");
-    let text = label(
-        &cast_core::trf(
-            "Nothing here could open it (the desktop's portal, gio and xdg-open were tried: {why}). It is here:",
-            &[("why", cast_core::text::escape_unsafe(why))],
-        ),
-        &["t12", "text2"],
-    );
+    // a folder: its path; a file shown in its folder: the file's (its folder, and which one it is)
+    let said = match what {
+        Reveal::Folder(_) => "Nothing here could open it (the desktop's portal, gio and xdg-open were tried: {why}). It is here:",
+        Reveal::FileIn(_) => "Nothing here could open its folder (the desktop's portal, gio and xdg-open were tried: {why}). The file is here:",
+    };
+    let text = label(&cast_core::trf(said, &[("why", cast_core::text::escape_unsafe(why))]), &["t12", "text2"]);
+    text.set_widget_name("reveal-why");
     text.set_wrap(true);
     text.set_xalign(0.0);
     body.append(&text);
@@ -463,7 +473,13 @@ mod tests {
         script("gio", "exit 4");
         script("xdg-open", "exit 3");
         let why = tried(&[gio, xdg]).0.unwrap_err();
-        assert!(why.contains("gio: ") && why.contains('4') && why.contains("xdg-open: ") && why.contains('3'), "{why}");
+        let code = |c: &str| cast_core::trf("ended with code {code}", &[("code", c.to_string())]);
+        assert_eq!(why, format!("gio: {}; xdg-open: {}", code("4"), code("3")), "in the person's words, not the system's");
+        // killed: the signal
+        script("gio", "kill -9 $$");
+        script("xdg-open", "exit 2");
+        let why = tried(&[gio, xdg]).0.unwrap_err();
+        assert!(why.starts_with(&format!("gio: {}", cast_core::trf("stopped by signal {signal}", &[("signal", "9".to_string())]))), "{why}");
         assert_eq!(Reveal::FileIn("/a/b/c.mp4".into()).folder(), std::path::PathBuf::from("/a/b"));
         assert_eq!(Reveal::Folder("/a/b".into()).folder(), std::path::PathBuf::from("/a/b"));
     }
@@ -495,18 +511,54 @@ mod tests {
         crate::on_private_display("dialogs::tests::nothing_could_open_it_says_where_it_is");
     }
 
-    /// When nothing could show the folder, the message says where it is and copies its path.
+    /// When nothing could show the folder, the message says where it is and copies its path: a file shown in its
+    /// folder is named as the file (its path says the folder too), a folder as the folder.
     #[test]
     #[ignore = "needs a display (Xvfb)"]
     fn nothing_could_open_it_says_where_it_is() {
         crate::on_gtk(|| {
             let parent = gtk::Window::new();
-            could_not_open(&parent, &Reveal::FileIn("/videos/aula 1.mp4".into()), "gio: not installed");
-            let w = gtk::Window::list_toplevels()
-                .into_iter()
-                .filter_map(|w| w.downcast::<gtk::Window>().ok())
-                .find(|w| w.widget_name() == "reveal-failed")
-                .unwrap();
+            let shown = |what: Reveal| {
+                could_not_open(&parent, &what, "gio: not installed");
+                gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                    .find(|w| w.widget_name() == "reveal-failed")
+                    .unwrap()
+            };
+            let named = |w: &gtk::Window, name: &str| {
+                let mut all = vec![w.child().unwrap()];
+                while let Some(x) = all.pop() {
+                    if x.widget_name() == name {
+                        return x;
+                    }
+                    let mut c = x.first_child();
+                    while let Some(x) = c {
+                        c = x.next_sibling();
+                        all.push(x);
+                    }
+                }
+                panic!("no {name}")
+            };
+            let label_of = |w: &gtk::Window, name: &str| named(w, name).downcast::<gtk::Label>().unwrap().label().to_string();
+            // a folder: its path, said as the folder
+            let w = shown(Reveal::Folder("/videos".into()));
+            assert_eq!(label_of(&w, "reveal-path"), "/videos");
+            let why = [("why", "gio: not installed".to_string())];
+            assert_eq!(
+                label_of(&w, "reveal-why"),
+                cast_core::trf("Nothing here could open it (the desktop's portal, gio and xdg-open were tried: {why}). It is here:", &why)
+            );
+            close(&w);
+            // a file in its folder: the file's path, said as the file
+            let w = shown(Reveal::FileIn("/videos/aula 1.mp4".into()));
+            assert_eq!(
+                label_of(&w, "reveal-why"),
+                cast_core::trf(
+                    "Nothing here could open its folder (the desktop's portal, gio and xdg-open were tried: {why}). The file is here:",
+                    &why
+                )
+            );
             let mut all = vec![w.child().unwrap()];
             let (mut place, mut copy) = (None, None);
             while let Some(x) = all.pop() {
