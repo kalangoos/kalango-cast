@@ -471,7 +471,8 @@ pub fn view(
         disk_path.set_label(&crate::app::tilde(&dir));
         let Some(st) = r.status.as_ref() else { return };
         let paused = st.get("paused") == Some(&json!(true));
-        if replay_note.label().is_empty() || replay_note.label().starts_with('⏺') {
+        // (a recording without a buffer: the window says so in the note, and hides the button)
+        if f(st, "replay_s") > 0.0 && (replay_note.label().is_empty() || replay_note.label().starts_with('⏺')) {
             let held = f(st, "replay_held_s");
             replay_note.set_label(&format!("⏺ {}", trf("{n} s in the buffer now", &[("n", format!("{held:.0}"))])));
         }

@@ -462,7 +462,7 @@ impl Drop for Client {
 /// Starts listening (this machine, or the local network when allowed).
 pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<Server> {
     if s.password.len() < 12 {
-        return Err(std::io::Error::other("no password (the system gave no randomness)"));
+        return Err(std::io::Error::other(cast_core::tr("there is no password (this computer gave no randomness)")));
     }
     let bind = if s.lan { "0.0.0.0" } else { "127.0.0.1" };
     // a copy of the socket a library's own fork in this process took (the GPU driver starting, outside

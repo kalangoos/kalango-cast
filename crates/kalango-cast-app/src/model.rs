@@ -407,6 +407,8 @@ pub struct Stats {
     pub paused: bool,
     /// Each file written: the main one, then each other format's (9:16, 1:1).
     pub outputs: Vec<OutputStat>,
+    /// Seconds the recording's replay buffer keeps (0: it has none: nothing to save as a clip).
+    pub replay_s: u32,
 }
 
 /// One file of a recording, as `record.status` tells it.
@@ -467,6 +469,7 @@ impl Stats {
                 .unwrap_or_default(),
             paused: v["paused"].as_bool().unwrap_or(false),
             outputs: v["outputs"].as_array().map(|a| a.iter().map(OutputStat::from_json).collect()).unwrap_or_default(),
+            replay_s: v["replay_s"].as_u64().map_or(0, |s| s.min(u64::from(u32::MAX)) as u32),
         }
     }
 }
@@ -999,6 +1002,12 @@ pub fn format_timer(seconds: u64) -> String {
 impl Model {
     pub fn is_recording(&self) -> bool {
         self.phase == Phase::Recording
+    }
+
+    /// Our recording keeps a replay buffer, as the service says (R08: a clip is offered only then; before its first
+    /// status, not known: not offered).
+    pub fn has_replay(&self) -> bool {
+        self.is_recording() && self.stats.replay_s > 0
     }
 
     /// The person can change what is recorded only while nothing is starting or running.
@@ -2044,6 +2053,13 @@ impl Model {
                 if self.clip_asking {
                     return vec![];
                 }
+                // (F9, or a button left from before: said, never a "Not saved" from the service)
+                if !self.has_replay() {
+                    if self.is_recording() && self.stats.width > 0 {
+                        self.notice = Some(tr("This recording has no replay buffer: turn it on in Performance before recording.").to_string());
+                    }
+                    return vec![];
+                }
                 self.clip_asking = true;
                 self.clip_note = Some(tr("Saving the clip…").to_string());
                 return vec![Effect::SaveReplay];
@@ -2342,13 +2358,38 @@ mod tests {
     use super::*;
     use crate::iso::Clip;
 
+    /// Our recording, with the replay buffer the service says it keeps.
+    fn replaying() -> Model {
+        Model { phase: Phase::Recording, stats: Stats { replay_s: REPLAY_S, width: 1920, ..Stats::default() }, ..Model::default() }
+    }
+
+    /// A clip is asked for only of a recording that keeps a replay buffer (R08: one without it was offered the button and
+    /// got "Not saved" from the service): asked anyway (F9), it is said why, and nothing goes to the service.
+    #[test]
+    fn a_clip_is_asked_only_of_a_recording_with_a_buffer() {
+        let mut m = Model { phase: Phase::Recording, stats: Stats { width: 1920, ..Stats::default() }, ..Model::default() };
+        assert!(!m.has_replay());
+        assert_eq!(m.update(Msg::ClipAsked), vec![]);
+        assert!(!m.clip_asking && m.clip_note.is_none());
+        assert_eq!(m.notice.as_deref(), Some(tr("This recording has no replay buffer: turn it on in Performance before recording.")));
+        // nothing recording: nothing at all
+        let mut idle = Model::default();
+        assert_eq!(idle.update(Msg::ClipAsked), vec![]);
+        assert_eq!(idle.notice, None);
+        // the service's status says what the recording keeps
+        let st = Stats::from_json(&serde_json::json!({"replay_s": 120, "width": 1920}));
+        assert_eq!(st.replay_s, 120);
+        assert_eq!(Stats::from_json(&serde_json::json!({})).replay_s, 0);
+        assert!(replaying().has_replay());
+        assert_eq!(replaying().update(Msg::ClipAsked), vec![Effect::SaveReplay]);
+    }
     /// A clip is said as the service says it (round 36: "Saved" was shown of a clip the service said was not saved,
     /// judged by its file): one asked at a time (the button and F9 are one flow); done in the answer; being finished
     /// until its event or its status says how it ended (which may come before the answer); the card and the banner
     /// say the same; another program's clip is not said here.
     #[test]
     fn a_clip_is_said_as_the_service_says_it() {
-        let mut m = Model::default();
+        let mut m = replaying();
         // (a service that gives no ids: the path names the clip)
         let clip = |p: &str, finishing: bool| Msg::ClipAnswered(Ok(Clip { id: None, path: p.into(), finishing, duration_s: None }));
         let saved = |p: &str| trf("Saved: {path}", &[("path", p.to_string())]);
@@ -2400,7 +2441,7 @@ mod tests {
     /// before the answer; a service that goes away is said so.
     #[test]
     fn a_clip_renamed_on_its_way_is_followed_by_its_id() {
-        let mut m = Model::default();
+        let mut m = replaying();
         let asked = |id: u64, p: &str| Msg::ClipAnswered(Ok(Clip { id: Some(id), path: p.into(), finishing: true, duration_s: None }));
         let saved = |p: &str| trf("Saved: {path}", &[("path", p.to_string())]);
         m.update(Msg::ClipAsked);

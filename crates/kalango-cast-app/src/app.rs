@@ -714,12 +714,16 @@ impl App {
         }
         if w.flag_btn.is_sensitive() {
             out.push(Act::Mark);
-            if w.replay.button.is_sensitive() {
+            if w.replay.button.is_visible() && w.replay.button.is_sensitive() {
                 out.push(Act::Clip);
             }
         }
         if w.pause_btn.is_sensitive() && !w.pause_btn.has_css_class("paused") {
             out.push(Act::Pause);
+        }
+        // (paused: going on is asked by the same button)
+        if w.pause_btn.is_sensitive() && w.pause_btn.has_css_class("paused") {
+            out.push(Act::Resume);
         }
         out.push(Act::Hide(!crate::privacy::hidden_now()));
         out.push(Act::Folder);
@@ -759,8 +763,9 @@ impl App {
                 said(if *on { tr("The next recording takes the microphone.") } else { tr("The next recording does not take the microphone.") })
             }
             Act::Mark => press(&w.flag_btn).and_then(|()| said(tr("Marked."))),
-            Act::Clip => press(&w.replay.button).and_then(|()| said(tr("The clip was asked for: the Studio says how it went."))),
-            Act::Pause => press(&w.pause_btn).map(|()| String::new()),
+            // (the Studio's banner says how it went: nothing here that the next banner would cover)
+            Act::Clip => press(&w.replay.button).map(|()| String::new()),
+            Act::Pause | Act::Resume => press(&w.pause_btn).map(|()| String::new()),
             Act::Hide(on) => crate::privacy::hide_now(*on).map(|()| String::new()),
             Act::Folder => {
                 let dir = w.out_folder.borrow().clone();
@@ -2711,12 +2716,22 @@ impl App {
     fn render_replay(&self) {
         let m = self.model.borrow();
         let note = &self.w.replay.note;
+        // a recording the service says keeps no buffer (known from its first status on): said in the card
+        let none = m.is_recording() && m.stats.width > 0 && !m.has_replay();
+        let no_buffer = tr("This recording has no replay buffer: turn it on in Performance before recording.");
         match &m.clip_note {
             Some(text) if note.label() != cast_core::text::humane(text).as_str() => note.set_label(&cast_core::text::humane(text)),
+            None if none => {
+                if note.label() != no_buffer {
+                    note.set_label(no_buffer);
+                }
+            }
             None if !note.label().is_empty() && !note.label().starts_with('⏺') => note.set_label(""),
             _ => {}
         }
         self.w.replay.button.set_sensitive(!m.clip_asking);
+        // (only while the recording keeps a buffer: one without it has nothing to save, and its card says why)
+        self.w.replay.button.set_visible(m.has_replay());
     }
 
     fn render_banner(&self) {

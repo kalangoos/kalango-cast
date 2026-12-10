@@ -38,6 +38,8 @@ pub enum Act {
     Mark,
     Clip,
     Pause,
+    /// Resume the paused recording.
+    Resume,
     /// Every screen covered in what is recorded, or not any more.
     Hide(bool),
     Folder,
@@ -72,6 +74,7 @@ impl Act {
             Act::Mark => "marcar".into(),
             Act::Clip => "clipe".into(),
             Act::Pause => "pausar".into(),
+            Act::Resume => "retomar".into(),
             Act::Hide(true) => "esconder-telas".into(),
             Act::Hide(false) => "mostrar-telas".into(),
             Act::Folder => "pasta".into(),
@@ -93,6 +96,7 @@ impl Act {
             Act::Mark => tr("Mark this moment").into(),
             Act::Clip => tr("Save the last minutes as a clip").into(),
             Act::Pause => tr("Pause the recording").into(),
+            Act::Resume => tr("Resume the recording").into(),
             Act::Hide(true) => tr("Hide the screens in what is recorded").into(),
             Act::Hide(false) => tr("Show the screens again").into(),
             Act::Folder => tr("Open the recordings' folder").into(),
@@ -108,6 +112,7 @@ impl Act {
             Act::Mark => "flag",
             Act::Clip => "lightning",
             Act::Pause => "pause",
+            Act::Resume => "play",
             Act::Hide(true) => "eyeoff",
             Act::Hide(false) => "eye",
             Act::Folder => "folder",
@@ -201,6 +206,9 @@ const CLIP: &[&str] = &["clipe", "clipes", "clip", "replay", "ultimos", "ultimas
 const SAVE: &[&str] = &["salva", "salvar", "salve", "save", "guarda", "guardar", "guarde", "faz", "grava", "gravar", "cria"];
 const MARK: &[&str] = &["marca", "marcar", "marque", "mark", "anota"];
 const PAUSE: &[&str] = &["pausa", "pausar", "pause"];
+/// (going on with a paused recording: no start, so never taken for one)
+const RESUME: &[&str] =
+    &["continua", "continuar", "continue", "retoma", "retomar", "retome", "resume", "despausa", "despausar", "despause", "unpause"];
 const HIDE: &[&str] = &["esconde", "esconder", "esconda", "oculta", "ocultar", "oculte", "hide", "cobre", "cobrir"];
 const SHOW: &[&str] = &["mostra", "mostrar", "mostre", "show", "descobre", "descobrir"];
 const SCREENS: &[&str] = &["tela", "telas", "janela", "janelas", "senha", "senhas", "tudo", "screen", "screens", "window", "windows", "passwords"];
@@ -241,7 +249,9 @@ pub fn understand(text: &str, acts: &[Act]) -> Found {
     // a scene by its whole name, after a cue ("corta para ao vivo", with a scene called so)
     let scene = crate::director::scene_asked(text, &scene_names).map(|i| scenes[i].0);
     let names = has(RECORD) || has(LIVE);
-    if scene.is_none() && names && !has(CLIP) && !has(PAUSE) && (has(START_STOP) || first(FIRST)) {
+    // "continuar a gravação" while it is paused: its resume, not a start
+    let resume = has(RESUME) && !has(LIVE) && acts.contains(&Act::Resume);
+    if scene.is_none() && names && !has(CLIP) && !has(PAUSE) && !resume && (has(START_STOP) || first(FIRST)) {
         return Found::Never;
     }
     let mut out: Vec<Act> = Vec::new();
@@ -262,6 +272,9 @@ pub fn understand(text: &str, acts: &[Act]) -> Found {
     }
     if first(PAUSE) {
         add(&|a| *a == Act::Pause);
+    }
+    if resume {
+        add(&|a| *a == Act::Resume);
     }
     if first(HIDE) && (has(SCREENS) || w.len() == 1) {
         add(&|a| *a == Act::Hide(true));
@@ -294,6 +307,53 @@ pub fn understand(text: &str, acts: &[Act]) -> Found {
     Found::Acts(out)
 }
 
+/// The words that can ask for `a` (its title's, and how it is said): what the local model's pick is checked against.
+fn vocabulary(a: &Act) -> Vec<String> {
+    let mut v = words(&a.title());
+    v.extend(a.id().split('-').map(str::to_string));
+    let more: &[&[&str]] = match a {
+        Act::Page(_) => &[&["abre", "abrir", "abra", "open", "pagina", "page", "ver", "vai", "ir", "go"]],
+        Act::Scene(_) | Act::PickScene(..) => &[CUES, &["cena", "cenas", "scene", "scenes", "escolhe", "escolher", "pick"]],
+        Act::Mute { .. } | Act::Mic(_) => &[MUTE, UNMUTE, MIC, SOUND, &["silencio", "quieto", "quiet", "barulho"]],
+        Act::Mark => &[MARK, &["momento", "capitulo", "capitulos", "marcador", "marcadores", "chapter", "moment", "bandeira", "flag"]],
+        Act::Clip => &[CLIP, SAVE, &["video", "momento", "moment", "minutos", "minutes", "lance", "jogada"]],
+        Act::Pause => &[PAUSE, &["espera", "esperar", "segura", "hold", "wait"]],
+        Act::Resume => &[RESUME, PAUSE],
+        Act::Hide(_) => &[HIDE, SHOW, SCREENS, &["privacidade", "privacy", "privado", "private"]],
+        Act::Folder => &[&["pasta", "pastas", "folder", "arquivo", "arquivos", "files", "gravacoes", "recordings", "abre", "abrir", "open"]],
+    };
+    v.extend(more.iter().flat_map(|l| l.iter().map(|x| x.to_string())));
+    v
+}
+
+/// Whether one word typed is one of `a`'s (the same, or the same start of at least four letters: "silencia" and
+/// "silenciar"). The local model picks one of the list for anything, letters at random too (T55): below this, what it
+/// picked is not offered.
+fn plausible(w: &[String], a: &Act) -> bool {
+    // (the small words between, "pra", "de", "this"…, say nothing of what is asked)
+    let counts = |x: &&String| x.chars().count() >= 3 && !FILLER.contains(&x.as_str());
+    let v: Vec<String> = vocabulary(a).into_iter().filter(|y| counts(&y)).collect();
+    let alike = |x: &str, y: &str| x == y || x.chars().zip(y.chars()).take_while(|(p, q)| p == q).count() >= 4;
+    w.iter().filter(counts).any(|x| v.iter().any(|y| alike(x, y)))
+}
+
+/// Words that ask for nothing by themselves.
+const FILLER: &[&str] = &[
+    "pra", "para", "pro", "the", "uma", "um", "uns", "umas", "isso", "isto", "esse", "essa", "este", "esta", "aqui", "agora", "this", "that", "now",
+    "and", "com", "por", "que", "nos", "nas", "dos", "das", "aos",
+];
+
+/// Whether `text` has a word of any of `acts` (none: not understood, and nothing goes to the model).
+fn understood_at_all(text: &str, acts: &[Act]) -> bool {
+    let w = words(text);
+    acts.iter().any(|a| plausible(&w, a))
+}
+
+/// What is said of something not understood: nothing is offered.
+fn not_understood() -> &'static str {
+    tr("Not understood: nothing is done. Try other words, such as “mark this moment” or a scene's name.")
+}
+
 /// Whether every word of `w` starts a word of what `a` does (its page's or scene's name counts).
 fn names_it(a: &Act, w: &[String]) -> bool {
     let title = words(&a.title());
@@ -310,6 +370,11 @@ fn question(text: &str, acts: &[Act]) -> Value {
 fn picked(answer: &Value, acts: &[Act]) -> Option<Act> {
     let id = answer["id"].as_str().filter(|i| !i.is_empty())?;
     acts.iter().find(|a| a.id() == id).cloned()
+}
+
+/// [`picked`], kept only when what was typed has a word of it (the model's pick alone is too little to go on).
+fn picked_for(text: &str, answer: &Value, acts: &[Act]) -> Option<Act> {
+    picked(answer, acts).filter(|a| plausible(&words(text), a))
 }
 
 /// What is said of a request never done from here.
@@ -344,6 +409,22 @@ fn step(act: &Act, allowed: impl Fn(Permission) -> bool) -> Step {
         Some(Permission::Scenes) => Step::Refuse(tr("The Director may not switch scenes: allow “Switch scene” on its page first.")),
         Some(Permission::Mutes) => Step::Refuse(tr("The Director may not mute: allow “Mute and unmute” on its page first.")),
     }
+}
+
+/// Of the acts found, those offered (the ones the Director may deal with now) and why the others are not (the first's).
+fn offered(found: Vec<Act>, allowed: impl Fn(Permission) -> bool) -> (Vec<Act>, Option<&'static str>) {
+    let mut why = None;
+    let can = found
+        .into_iter()
+        .filter(|a| match step(a, &allowed) {
+            Step::Refuse(w) => {
+                why.get_or_insert(w);
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    (can, why)
 }
 
 /// The box and what it shows under it.
@@ -482,8 +563,17 @@ impl Asking {
         match understand(&text, &acts) {
             Found::Never => self.say(never()),
             Found::Not => self.say(tr("Nothing is done.")),
+            Found::Acts(found) if found.is_empty() && !understood_at_all(&text, &acts) => self.say(not_understood()),
             Found::Acts(found) if found.is_empty() => self.say(tr("Press Enter to ask the local model what this means.")),
-            Found::Acts(found) => found.into_iter().for_each(|a| self.row(a)),
+            Found::Acts(found) => {
+                // what the Director may not do now is not offered (T54: it was, and refused only once pressed): said,
+                // with the way to its page
+                let (can, why) = offered(found, allowed);
+                can.into_iter().for_each(|a| self.row(a));
+                if let Some(why) = why {
+                    self.refused(why);
+                }
+            }
         }
         *self.acts.borrow_mut() = acts;
         self.light();
@@ -542,7 +632,7 @@ impl Asking {
         }
         let text = self.entry.text().to_string();
         let acts = self.acts.borrow().clone();
-        if text.trim().is_empty() || understand(&text, &acts) != Found::Acts(Vec::new()) {
+        if text.trim().is_empty() || understand(&text, &acts) != Found::Acts(Vec::new()) || !understood_at_all(&text, &acts) {
             return;
         }
         // the words did not settle it: the local model picks one of the list, or none
@@ -564,13 +654,19 @@ impl Asking {
                 return;
             }
             m.clear();
-            match r.map(|v| picked(&v, &acts)) {
+            match r.map(|v| picked_for(&text, &v, &acts)) {
+                // (what the Director may not do is not offered, whoever picked it)
+                Ok(Some(a)) if matches!(step(&a, allowed), Step::Refuse(_)) => {
+                    if let Step::Refuse(why) = step(&a, allowed) {
+                        m.refused(why);
+                    }
+                }
                 Ok(Some(a)) => {
                     m.say(tr("The local model understood it as this; press it if that is it:"));
                     m.row(a);
                     m.light();
                 }
-                Ok(None) => m.say(tr("That is not something this app can do from here.")),
+                Ok(None) => m.say(not_understood()),
                 Err(why) => m.say(&why),
             }
         });
@@ -583,18 +679,23 @@ impl Asking {
             Step::Approve => self.approve(act, key),
             Step::Refuse(why) => {
                 self.clear();
-                self.say(why);
-                let b = gtk::Button::builder().label(tr("Open AI Director")).css_classes(["after-btn"]).halign(gtk::Align::End).build();
-                let m = Rc::downgrade(self);
-                b.connect_clicked(move |_| {
-                    if let Some(m) = m.upgrade() {
-                        m.close();
-                        (m.go)(Section::Director);
-                    }
-                });
-                self.list.append(&b);
+                self.refused(why);
             }
         }
+    }
+
+    /// Why the Director may not, and the way to its page.
+    fn refused(self: &Rc<Self>, why: &str) {
+        self.say(why);
+        let b = gtk::Button::builder().label(tr("Open AI Director")).css_classes(["after-btn"]).halign(gtk::Align::End).build();
+        let m = Rc::downgrade(self);
+        b.connect_clicked(move |_| {
+            if let Some(m) = m.upgrade() {
+                m.close();
+                (m.go)(Section::Director);
+            }
+        });
+        self.list.append(&b);
     }
 
     /// The person approves it, or not: with a press of its own (the Enter that asked, held down, repeats: until it is let
@@ -818,5 +919,51 @@ mod tests {
         for bad in [json!({"id": ""}), json!({"id": "gravar"}), json!({"id": "rm -rf"}), json!({"id": 3}), json!({})] {
             assert_eq!(picked(&bad, &acts), None, "{bad}");
         }
+    }
+
+    /// Paused, going on is offered (B09: "continuar" and "retomar" left only the local model, and "retomar a gravação"
+    /// was taken for a start); not paused, the same words are still no start from here.
+    #[test]
+    fn a_paused_recording_is_resumed_from_here() {
+        let mut paused: Vec<Act> = recording().into_iter().filter(|a| *a != Act::Pause).collect();
+        paused.push(Act::Resume);
+        for t in ["continuar", "retomar", "retomar a gravação", "continuar a gravação", "despausar", "resume recording"] {
+            assert_eq!(first(t, &paused), Some(Act::Resume), "{t}");
+        }
+        assert_eq!(understand("retomar a gravação", &recording()), Found::Never, "not paused: no resume, and no start either");
+        assert_eq!(understand("continuar a live", &paused), Found::Never, "the live is never from here");
+        assert_eq!(Act::Resume.title(), tr("Resume the recording"));
+    }
+
+    /// What the Director may not do is not offered and then refused (B13): left out, with why said once.
+    #[test]
+    fn what_may_not_be_done_is_not_offered() {
+        let found = vec![scene(2, "Intervalo"), Act::Mark, Act::Mute { recording: 3, mic: true, on: true }];
+        let (can, why) = offered(found.clone(), |_| false);
+        assert_eq!(can, vec![Act::Mark]);
+        assert_eq!(why, Some(tr("The Director may not switch scenes: allow “Switch scene” on its page first.")));
+        let (can, why) = offered(found.clone(), |p| p == Permission::Scenes);
+        assert_eq!((can.len(), why), (2, Some(tr("The Director may not mute: allow “Mute and unmute” on its page first."))));
+        assert_eq!(offered(found.clone(), |_| true), (found, None));
+    }
+
+    /// Letters at random are not understood (T55): nothing goes to the local model, and a pick of it that shares no word
+    /// with what was typed is not offered.
+    #[test]
+    fn what_has_no_word_of_any_act_is_not_understood() {
+        let acts = recording();
+        for t in ["xkqzv", "asdkj qwpoe", "zzzz", "j", "o que é isso", "deixa de ser"] {
+            assert!(!understood_at_all(t, &acts), "{t}");
+        }
+        for t in ["silencia aí", "salva esse momento em vídeo", "anota isso", "bora pro intervalo", "abre a pasta", "esconde"] {
+            assert!(understood_at_all(t, &acts), "{t}");
+        }
+        let answer = |id: &str| json!({"gerado": true, "id": id});
+        assert_eq!(picked_for("asdkj qwpoe", &answer("marcar"), &acts), None);
+        assert_eq!(picked_for("anota isso aí", &answer("marcar"), &acts), Some(Act::Mark));
+        assert_eq!(picked_for("silencia aí", &answer("mudo-mic"), &acts), Some(Act::Mute { recording: 3, mic: true, on: true }));
+        assert_eq!(picked_for("salva esse lance", &answer("clipe"), &acts), Some(Act::Clip));
+        // a pick of another act than the words name is not offered either
+        assert_eq!(picked_for("abre a pasta", &answer("marcar"), &acts), None);
     }
 }

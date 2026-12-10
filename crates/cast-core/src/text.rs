@@ -131,6 +131,8 @@ pub fn os_error(code: i32) -> String {
         libc::EXDEV => crate::tr("it is on another disk"),
         libc::EPIPE | libc::ECONNRESET => crate::tr("the connection was cut"),
         libc::ECONNREFUSED => crate::tr("nothing answered the connection"),
+        libc::EADDRINUSE => crate::tr("the port is already in use by another program"),
+        libc::EADDRNOTAVAIL => crate::tr("that address is not one of this computer's"),
         _ => "",
     };
     if !ours.is_empty() {
@@ -211,6 +213,10 @@ mod tests {
         assert!(!odd.contains("os error") && !odd.is_empty(), "{odd}");
         assert_eq!(humane("a (os error x) b (os error 5"), "a (os error x) b (os error 5");
         assert_eq!(humane("nada"), "nada");
+        // a port another program holds (C07: "Endereço já em uso (os error 98)" on the Control page)
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let again = std::net::TcpListener::bind(busy.local_addr().unwrap()).unwrap_err().to_string();
+        assert_eq!(humane(&again), crate::tr("the port is already in use by another program"));
     }
 
     /// A quoted name is one shell word that gives back the name as it is, runs nothing, and stays on one line: tried in

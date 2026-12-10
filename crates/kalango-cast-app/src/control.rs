@@ -873,7 +873,7 @@ fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
     };
     // (re)starts or stops the server from the settings, and says how it went
     let apply: Rc<dyn Fn()> = {
-        let (settings, server, shared, ask, how, note, square, cert, cert_l, code_row, valid, render_offer) = (
+        let (settings, server, shared, ask, how, note, square, cert, cert_l, code_row, valid, render_offer, switch) = (
             settings.clone(),
             server.clone(),
             shared.clone(),
@@ -886,37 +886,51 @@ fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
             code_row.clone(),
             valid.clone(),
             render_offer.clone(),
+            on.clone(),
         );
         let dir = dir.clone();
         Rc::new(move || {
             *server.borrow_mut() = None;
             let s = settings.borrow().clone();
+            // the QR code, the code and its time only while something listens: never a code that leads nowhere
+            let listening = |yes: bool| {
+                square.set_visible_child_name(if yes { "on" } else { "off" });
+                for w in [cert.upcast_ref::<gtk::Widget>(), code_row.upcast_ref(), valid.upcast_ref()] {
+                    w.set_visible(yes);
+                }
+                if !yes {
+                    how.set_label(tr("Off: nothing listens. On, a phone on the same network opens a page of this computer (no cloud) with Record, Stop, Mark and the scenes."));
+                }
+            };
+            // nothing could listen after all (C07): the switch goes back off and the line says why (the choice kept on
+            // disk stays, so the next start tries again)
+            let failed = |why: String| {
+                listening(false);
+                note.set_label(&why);
+                settings.borrow_mut().enabled = false;
+                switch.set_active(false);
+            };
             // (what cannot be kept on disk keeps it off: the line under the list says why)
-            let on = s.enabled && !shared.closed();
-            square.set_visible_child_name(if on { "on" } else { "off" });
-            for w in [cert.upcast_ref::<gtk::Widget>(), code_row.upcast_ref(), valid.upcast_ref()] {
-                w.set_visible(on);
-            }
-            if !on {
-                how.set_label(tr("Off: nothing listens. On, a phone on the same network opens a page of this computer (no cloud) with Record, Stop, Mark and the scenes."));
+            if !(s.enabled && !shared.closed()) {
+                listening(false);
                 note.set_label("");
                 return;
             }
             let lan = phone::lan_addresses();
             let Some(ip) = lan.first().copied() else {
-                how.set_label(tr("This computer has no address on a local network: connect it to the network the phone is on."));
-                square.set_visible_child_name("off");
+                failed(tr("Turned off: this computer has no address on a local network. Connect it to the network the phone is on and turn it on again.").to_string());
                 return;
             };
             let identity = match phone::Identity::load_or_make(&dir, &phone::certificate_names(&lan)) {
                 Ok(i) => i,
                 Err(e) => {
-                    note.set_label(&trf("The certificate could not be made: {why}", &[("why", cast_core::text::escape_unsafe(&e))]));
+                    failed(trf("The certificate could not be made: {why}", &[("why", cast_core::text::escape_unsafe(&cast_core::text::humane(&e)))]));
                     return;
                 }
             };
             match phone::start(s.port, &identity, shared.clone(), ask.clone()) {
                 Ok(srv) => {
+                    listening(true);
                     how.set_label(&trf(
                         "Point the phone's camera at the code, or open https://{ip}:{port} on it and type the 6 digits. Same network, no cloud; you confirm each phone here.",
                         &[("ip", ip.to_string()), ("port", srv.port.to_string())],
@@ -928,7 +942,13 @@ fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
                     note.set_label("");
                     *server.borrow_mut() = Some(srv);
                 }
-                Err(e) => note.set_label(&trf("Could not listen on port {port}: {why}", &[("port", s.port.to_string()), ("why", e)])),
+                Err(e) => {
+                    failed(trf(
+                        "Turned off: could not listen on port {port} ({why}).",
+                        &[("port", s.port.to_string()), ("why", cast_core::text::humane(&e))],
+                    ));
+                    return;
+                }
             }
             if square.is_mapped() {
                 render_offer();
@@ -1036,7 +1056,7 @@ fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
     }
     // (re)starts or stops the server from the settings, and says how it went
     let listen: Rc<dyn Fn(&Settings)> = {
-        let (server, note, ask) = (server.clone(), note.clone(), ask.clone());
+        let (server, note, ask, settings, switch) = (server.clone(), note.clone(), ask.clone(), settings.clone(), on.clone());
         Rc::new(move |s| {
             if !s.enabled {
                 note.set_label(tr("Off: nothing listens."));
@@ -1051,7 +1071,16 @@ fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
                         trf("On, port {port}: only this machine (127.0.0.1).", &[("port", s.port.to_string())])
                     });
                 }
-                Err(e) => note.set_label(&trf("Could not listen on port {port}: {why}", &[("port", s.port.to_string()), ("why", e.to_string())])),
+                Err(e) => {
+                    // nothing listens: the switch goes back off and says why (kept on disk as chosen: tried again on the
+                    // next start, or now with another port)
+                    note.set_label(&trf(
+                        "Turned off: could not listen on port {port} ({why}).",
+                        &[("port", s.port.to_string()), ("why", cast_core::text::humane(&e.to_string()))],
+                    ));
+                    settings.borrow_mut().enabled = false;
+                    switch.set_active(false);
+                }
             }
         })
     };
@@ -1097,8 +1126,11 @@ fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
     {
         let (settings, apply) = (settings.clone(), apply.clone());
         on.connect_active_notify(move |w| {
-            settings.borrow_mut().enabled = w.is_active();
-            apply();
+            // (a switch turned back off because nothing could listen is already so: nothing to apply)
+            if settings.borrow().enabled != w.is_active() {
+                settings.borrow_mut().enabled = w.is_active();
+                apply();
+            }
         });
     }
     {
