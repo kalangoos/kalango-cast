@@ -303,8 +303,8 @@ mod tests {
             assert_eq!(v.len(), len, "track {t} as long as the mix");
             assert_eq!(v.first().map(|x| x.0), Some(0), "track {t} starts with the mix");
         }
-        for p in 0..len {
-            assert_eq!(got[MIX][p].1, got[1][p].1 + got[2][p].1, "the mix at {p} is the sum of the tracks summed");
+        for (p, ((mix, a), b)) in got[MIX].iter().zip(&got[1]).zip(&got[2]).enumerate() {
+            assert_eq!(mix.1, a.1 + b.1, "the mix at {p} is the sum of the tracks summed");
         }
         assert!(got[2][..15 * FRAME as usize + 7].iter().all(|x| x.1 == 0.0) && got[2][30 * FRAME as usize + 7..].iter().all(|x| x.1 == 0.0));
         assert!(got[2][15 * FRAME as usize + 7..30 * FRAME as usize + 7].iter().all(|x| x.1 == 0.125));
@@ -426,8 +426,9 @@ mod tests {
             m.finish(0, &mut out);
             let b = back as usize;
             assert!(got[2][b..b + RATE as usize].iter().all(|s| *s == 0.125), "{period}: the second's track, from its first sample back");
-            for p in 0..got[MIX].len() {
-                assert_eq!(got[MIX][p], got[1][p] + got[2][p], "{period}: the mix at {p} is its tracks' sum");
+            assert!(got[1].len() >= got[MIX].len() && got[2].len() >= got[MIX].len(), "{period}: every track as long as the mix");
+            for (p, ((mix, a), b)) in got[MIX].iter().zip(&got[1]).zip(&got[2]).enumerate() {
+                assert_eq!(*mix, a + b, "{period}: the mix at {p} is its tracks' sum");
             }
         }
     }

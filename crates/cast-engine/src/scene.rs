@@ -2272,9 +2272,12 @@ fn wait_first_frames(
 
 /// Where the captions' words are on each canvas, told to the sink at each change ([`SceneSink::burned`]): what a clip
 /// cut from the recording later covers. Placed again every tick (a few layers: nothing allocated while nothing changes).
+/// A captions picture's capture as last uploaded: its slot, the box of its words (None: none), its size.
+type Words = (usize, Option<[u32; 4]>, (u32, u32));
+
 struct Burn {
-    /// Each captions picture's capture as last uploaded: its slot, the box of its words (None: none), its size.
-    words: Vec<(usize, Option<[u32; 4]>, (u32, u32))>,
+    /// Each captions picture's capture as last uploaded (see [`Words`]).
+    words: Vec<Words>,
     /// What each output's canvas shows, as last told.
     shown: [Vec<cast_core::burned::Boxed>; 3],
     /// This tick's boxes of one output (made once).
@@ -3292,7 +3295,7 @@ mod tests {
         // its background blurred (here no person is found: all of it is background), as much as the most blurred one:
         // a 256×256 frame of 8-pixel squares, black and white, whose squares a blur turns grey (the more, the stronger)
         const Q: u32 = 256;
-        let squares: Vec<u8> = (0..Q * Q).flat_map(|i| if (i % Q / 8 + i / Q / 8) % 2 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+        let squares: Vec<u8> = (0..Q * Q).flat_map(|i| if (i % Q / 8 + i / Q / 8).is_multiple_of(2) { [255; 4] } else { [0, 0, 0, 255] }).collect();
         let squares = gl.picture_texture(Q, Q, &squares).unwrap();
         let checked = vec![(0, Some(Buf { tex: squares, width: Q, height: Q }), None)];
         let blurred = |strength: f32, p: Place| Layer { background_blur: Some(BackgroundBlur { on: true, strength }), ..layer(p) };
@@ -3692,9 +3695,12 @@ mod tests {
 
     /// The compositor's side of a test of the captions burned in: every canvas read back, and each change of where the
     /// captions' words are, with the tick it came in.
+    /// Each change of where the captions' words are: the format, its canvas, the boxes, the tick it came in.
+    type Noted = Arc<Mutex<Vec<(Format, (u32, u32), Vec<cast_core::burned::Boxed>, u64)>>>;
+
     struct Noting {
         all: ReadBackAll,
-        burned: Arc<Mutex<Vec<(Format, (u32, u32), Vec<cast_core::burned::Boxed>, u64)>>>,
+        burned: Noted,
     }
 
     impl VideoSink for Noting {
@@ -3756,7 +3762,7 @@ mod tests {
         };
         let out: Arc<Mutex<Vec<Canvas>>> = Arc::default();
         let ticks = Arc::new(AtomicU64::new(0));
-        let burned: Arc<Mutex<Vec<(Format, (u32, u32), Vec<cast_core::burned::Boxed>, u64)>>> = Arc::default();
+        let burned: Noted = Arc::default();
         let (o2, t2, b2) = (out.clone(), ticks.clone(), burned.clone());
         let formats = Format::Landscape.bit() | Format::Vertical.bit();
         let scene = Scene { width: 64, height: 32, layers: vec![wide, tall] };

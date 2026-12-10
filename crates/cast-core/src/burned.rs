@@ -123,7 +123,7 @@ pub fn on_canvas(words: [u32; 4], picture: (u32, u32), crop: Option<Rect>, place
     // (a turn's rounding never makes a pixel more)
     let (l, t) = ((l + 1e-6).floor().max(0.0), (t + 1e-6).floor().max(0.0));
     let (r, b) = ((r - 1e-6).ceil().min(f64::from(canvas.0)), (b - 1e-6).ceil().min(f64::from(canvas.1)));
-    (r > l && b > t).then(|| [l as i32, t as i32, (r - l) as i32, (b - t) as i32])
+    (r > l && b > t).then_some([l as i32, t as i32, (r - l) as i32, (b - t) as i32])
 }
 
 /// What a recording's file says of the captions burned into it.

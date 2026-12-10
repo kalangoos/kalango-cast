@@ -4496,10 +4496,10 @@ mod tests {
                         let start = |t: usize| track(t).iter().position(|v| !v.is_nan());
                         let media_ns = if act == Act::Pause { RUN_NS - (ACT_TO - ACT_FROM) } else { RUN_NS };
                         assert!(track(0).len() as u64 + 2 * FRAME_SAMPLES as u64 >= media_ns * 48 / 1_000_000, "{what}: the mix is short");
-                        for t in 0..=n {
-                            assert_eq!((start(t), track(t).len()), (start(0), track(0).len()), "{what}: {} starts and ends with the mix", names[t]);
+                        for (t, name) in names.iter().enumerate() {
+                            assert_eq!((start(t), track(t).len()), (start(0), track(0).len()), "{what}: {name} starts and ends with the mix");
                             let from = start(t).unwrap_or(0);
-                            assert!(track(t)[from..].iter().all(|v| !v.is_nan()), "{what}: {} has a hole", names[t]);
+                            assert!(track(t)[from..].iter().all(|v| !v.is_nan()), "{what}: {name} has a hole");
                         }
                     }
                     // each sound's track: its own sound alone, when it is heard
