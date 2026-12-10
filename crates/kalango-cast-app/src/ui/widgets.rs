@@ -16,10 +16,19 @@ use super::icon_data::{IconData, ICONS};
 pub fn label(text: &str, classes: &[&str]) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
     l.set_xalign(0.0);
+    l.set_attributes(Some(&no_hyphens()));
     for c in classes {
         l.add_css_class(c);
     }
     l
+}
+
+/// What every label of the app carries: a word broken at the end of a line gets no hyphen ("a-utomático" in the
+/// consent's text, a hyphen that is not in a file's name).
+pub fn no_hyphens() -> gtk::pango::AttrList {
+    let attrs = gtk::pango::AttrList::new();
+    attrs.insert(gtk::pango::AttrInt::new_insert_hyphens(false));
+    attrs
 }
 
 /// Fixes a label's line height in px (the design tool's "auto" height of Inter: 24 for 20 px, 16 for 13 px, 13 for 11 px;

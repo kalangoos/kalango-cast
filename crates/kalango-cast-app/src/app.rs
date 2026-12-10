@@ -276,6 +276,7 @@ fn label(text: &str, classes: &[&str]) -> gtk::Label {
         .hexpand(true)
         .xalign(0.0)
         .wrap(true)
+        .attributes(&crate::ui::widgets::no_hyphens())
         .max_width_chars(44)
         .css_classes(classes.to_vec())
         .build()
@@ -1723,6 +1724,8 @@ impl App {
             return;
         }
         if !self.model.borrow().can_start() {
+            // said: why it cannot start now (no service, no capture…)
+            self.dispatch(Msg::StartRefused);
             return;
         }
         let t0 = Instant::now();
@@ -2561,6 +2564,11 @@ impl App {
         self.render_sources();
         self.render_preview_and_stats();
         self.render_output();
+        {
+            // the Streaming page's test: the live's picture (the scenes' canvas, the profile's frames) and this service's
+            let m = self.model.borrow();
+            crate::broadcast::set_context(crate::scenes::CANVAS.1, m.profile.preset().fps, m.daemon == DaemonState::Ready);
+        }
         self.render_dialog();
         self.render_grants();
         self.render_locks();
@@ -2675,7 +2683,7 @@ impl App {
             w.service_chip.add_css_class(class);
         }
         if let DaemonState::Unavailable(why) = &m.daemon {
-            w.service_chip.set_tooltip_text(Some(why));
+            w.service_chip.set_tooltip_text(Some(&cast_core::text::humane(why)));
         } else {
             w.service_chip.set_tooltip_text(None);
         }
@@ -2686,13 +2694,12 @@ impl App {
             // a recording the service says runs, that this window did not start or lost track of: it can be stopped here
             _ if m.can_stop() => (tr("Stop"), true, true),
             Phase::Starting | Phase::AwaitingConsent => (tr("Record"), false, false),
-            _ => (tr("Record"), m.can_start(), false),
+            // (pressed when it cannot start, it says why in the banner: never off with only a tooltip)
+            _ => (tr("Record"), true, false),
         };
         w.record_btn.set_label(text);
         w.record_btn.set_sensitive(enabled);
-        // a disabled button says why (the preview's headline is the reason: no service, no capture...)
-        let reason = m.preview().title;
-        w.record_btn.set_tooltip_text(if enabled || !matches!(m.phase, Phase::Idle | Phase::Error(_)) { None } else { Some(&reason) });
+        w.record_btn.set_tooltip_text(None);
         if stop {
             w.record_btn.add_css_class("stop");
         } else {
@@ -3578,6 +3585,7 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool, 
                         .selectable(false)
                         .wrap(true)
                         .wrap_mode(gtk::pango::WrapMode::Char)
+                        .attributes(&crate::ui::widgets::no_hyphens())
                         .max_width_chars(1)
                         .hexpand(true)
                         .xalign(0.0)
@@ -3625,7 +3633,9 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool, 
         .selectable(false)
         .use_markup(false)
         .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::Char)
+        // (words whole when they fit; a long name broken anywhere, never with a hyphen that is not in it)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .attributes(&crate::ui::widgets::no_hyphens())
         .xalign(0.0)
         .halign(gtk::Align::Fill)
         .css_classes(["what", "mono"])

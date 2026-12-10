@@ -161,6 +161,7 @@ fn question(parent: &gtk::Window, q: &Question<'_>) -> (gtk::Window, async_chann
         .use_markup(false)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .attributes(&crate::ui::widgets::no_hyphens())
         .max_width_chars(1)
         .hexpand(true)
         .xalign(0.0)

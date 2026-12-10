@@ -158,6 +158,7 @@ struct Row {
     url: gtk::Entry,
     key: gtk::PasswordEntry,
     state: gtk::Label,
+    remove: gtk::Button,
 }
 
 impl Row {
@@ -248,6 +249,95 @@ fn private_write(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// The host of an ingest address, in lower case.
+fn host_of(url: &str) -> String {
+    url.split("://").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// The most video a platform takes for a picture of `height` lines at `fps` (kbit/s), as each one's ingest guide says
+/// (YouTube's table for any other server): a suggestion never goes past it (T21: 44,8 Mbit/s was suggested for
+/// 1080p30, three quarters of the connection with no ceiling).
+pub fn platform_cap(url: &str, height: u32, fps: u32) -> u32 {
+    let host = host_of(url);
+    let is = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+    let high = fps > 30;
+    if is("twitch.tv") || is("contribute.live-video.net") {
+        return match height {
+            1080.. => 6000,
+            720.. if high => 4500,
+            720.. => 3000,
+            _ => 2500,
+        };
+    }
+    if is("facebook.com") || is("fbcdn.net") {
+        return match height {
+            1080.. if high => 9000,
+            1080.. | 720.. if high => 6000,
+            720.. => 4000,
+            _ => 2500,
+        };
+    }
+    match height {
+        2160.. => {
+            if high {
+                51_000
+            } else {
+                40_000
+            }
+        }
+        1440.. => {
+            if high {
+                24_000
+            } else {
+                15_000
+            }
+        }
+        1080.. => {
+            if high {
+                12_000
+            } else {
+                10_000
+            }
+        }
+        720.. => {
+            if high {
+                7500
+            } else {
+                5000
+            }
+        }
+        480.. => 2500,
+        _ => 1000,
+    }
+}
+
+/// The suggestion of a test report (kbit/s of video per destination): the engine's, within the ceiling of every
+/// platform tested for the live's picture (kept in the report when it was made).
+pub fn suggestion(report: &Value) -> u32 {
+    let engine = report["suggested_kbps"].as_u64().unwrap_or(0) as u32;
+    match report["cap_kbps"].as_u64().map(|c| c as u32).filter(|c| *c > 0) {
+        Some(cap) if engine > 0 => engine.min(cap),
+        _ => engine,
+    }
+}
+
+thread_local! {
+    /// The live's picture (lines, frames a second) and whether the recording service answers, as the window says.
+    static CONTEXT: Cell<(u32, u32, bool)> = const { Cell::new((1080, 30, true)) };
+    /// The page's word on the service coming and going (the test's result is the service's).
+    static SERVICE_HOOK: RefCell<Option<Rc<dyn Fn(bool)>>> = const { RefCell::new(None) };
+}
+
+/// The window says the live's picture and whether the recording service answers (every time it draws).
+pub fn set_context(height: u32, fps: u32, service: bool) {
+    let was = CONTEXT.with(|c| c.replace((height, fps, service)));
+    if was.2 != service {
+        if let Some(f) = SERVICE_HOOK.with(|h| h.borrow().clone()) {
+            f(service);
+        }
+    }
+}
+
 /// What the result's box says of a bandwidth test (the engine's `live.test` report): the headline, the line under the
 /// bar, the share of the connection the live would use (0..1) and the suggestion (kbit/s, 0 when there is none).
 /// `live_kbps`: the live's top video rate (0: automatic, up to [`AUTO_TOP_KBPS`]); each destination carries it.
@@ -263,15 +353,22 @@ pub fn test_summary(report: &Value, live_kbps: u32) -> (String, String, f64, u32
     let capped = ok.iter().any(|d| d["capped"] == json!(true));
     let args = [("rate", rate_text(u64::from(total))), ("how", if steady { tr("steady") } else { tr("unsteady") }.to_string())];
     let head = if capped { trf("At least {rate} of upload · {how}", &args) } else { trf("{rate} of upload · {how}", &args) };
+    // (the picture and the sound: the suggestion below is the picture's alone, the number the live's rate is set to)
     let per = u64::from(if live_kbps > 0 { live_kbps } else { AUTO_TOP_KBPS }) + 160;
     let using = per * ok.len() as u64;
     let share = using as f64 / f64::from(total);
-    let suggested = report["suggested_kbps"].as_u64().unwrap_or(0) as u32;
-    let args = [("use", rate_text(using)), ("pct", format!("{:.0}", share * 100.0)), ("sug", rate_text(u64::from(suggested)))];
-    let mut line = if share > 1.0 {
-        trf("The live would need {use} ({pct} %): more than this connection carries · suggested: {sug} per destination", &args)
-    } else {
-        trf("The live would use {use} ({pct} %) · suggested: {sug} per destination", &args)
+    let suggested = suggestion(report);
+    let args = [
+        ("use", rate_text(using)),
+        ("pct", format!("{:.0}", share * 100.0)),
+        ("sug", rate_text(u64::from(suggested))),
+        ("pic", report["picture"].as_str().unwrap_or("").to_string()),
+    ];
+    let mut line = match (share > 1.0, args[3].1.is_empty()) {
+        (true, true) => trf("The live would need {use} with the sound ({pct} %): more than this connection carries · suggested: {sug} of picture per destination", &args),
+        (true, false) => trf("The live would need {use} with the sound ({pct} %): more than this connection carries · suggested for {pic}: {sug} of picture per destination", &args),
+        (false, true) => trf("The live would use {use} with the sound ({pct} %) · suggested: {sug} of picture per destination", &args),
+        (false, false) => trf("The live would use {use} with the sound ({pct} %) · suggested for {pic}: {sug} of picture per destination", &args),
     };
     // a destination that failed is said by name
     for d in dests.iter().filter(|d| !d["error"].is_null()) {
@@ -591,7 +688,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
         let side2 = side.clone();
         side.use_it.connect_clicked(move |_| {
             let Some(t) = settings.borrow().last_test.clone() else { return };
-            let suggested = t["suggested_kbps"].as_u64().unwrap_or(0) as u32;
+            let suggested = suggestion(&t);
             if suggested == 0 {
                 return;
             }
@@ -634,6 +731,8 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
             top.append(&name);
             let remove = gtk::Button::builder().css_classes(["after-btn", "icon"]).tooltip_text(tr("Remove")).build();
             remove.set_child(Some(&icon("close", 14, &["text2"])));
+            // (on the air a destination is not removed: no button for it then)
+            remove.set_visible(!live_on.get());
             top.append(&remove);
             root.append(&top);
             let url = gtk::Entry::builder().text(&d.url).placeholder_text("rtmp://servidor/app").build();
@@ -666,7 +765,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
                     refresh_count();
                 });
             }
-            rows.borrow_mut().push(Row { root, on, name, url, key, state });
+            rows.borrow_mut().push(Row { root, on, name, url, key, state, remove });
             refresh_count();
         });
         *add_row.borrow_mut() = Some(f);
@@ -729,6 +828,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
                 for w in [r.on.upcast_ref::<gtk::Widget>(), r.name.upcast_ref(), r.url.upcast_ref(), r.key.upcast_ref()] {
                     w.set_sensitive(!on);
                 }
+                r.remove.set_visible(!on);
             }
         })
     };
@@ -884,6 +984,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
     {
         let (rows, save, side, settings, keep_settings, test_label, note) =
             (rows.clone(), save.clone(), side.clone(), settings.clone(), keep_settings.clone(), test_label.clone(), note.clone());
+        let run_test = run_test_of(&side, &settings, keep_settings.clone(), &test_label);
         test.connect_clicked(move |btn| {
             save();
             let chosen: Vec<Dest> = rows.borrow().iter().map(Row::dest).filter(|d| d.on).collect();
@@ -892,16 +993,80 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
                 return;
             }
             let shown: Vec<String> = chosen.iter().filter(|d| test_is_visible(&d.url)).map(|d| if d.name.is_empty() { d.url.clone() } else { d.name.clone() }).collect();
+            let hidden: Vec<String> = chosen.iter().filter(|d| !test_is_visible(&d.url)).map(|d| if d.name.is_empty() { d.url.clone() } else { d.name.clone() }).collect();
             let destinations = json!(chosen
                 .iter()
                 .map(|d| json!({"name": if d.name.is_empty() { d.url.clone() } else { d.name.clone() }, "url": d.url, "key": d.key}))
                 .collect::<Vec<_>>());
-            btn.set_sensitive(false);
-            test_label.set_label(tr("Testing…"));
-            side.head.set_label(tr("Testing for 6 s…"));
-            side.bar.set_value(0.0);
-            side.use_it.set_visible(false);
-            side.line.set_label(&if shown.is_empty() {
+            // the live's picture, and the lowest ceiling of the platforms tested for it (one rate goes to every one)
+            let (height, fps, _) = CONTEXT.with(Cell::get);
+            let cap = chosen.iter().map(|d| platform_cap(&d.url, height, fps)).min().unwrap_or(0);
+            let picture = format!("{height}p{fps}");
+            let run = run_test.clone();
+            let btn = btn.clone();
+            if shown.is_empty() {
+                run(&btn, destinations, shown, cap, picture);
+                return;
+            }
+            // a platform shows the test to the public: asked first, saying what they see (T14: it was said only during
+            // the test, once published)
+            let Some(window) = btn.root().and_downcast::<gtk::Window>() else { return };
+            let mut detail = trf(
+                "For 6 s, {names} receive a short test publication: a still test picture, no sound. A platform set to go live by itself when it receives a stream shows it to the public as if it were the live.",
+                &[("names", shown.join(", "))],
+            );
+            if !hidden.is_empty() {
+                detail.push(' ');
+                detail.push_str(&trf("{names} receive it in a test mode: nothing is shown there.", &[("names", hidden.join(", "))]));
+            }
+            glib::spawn_future_local(async move {
+                let q = crate::dialogs::Question { title: tr("Test the bandwidth?"), detail: &detail, no: tr("Not now"), yes: tr("Test now") };
+                if crate::dialogs::ask(&window, q, &gtk::gio::Cancellable::new()).await {
+                    run(&btn, destinations, shown, cap, picture);
+                }
+            });
+        });
+    }
+    // the recording service gone: the result shown is no longer its word (T40: "Done at 23:37" stayed, as if fresh)
+    {
+        let (side, settings) = (side.clone(), settings.clone());
+        let hook: Rc<dyn Fn(bool)> = Rc::new(move |up: bool| {
+            if !up {
+                side.sub.set_label(tr("The recording service is not running: the test needs it. The result below is from before it stopped."));
+                side.head.add_css_class("dim");
+                return;
+            }
+            let last = settings.borrow().last_test.clone();
+            match last {
+                Some(t) => {
+                    let (kbps, governor) = (settings.borrow().kbps, settings.borrow().governor);
+                    side.show_test(&t, kbps, governor);
+                }
+                None => side.sub.set_label(tr("Not done yet · every destination that goes live, at the same time, for 6 s")),
+            }
+        });
+        SERVICE_HOOK.with(|h| *h.borrow_mut() = Some(hook.clone()));
+        if !CONTEXT.with(Cell::get).2 {
+            hook(false);
+        }
+    }
+    (root, LiveControls { go, note })
+}
+
+/// A run of the bandwidth test, once agreed: the button, the destinations' JSON, the names that show it, the ceiling
+/// and the picture it is for.
+type RunTest = Rc<dyn Fn(&gtk::Button, Value, Vec<String>, u32, String)>;
+
+/// [`RunTest`] of the page.
+fn run_test_of(side: &Side, settings: &Rc<RefCell<Settings>>, keep_settings: Rc<dyn Fn()>, test_label: &gtk::Label) -> RunTest {
+    let (side, settings, test_label) = (side.clone(), settings.clone(), test_label.clone());
+    Rc::new(move |btn: &gtk::Button, destinations: Value, shown: Vec<String>, cap: u32, picture: String| {
+        btn.set_sensitive(false);
+        test_label.set_label(tr("Testing…"));
+        side.head.set_label(tr("Testing for 6 s…"));
+        side.bar.set_value(0.0);
+        side.use_it.set_visible(false);
+        side.line.set_label(&if shown.is_empty() {
                 tr("Twitch receives the test in its test mode: nothing is shown.").to_string()
             } else {
                 trf(
@@ -909,32 +1074,33 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
                     &[("names", cast_core::text::escape_unsafe(&shown.join(", ")))],
                 )
             });
-            let (tx, rx) = async_channel::bounded(1);
-            std::thread::spawn(move || {
-                let _ = tx.send_blocking(bandwidth_test(destinations));
-            });
-            let (btn, side, settings, keep_settings, test_label) = (btn.clone(), side.clone(), settings.clone(), keep_settings.clone(), test_label.clone());
-            glib::spawn_future_local(async move {
-                match rx.recv().await {
-                    Ok(Ok(mut report)) => {
-                        report["at"] = json!(glib::DateTime::now_local().map(|d| d.to_unix()).unwrap_or(0));
-                        let (kbps, governor) = (settings.borrow().kbps, settings.borrow().governor);
-                        side.show_test(&report, kbps, governor);
-                        settings.borrow_mut().last_test = Some(report);
-                        keep_settings();
-                    }
-                    Ok(Err(e)) => {
-                        side.head.set_label(tr("The test did not get through"));
-                        side.line.set_label(&cast_core::text::escape_unsafe(&e));
-                    }
-                    Err(_) => {}
-                }
-                test_label.set_label(tr("Test bandwidth"));
-                btn.set_sensitive(true);
-            });
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(bandwidth_test(destinations));
         });
-    }
-    (root, LiveControls { go, note })
+        let (btn, side, settings, keep_settings, test_label) =
+            (btn.clone(), side.clone(), settings.clone(), keep_settings.clone(), test_label.clone());
+        glib::spawn_future_local(async move {
+            match rx.recv().await {
+                Ok(Ok(mut report)) => {
+                    report["at"] = json!(glib::DateTime::now_local().map(|d| d.to_unix()).unwrap_or(0));
+                    report["cap_kbps"] = json!(cap);
+                    report["picture"] = json!(picture);
+                    let (kbps, governor) = (settings.borrow().kbps, settings.borrow().governor);
+                    side.show_test(&report, kbps, governor);
+                    settings.borrow_mut().last_test = Some(report);
+                    keep_settings();
+                }
+                Ok(Err(e)) => {
+                    side.head.set_label(tr("The test did not get through"));
+                    side.line.set_label(&cast_core::text::escape_unsafe(&e));
+                }
+                Err(_) => {}
+            }
+            test_label.set_label(tr("Test bandwidth"));
+            btn.set_sensitive(true);
+        });
+    })
 }
 
 /// The page's own rules: the governor's ladder (the rung in use as the design marks it) and the test's bar.
@@ -1034,6 +1200,30 @@ mod tests {
         assert_eq!(rows[3].1, tr("Fewer lines on the live"));
         assert_eq!(rows[4].0, "540p30 · 1,1 Mbit/s");
         assert_eq!(ladder_rows_generic().len(), 5);
+    }
+
+    /// A suggestion stays within the platform's ceiling for the live's picture (T21: 44,8 Mbit/s for 1080p30), and the
+    /// line says the sound is in the live's number, the picture alone in the suggestion (44,8 then 45,0 read as two).
+    #[test]
+    fn the_suggestion_stays_within_the_platforms_ceiling() {
+        assert_eq!(platform_cap("rtmps://a.rtmps.youtube.com:443/live2", 1080, 30), 10_000);
+        assert_eq!(platform_cap("rtmps://a.rtmps.youtube.com:443/live2", 1080, 60), 12_000);
+        assert_eq!(platform_cap("rtmps://live.twitch.tv:443/app", 1080, 60), 6000);
+        assert_eq!(platform_cap("rtmp://sao03.contribute.live-video.net/app", 720, 30), 3000);
+        assert_eq!(platform_cap("rtmps://live-api-s.facebook.com:443/rtmp/", 1080, 60), 9000);
+        assert_eq!(platform_cap("rtmp://meu-servidor.local/live", 720, 60), 7500, "another server: YouTube's table");
+        let report = json!({"total_kbps": 60_000, "suggested_kbps": 44_800, "cap_kbps": 10_000, "picture": "1080p30", "seconds": 6.0,
+            "destinations": [{"name": "YouTube", "kbps": 60_000, "stable": true, "capped": false, "error": null}]});
+        assert_eq!(suggestion(&report), 10_000);
+        let (_, line, _, sug) = test_summary(&report, 0);
+        assert_eq!(sug, 10_000);
+        assert!(line.contains("1080p30") && line.contains("10,0 Mbit/s"), "{line}");
+        assert!(!line.contains("44,8"), "{line}");
+        // with that rate set, the live's number is the picture's and the sound's: said so
+        let (_, line, _, _) = test_summary(&report, 10_000);
+        assert!(line.contains("10,2 Mbit/s") && line.contains("10,0 Mbit/s"), "{line}");
+        // a report of before (no ceiling kept): the engine's as it was
+        assert_eq!(suggestion(&json!({"suggested_kbps": 7300})), 7300);
     }
 
     #[test]

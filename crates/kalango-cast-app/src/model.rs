@@ -493,6 +493,8 @@ pub enum Msg {
     Sources(Result<SourceList, String>),
     SelectProfile(Profile),
     StartClicked,
+    /// Record pressed when it cannot start: said why.
+    StartRefused,
     /// `record.start` was accepted: the recording runs.
     Started {
         at: Instant,
@@ -1063,8 +1065,29 @@ impl Model {
             Phase::Starting => (tr("Starting…"), false),
             Phase::AwaitingConsent => (tr("Waiting for your permission"), false),
             Phase::Error(_) => (tr("Stopped with an error"), false),
-            Phase::Idle => (tr("Ready"), false),
+            // (never "Ready" without a service that answers: V02; the same words as the service's chip)
+            Phase::Idle => match &self.daemon {
+                DaemonState::Unavailable(_) => (tr("Service unavailable"), false),
+                DaemonState::Connecting => (tr("Service starting…"), false),
+                DaemonState::Ready if self.silent.is_some() => (tr("Service not answering"), false),
+                DaemonState::Ready => (tr("Ready"), false),
+            },
         }
+    }
+
+    /// Why Record cannot start now, said when it is pressed anyway (V02: it was off, with no word): none when it can.
+    pub fn start_blocker(&self) -> Option<String> {
+        if self.can_start() || !self.can_configure() {
+            return None;
+        }
+        Some(match (&self.daemon, &self.capture) {
+            (DaemonState::Unavailable(why), _) => trf("the recording service is not available ({why})", &[("why", why.clone())]),
+            (DaemonState::Connecting, _) => tr("the recording service is still starting").to_string(),
+            (_, _) if self.silent.is_some() => tr("the recording service is not answering").to_string(),
+            (_, CaptureState::Unknown) => tr("whether this session can be captured is still being checked").to_string(),
+            (_, CaptureState::Unavailable(why)) => trf("capture is not available in this session ({why})", &[("why", why.clone())]),
+            (_, CaptureState::Available) => tr("nothing is offered to record").to_string(),
+        })
     }
 
     /// Our recording is paused (nothing is captured now).
@@ -1099,6 +1122,17 @@ impl Model {
     pub fn silence_text(&self, now: Instant) -> Option<String> {
         let (since, why) = self.silent.as_ref().filter(|_| self.indicator().1)?;
         let secs = now.saturating_duration_since(*since).as_secs().to_string();
+        // (that it did not answer in time is what "has not answered" says: the reason only when it is another)
+        if why == tr("the recording service did not answer in time") {
+            return Some(if self.offers_kill(now) {
+                trf(
+                    "The recording service has not answered for {s} s. The recording may still be going on. You can stop the service: what was recorded up to its last saved piece is kept and finished on the Recording page.",
+                    &[("s", secs)],
+                )
+            } else {
+                trf("The recording service has not answered for {s} s. The recording is not taken for stopped: it is asked again.", &[("s", secs)])
+            });
+        }
         Some(if self.offers_kill(now) {
             trf(
                 "The recording service has not answered for {s} s ({why}). The recording may still be going on. You can stop the service: what was recorded up to its last saved piece is kept and finished on the Recording page.",
@@ -1401,13 +1435,13 @@ impl Model {
                 )
             }
             (DaemonState::Connecting, _, _) => (tr("Starting the recording service…"), String::new()),
-            (DaemonState::Unavailable(why), _, _) => (tr("The recording service is not available"), why.clone()),
+            (DaemonState::Unavailable(why), _, _) => (tr("The recording service is not available"), sentence(why.clone())),
             (_, CaptureState::Unknown, _) => (tr("Checking whether this session can be captured…"), String::new()),
             (_, CaptureState::Unavailable(why), _) => (
                 tr("Capture is not available in this session"),
                 trf(
                     "{why}\n\nKalango Cast captures through the compositor's screen-cast, so it needs a KalangoOS (niri) session.",
-                    &[("why", why.clone())],
+                    &[("why", sentence(why.clone()))],
                 ),
             ),
             (_, CaptureState::Available, _) if self.sources.is_empty() => {
@@ -1723,6 +1757,13 @@ impl Model {
                 }
             }
             Msg::StartClicked => return self.start(false),
+            Msg::StartRefused => {
+                if let Some(why) = self.start_blocker() {
+                    self.notice = Some(trf("Record cannot start now: {why}.", &[("why", why)]));
+                    // (gone with the service's notice once it answers)
+                    self.service_notice = self.daemon != DaemonState::Ready;
+                }
+            }
             Msg::StartByHand => return self.start(true),
             Msg::Started { at, status } => {
                 // (also while waiting: asking again started it, once the person allowed it on the daemon's terminal)
@@ -2939,6 +2980,49 @@ mod tests {
         assert!(m.silent.is_none() && m.status_wait().is_zero());
         assert_ne!(m.indicator().0, tr("REC · the service is not answering…"));
         assert!(m.indicator().1);
+    }
+
+    /// Without a service that answers, the state never says "Ready", and Record pressed says why it cannot start (V02:
+    /// "Pronto", and a press with no word); the reasons said on their own start with a capital, and the frozen
+    /// service's banner does not say the same thing twice (T62).
+    #[test]
+    fn without_a_service_record_says_why_and_never_ready() {
+        let mut m = Model::default();
+        assert_eq!(m.indicator(), (tr("Service starting…"), false));
+        m.update(Msg::DaemonUnavailable("o kalango-castd não foi encontrado".into()));
+        assert_eq!(m.indicator(), (tr("Service unavailable"), false));
+        assert_eq!(m.preview().body, "O kalango-castd não foi encontrado", "a reason on its own starts with a capital");
+        m.update(Msg::StartRefused);
+        let said = m.notice.clone().unwrap_or_default();
+        assert_eq!(
+            said,
+            trf(
+                "Record cannot start now: {why}.",
+                &[("why", trf("the recording service is not available ({why})", &[("why", "o kalango-castd não foi encontrado".into())]))]
+            )
+        );
+        assert_eq!(m.phase, Phase::Idle, "nothing started, no error");
+        // the service answers: that word goes
+        m.update(Msg::DaemonReady);
+        assert_eq!(m.notice, None);
+        assert_eq!(m.indicator(), (tr("Ready"), false));
+        // there, but silent
+        m.silent = Some((Instant::now(), tr("the recording service did not answer in time").into()));
+        assert_eq!(m.indicator(), (tr("Service not answering"), false));
+        // one that can start says nothing
+        let mut r = ready();
+        r.capture = CaptureState::Available;
+        r.sources.monitors.push(MonitorInfo { connector: "DP-1".into(), name: "x".into(), width: 1, height: 1, refresh_hz: 60.0 });
+        assert!(r.can_start() && r.start_blocker().is_none());
+        // the frozen service's banner: "did not answer in time" is what "has not answered" says already
+        let t0 = Instant::now();
+        let mut f = ready();
+        f.phase = Phase::Recording;
+        f.silent = Some((t0, tr("the recording service did not answer in time").into()));
+        let text = f.silence_text(t0 + Duration::from_secs(25)).unwrap();
+        assert_eq!(text.matches(tr("the recording service did not answer in time")).count(), 0, "{text}");
+        f.silent = Some((t0, "a conexão caiu".into()));
+        assert!(f.silence_text(t0 + Duration::from_secs(25)).unwrap().contains("a conexão caiu"), "another reason is said");
     }
 
     /// The service says which request is the window's own (round 23: a request of the window answered after it gave up
