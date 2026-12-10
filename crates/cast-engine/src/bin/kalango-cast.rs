@@ -2,9 +2,9 @@
 //!
 //! ```text
 //! kalango-cast record [--monitor CONECTOR | --window ID | --area CONECTOR:X,Y,LxA] [--seconds N] [--out ARQUIVO]
-//!                     [--encoder nvenc|openh264] [--codec h264|hevc] [--fps N] [--bitrate KBIT]
+//!                     [--encoder nvenc|vaapi|openh264] [--codec h264|hevc] [--fps N] [--bitrate KBIT]
 //!                     [--no-desktop] [--no-mic] [--desktop-sink NOME] [--mic-source NOME] [--no-cursor]
-//!                     [--bus ENDEREÇO] [--overwrite] [--json]
+//!                     [--socket CAMINHO] [--overwrite] [--json]
 //! kalango-cast sources [--bus ENDEREÇO]
 //! kalango-cast caps
 //! kalango-cast inspect ARQUIVO
@@ -13,20 +13,23 @@
 //! kalango-cast rpc MÉTODO [JSON] [--socket CAMINHO]
 //! kalango-cast approve CÓDIGO [--socket CAMINHO]
 //! ```
-//! `record` runs the engine in this process (Ctrl+C stops early); `rpc` talks to kalango-castd. `rpc record.start`
+//! `record` asks kalango-castd (the service the app starts, or one started by hand) to record, and so asks the person,
+//! like any other program: nothing is captured in this process, and nothing without the person's yes (the app's dialog,
+//! or `kalango-cast approve` on the service's terminal). It waits for that answer, then for the time asked; Ctrl+C stops
+//! early, and withdraws a request the person has not answered yet. `rpc` talks to kalango-castd; `rpc record.start`
 //! held for the person's approval waits for it in this process and asks again by itself (the request's id never has to
 //! be typed).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use cast_core::{tr, trf, EncoderKind, Source, VideoCodec};
-use cast_engine::recorder::{AudioChoice, FailNotify, RecordOptions, Recorder, Starting};
-use cast_engine::Status;
+use cast_engine::recorder::AudioChoice;
+use cast_engine::rpc::{BUSY, CONSENT_REQUIRED, TOO_MANY};
 use cast_mux::inspect::Inspection;
-use cast_mux::Summary;
+use serde_json::{json, Value};
 
 /// Writes a line on stderr and ignores a failure: a terminal that closed under us (EIO) or a closed pipe is not a panic.
 macro_rules! say {
@@ -43,83 +46,41 @@ macro_rules! put {
     }};
 }
 
-/// A recording that started, as `record` drives it: published (the person's from now on) or undone (a start
-/// interrupted meanwhile); then stopped (the file is finished), or undone too when a signal came before its first frame.
-trait Recording: Sized {
-    fn publish(&self);
-    fn cancel(self);
-    fn status(&self) -> Status;
-    fn stop(self) -> Result<(Summary, Status), String>;
-}
-
-impl Recording for Recorder {
-    fn publish(&self) {
-        Recorder::publish(self)
-    }
-    fn cancel(self) {
-        Recorder::cancel(self)
-    }
-    fn status(&self) -> Status {
-        Recorder::status(self)
-    }
-    fn stop(self) -> Result<(Summary, Status), String> {
-        Recorder::stop(self)
-    }
-}
-
-/// A search for the first monitor (its connector), to run on a thread of its own: a compositor may never answer.
-type Search = Box<dyn FnOnce() -> Result<String, String> + Send>;
-
-/// What `record` asks of the world (the tests stand in for it): the compositor's first monitor, the start of a
-/// recording, and what a finished file holds.
-trait World {
-    type Rec: Recording + Send + 'static;
-    type Starting: Begin<Rec = Self::Rec> + Send + 'static;
-    fn first_monitor(&self, bus: Option<String>) -> Search;
-    /// The quick part of a start, on this thread: the checks and the file opened.
-    fn prepare(&self, o: RecordOptions) -> Result<Self::Starting, String>;
+/// What `record` asks of the recording service (kalango-castd): every capture goes through it, and so through the
+/// person's consent. The tests stand in for it; nothing else does.
+trait Service: Send + Sync + 'static {
+    /// One call: the service's whole answer (its `result` or its `error`), or why the service could not be reached.
+    fn call(&self, method: &str, params: Value) -> Result<Value, String>;
+    /// What a finished file holds (read here: the person's own file).
     fn inspect(&self, path: &Path) -> Option<Inspection>;
 }
 
-/// A start whose file is open; its slow part (the encoder, the compositor, which may never answer) runs on a thread of
-/// its own while the signals are watched.
-trait Begin {
-    type Rec;
-    /// What undoes the start's file (a start abandoned midway: a signal came while the compositor did not answer).
-    fn undoer(&self) -> Box<dyn FnOnce() + Send>;
-    /// `failed` is called when the recording fails later (the disk: full, or a file too large).
-    fn start(self, failed: FailNotify) -> Result<Self::Rec, String>;
-}
+/// The service on its socket.
+struct Socket(PathBuf);
 
-impl Begin for Starting {
-    type Rec = Recorder;
-    fn undoer(&self) -> Box<dyn FnOnce() + Send> {
-        Box::new(Starting::undoer(self))
-    }
-    fn start(self, failed: FailNotify) -> Result<Recorder, String> {
-        Starting::start(self, failed).map_err(|e| e.message)
-    }
-}
-
-/// The real world: the compositor on the session bus (or `--bus`) and the engine.
-struct Engine;
-
-impl World for Engine {
-    type Rec = Recorder;
-    type Starting = Starting;
-    fn first_monitor(&self, bus: Option<String>) -> Search {
-        Box::new(move || {
-            let cast = cast_capture::ScreenCast::connect(bus.as_deref()).map_err(|e| e.to_string())?;
-            let sources = cast.sources().map_err(|e| e.to_string())?;
-            sources.monitors.into_iter().next().map(|m| m.connector).ok_or_else(|| tr("No monitor to record").to_string())
+impl Service for Socket {
+    fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        cast_engine::rpc::request(&self.0, method, params).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => not_running(&self.0),
+            _ => format!("{}: {e}", self.0.display()),
         })
-    }
-    fn prepare(&self, o: RecordOptions) -> Result<Starting, String> {
-        Recorder::prepare(o).map_err(|e| e.message)
     }
     fn inspect(&self, path: &Path) -> Option<Inspection> {
         cast_mux::inspect::inspect_file(path).ok()
     }
+}
+
+/// What is said when no service answers on `socket`.
+fn not_running(socket: &Path) -> String {
+    trf(
+        "The recording service (kalango-castd) is not running at {socket}: open Kalango Cast, or start kalango-castd. Every recording goes through it, and it asks you first.",
+        &[("socket", socket.display().to_string())],
+    )
+}
+
+/// The service's socket: the one asked for, or the session's.
+fn socket_of(asked: Option<PathBuf>) -> Result<PathBuf, String> {
+    asked.or_else(cast_engine::rpc::default_socket).ok_or_else(|| tr("XDG_RUNTIME_DIR is not set: pass --socket").to_string())
 }
 
 /// Where `record` speaks: its answer (stdout, `--json`) and its lines for the person (stderr). A line that cannot be
@@ -135,10 +96,10 @@ impl Console<'_> {
         let _ = writeln!(self.err, "{}", cast_core::text::humane(&line.to_string()));
     }
 
-    fn answer(&mut self, v: &serde_json::Value) {
+    fn answer(&mut self, v: &Value) {
         // (what it says of a failure in plain words: never "os error N")
         let v = match v {
-            serde_json::Value::Object(o) => serde_json::Value::Object(
+            Value::Object(o) => Value::Object(
                 o.iter()
                     .map(|(k, v)| (k.clone(), v.as_str().filter(|_| k == "error").map_or_else(|| v.clone(), |e| cast_core::text::humane(e).into())))
                     .collect(),
@@ -155,23 +116,21 @@ impl Console<'_> {
         1
     }
 
+    /// A failure said in JSON too (with --json): exit code 1.
+    fn failed_json(&mut self, json: bool, why: &str) -> i32 {
+        if json {
+            self.answer(&json!({"error": why}));
+        }
+        self.failed(why)
+    }
+
     /// A start that was cancelled (a signal before it was the person's): said so, also in JSON; exit code 1.
     fn cancelled(&mut self, json: bool) -> i32 {
         if json {
-            self.answer(&serde_json::json!({"cancelled": true}));
+            self.answer(&json!({"cancelled": true}));
         }
         self.failed(tr("The start was cancelled"))
     }
-}
-
-/// After the start: undone when it was interrupted meanwhile (None), the person's otherwise.
-fn begin<R: Recording>(rec: R, interrupted: bool) -> Option<R> {
-    if interrupted {
-        rec.cancel();
-        return None;
-    }
-    rec.publish();
-    Some(rec)
 }
 
 /// The signals that end a recording: Ctrl+C, SIGTERM and SIGHUP (the terminal closing).
@@ -198,11 +157,6 @@ fn hold_signals() -> libc::sigset_t {
     }
 }
 
-/// After the start: undone when one of the held signals came meanwhile, the person's otherwise.
-fn after_start<R: Recording>(rec: R, set: &libc::sigset_t) -> Option<R> {
-    begin(rec, pending(set))
-}
-
 /// Whether one of the signals of `set` (held, not delivered) came already.
 fn pending(set: &libc::sigset_t) -> bool {
     // SAFETY: sigpending fills a local set; sigismember reads it and `set`, both initialized.
@@ -224,28 +178,6 @@ fn take_signal(set: &libc::sigset_t, wait: Duration) -> Option<libc::c_int> {
     (sig > 0).then_some(sig)
 }
 
-/// How the search for the first monitor ended.
-enum Found {
-    Monitor(String),
-    Failed(String),
-    /// One of the held signals came first: nothing was started.
-    Interrupted,
-}
-
-/// Starts `work` on a thread of its own (it holds the signals too: started after them); its answer comes on the channel.
-fn spawn_work<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    rx
-}
-
-/// Starts `search` on a thread of its own.
-fn spawn_search(search: Search) -> mpsc::Receiver<Result<String, String>> {
-    spawn_work(search)
-}
-
 /// How a wait on another thread's work ended.
 enum Waited<T> {
     Done(T),
@@ -256,7 +188,7 @@ enum Waited<T> {
 }
 
 /// Waits for another thread's work while watching the held signals: one of them ends the wait at once, even when the
-/// compositor never answers.
+/// service never answers.
 fn wait_watching<T>(rx: &mpsc::Receiver<T>, set: &libc::sigset_t) -> Waited<T> {
     loop {
         match rx.recv_timeout(Duration::from_millis(20)) {
@@ -270,20 +202,21 @@ fn wait_watching<T>(rx: &mpsc::Receiver<T>, set: &libc::sigset_t) -> Waited<T> {
     }
 }
 
-/// Waits for the search while watching the held signals.
-fn wait_for_search(rx: &mpsc::Receiver<Result<String, String>>, set: &libc::sigset_t) -> Found {
-    match wait_watching(rx, set) {
-        Waited::Done(Ok(connector)) => Found::Monitor(connector),
-        Waited::Done(Err(e)) => Found::Failed(e),
-        Waited::Gone => Found::Failed(tr("No monitor to record").to_string()),
-        Waited::Interrupted => Found::Interrupted,
-    }
+/// A call to the service on a thread of its own (it holds the signals too: started after them).
+fn call_apart<S: Service>(svc: &Arc<S>, method: &'static str, params: Value) -> mpsc::Receiver<Result<Value, String>> {
+    let (tx, rx) = mpsc::channel();
+    let svc = svc.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(svc.call(method, params));
+    });
+    rx
 }
 
-/// A signal this soon after the start, before its first frame, cancels it: nothing was recorded yet (the old recording
-/// stays, nothing is left beside it). Later, a recording with no frame (a broken stream) is stopped and keeps what it
-/// has, as any stop does.
-const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
+/// One call to the service, the held signals watched meanwhile (a service that does not answer never keeps a Ctrl+C
+/// waiting).
+fn ask<S: Service>(svc: &Arc<S>, set: &libc::sigset_t, method: &'static str, params: Value) -> Waited<Result<Value, String>> {
+    wait_watching(&call_apart(svc, method, params), set)
+}
 
 /// The longest recording `--seconds` asks for (7 days): a larger number (or not a number: inf, NaN) is refused before
 /// anything starts, never a panic in the middle of a recording.
@@ -294,13 +227,16 @@ fn seconds_ok(s: f64) -> bool {
     s.is_finite() && s > 0.0 && s <= MAX_SECONDS
 }
 
-/// How often the recording's wait looks at its failure (a full disk is said within this, not at the end).
+/// How often the recording's wait looks at the signals.
 const TICK: Duration = Duration::from_millis(100);
 
-/// Whether a signal that came `at` after the start, with `frames` recorded, cancels the start.
-fn before_first_frame(frames: u64, at: Duration) -> bool {
-    frames == 0 && at < FIRST_FRAME_WAIT
-}
+/// How often the service is asked how the recording goes: a failure (a full disk), or a stop from the app, is said
+/// within this, not at the end.
+const STATUS_EVERY: Duration = Duration::from_secs(1);
+
+/// How long a start the person had already allowed is given to answer after a signal (the service holds a request it
+/// asks the person about and answers at once: a start that takes longer is the recording's own, under way).
+const START_GRACE: Duration = Duration::from_secs(2);
 
 /// `record`'s command line.
 struct RecordArgs {
@@ -311,9 +247,9 @@ struct RecordArgs {
     codec: VideoCodec,
     fps: u32,
     bitrate: u32,
-    desktop: Option<AudioChoice>,
-    mic: Option<AudioChoice>,
-    bus: Option<String>,
+    desktop: AudioChoice,
+    mic: AudioChoice,
+    socket: Option<PathBuf>,
     json: bool,
     cursor: bool,
     overwrite: bool,
@@ -330,9 +266,9 @@ impl RecordArgs {
             codec: VideoCodec::H264,
             fps: 60,
             bitrate: 0,
-            desktop: Some(AudioChoice::Default),
-            mic: Some(AudioChoice::Default),
-            bus: None,
+            desktop: AudioChoice::Default,
+            mic: AudioChoice::Default,
+            socket: None,
             json: false,
             cursor: true,
             overwrite: false,
@@ -357,18 +293,39 @@ impl RecordArgs {
                 }
                 "--fps" => a.fps = val()?.parse().ok()?,
                 "--bitrate" => a.bitrate = val()?.parse().ok()?,
-                "--no-desktop" => a.desktop = Some(AudioChoice::Off),
-                "--no-mic" => a.mic = Some(AudioChoice::Off),
-                "--desktop-sink" => a.desktop = Some(AudioChoice::Named(val()?)),
-                "--mic-source" => a.mic = Some(AudioChoice::Named(val()?)),
+                "--no-desktop" => a.desktop = AudioChoice::Off,
+                "--no-mic" => a.mic = AudioChoice::Off,
+                "--desktop-sink" => a.desktop = AudioChoice::Named(val()?),
+                "--mic-source" => a.mic = AudioChoice::Named(val()?),
                 "--no-cursor" => a.cursor = false,
                 "--overwrite" => a.overwrite = true,
-                "--bus" => a.bus = Some(val()?),
+                "--socket" => a.socket = Some(PathBuf::from(val()?)),
                 "--json" => a.json = true,
                 _ => return None,
             }
         }
         Some(a)
+    }
+
+    /// What `record.start` is asked: the same recording, each choice said (what the person approves is what runs).
+    fn start_params(&self, source: &Source, path: &Path) -> Value {
+        let sound = |c: &AudioChoice| match c {
+            AudioChoice::Default => json!(true),
+            AudioChoice::Off => json!(false),
+            AudioChoice::Named(n) => json!(n),
+        };
+        json!({
+            "source": source,
+            "path": path,
+            "overwrite": self.overwrite,
+            "encoder": self.encoder.map(|e| e.name()),
+            "codec": self.codec,
+            "fps": self.fps,
+            "bitrate_kbps": self.bitrate,
+            "cursor": self.cursor,
+            "desktop_audio": sound(&self.desktop),
+            "mic": sound(&self.mic),
+        })
     }
 }
 
@@ -436,215 +393,6 @@ fn parse_area(s: &str) -> Option<Source> {
     let (xy, wh) = rect.split_once(',').and_then(|(x, rest)| rest.split_once(',').map(|(y, wh)| ((x, y), wh)))?;
     let (w, h) = wh.split_once('x')?;
     Some(Source::Area { connector: connector.into(), x: xy.0.parse().ok()?, y: xy.1.parse().ok()?, width: w.parse().ok()?, height: h.parse().ok()? })
-}
-
-/// `kalango-cast record`: its exit code (0 recorded; 1 failed, or cancelled before anything was recorded; 2 a wrong
-/// command line).
-fn record<W: World>(args: &[String], world: &W, con: &mut Console) -> i32 {
-    // Ctrl+C, SIGTERM and SIGHUP (the terminal closing) end the recording cleanly (the file is finished, not cut). Held
-    // from the very start, before any thread exists (zbus starts its own on the first look at the sources): a thread
-    // that did not hold them would take one and the process would die with the file unfinished.
-    let set = hold_signals();
-    let Some(a) = RecordArgs::parse(args) else {
-        con.say(usage_line());
-        return 2;
-    };
-    if !seconds_ok(a.seconds) {
-        con.say(format_args!(
-            "kalango-cast: {}",
-            trf("--seconds takes a number of seconds above 0 and up to {max} (7 days)", &[("max", format!("{MAX_SECONDS:.0}"))])
-        ));
-        return 2;
-    }
-    // an area too small to show anything or past any screen: said now (never recorded as the whole monitor)
-    if let Some(Err(e)) = a.source.as_ref().map(|s| s.check_area()) {
-        con.say(format_args!("kalango-cast: {e}"));
-        return 2;
-    }
-    // with no source given, the first monitor: asked on a thread of its own, so a signal ends the wait at once even
-    // when the compositor never answers
-    let search = a.source.is_none().then(|| spawn_search(world.first_monitor(a.bus.clone())));
-    let source = match (a.source, search) {
-        (Some(s), _) => s,
-        (None, Some(rx)) => match wait_for_search(&rx, &set) {
-            Found::Monitor(connector) => Source::Monitor { connector },
-            Found::Failed(e) => return con.failed(e),
-            Found::Interrupted => return con.cancelled(a.json),
-        },
-        (None, None) => return con.failed(tr("No monitor to record")),
-    };
-    // a signal that came meanwhile (as the search answered): nothing is started
-    if pending(&set) {
-        return con.cancelled(a.json);
-    }
-    let out = a.out.unwrap_or_else(|| PathBuf::from(format!("kalango-cast-{}.mp4", std::process::id())));
-    let out = if out.is_absolute() { out } else { std::env::current_dir().unwrap_or_default().join(out) };
-    let mut o = RecordOptions::new(source, out.clone());
-    o.overwrite = a.overwrite;
-    o.encoder = a.encoder;
-    o.codec = a.codec;
-    o.fps = a.fps;
-    o.bitrate_kbps = a.bitrate;
-    o.desktop_audio = a.desktop;
-    o.mic = a.mic;
-    o.dbus_address = a.bus;
-    o.cursor = a.cursor;
-    // the person named the window here, on their own command line: it is held to the app that has it when it starts
-    o.window_named_here = true;
-    o.normalize();
-
-    // a recording that fails (the disk is full, the file too large) says so at once: the wait below looks every tick
-    let failure: Arc<Mutex<Option<String>>> = Arc::default();
-    let notify: FailNotify = {
-        let failure = failure.clone();
-        Arc::new(move |e| {
-            failure.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
-        })
-    };
-    // the file is opened here; the slow rest of the start (the encoder, the compositor, which may never answer) runs on
-    // a thread of its own while the signals are watched: one cancels the start at once, its file undone
-    let starting = match world.prepare(o) {
-        Ok(s) => s,
-        Err(e) => return con.failed(e),
-    };
-    let undo = starting.undoer();
-    let started = spawn_work(move || starting.start(notify));
-    let rec = match wait_watching(&started, &set) {
-        Waited::Done(Ok(r)) => r,
-        Waited::Done(Err(e)) => return con.failed(e),
-        Waited::Gone => return con.failed(tr("The start failed unexpectedly")),
-        Waited::Interrupted => {
-            // the start may have ended just now: undone as one (its capture stopped); otherwise its file goes and the
-            // process leaves the compositor's call behind
-            match started.try_recv() {
-                Ok(Ok(rec)) => rec.cancel(),
-                _ => undo(),
-            }
-            return con.cancelled(a.json);
-        }
-    };
-    // Ctrl+C, SIGTERM or the terminal closing while it was starting (the signals are held meanwhile): the start is
-    // undone, never in the old recording's place; otherwise the person's, and its replacement (if any) may take the old
-    // one's place
-    let Some(rec) = after_start(rec, &set) else {
-        return con.cancelled(a.json);
-    };
-    let s = rec.status();
-    if !a.json {
-        con.say(trf(
-            "Recording {w}×{h} with {encoder} ({device}{zc}) to {path}",
-            &[
-                ("w", s.width.to_string()),
-                ("h", s.height.to_string()),
-                ("encoder", s.encoder.clone()),
-                ("device", s.device.clone()),
-                ("zc", if s.zero_copy { format!(", {}", tr("zero-copy")) } else { String::new() }),
-                ("path", s.path.clone()),
-            ],
-        ));
-    }
-    let start = Instant::now();
-    let mut interrupted = None;
-    let mut failed = None;
-    let mut next_line = Duration::from_secs(1);
-    loop {
-        let left = a.seconds - start.elapsed().as_secs_f64();
-        if left <= 0.0 {
-            break;
-        }
-        if take_signal(&set, Duration::from_secs_f64(left).min(TICK)).is_some() {
-            interrupted = Some(start.elapsed());
-            break;
-        }
-        if let Some(why) = failure.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            failed = Some(why);
-            break;
-        }
-        if !a.json && start.elapsed() >= next_line {
-            next_line += Duration::from_secs(1);
-            let s = rec.status();
-            con.say(trf(
-                "{t} s · {fps} fps · {frames} frames · {dropped} dropped · encode {enc} ms · latency {lat} ms · {kbps} kbit/s · CPU {cpu} %",
-                &[
-                    ("t", format!("{:.0}", s.duration_s)),
-                    ("fps", format!("{:.1}", s.fps)),
-                    ("frames", s.frames.to_string()),
-                    ("dropped", s.dropped.to_string()),
-                    ("enc", format!("{:.2}", s.encode_ms_avg)),
-                    ("lat", format!("{:.1}", s.latency_ms_avg)),
-                    ("kbps", format!("{:.0}", s.bitrate_kbps)),
-                    ("cpu", format!("{:.1}", s.cpu_percent)),
-                ],
-            ));
-        }
-    }
-    // the recording failed (the disk is full, the file too large): it ends now, not when the time is up; the stop keeps
-    // what was recorded and says where (a file left unfinished is finished by the recovery)
-    if let Some(why) = failed {
-        let said = match rec.stop() {
-            Ok(_) => why,
-            Err(e) => e,
-        };
-        if a.json {
-            con.answer(&serde_json::json!({"error": said, "path": out}));
-        }
-        return con.failed(said);
-    }
-    // a signal right after the start, before its first frame: a start cancelled like one under way (exit code 1, the old
-    // recording intact, nothing left beside it), not a recording with nothing in it
-    if interrupted.is_some_and(|at| before_first_frame(rec.status().frames, at)) {
-        rec.cancel();
-        return con.cancelled(a.json);
-    }
-    let (summary, status) = match rec.stop() {
-        Ok(x) => x,
-        Err(e) => return con.failed(e),
-    };
-    let inspection = world.inspect(&out);
-    if a.json {
-        let audio: Vec<_> = inspection
-            .iter()
-            .flat_map(|i| i.audio())
-            .map(|a| serde_json::json!({"name": a.name, "packets": a.samples, "start_s": a.start_s(), "duration_s": a.duration_s()}))
-            .collect();
-        let video = inspection
-            .as_ref()
-            .and_then(|i| i.video())
-            .map(|v| serde_json::json!({"frames": v.samples, "keyframes": v.sync_samples, "start_s": v.start_s(), "duration_s": v.duration_s()}));
-        con.answer(&serde_json::json!({
-            "path": out,
-            "duration_s": summary.duration_ns as f64 / 1e9,
-            "bytes": summary.bytes,
-            "fragments": summary.fragments,
-            "video": video,
-            "audio": audio,
-            "status": status,
-        }));
-        return 0;
-    }
-    con.say(trf(
-        "Done: {path} · {dur} s · {frames} frames · {dropped} dropped · {mb} MB · {frags} fragments · encode {enc} ms (max {encmax}) · latency {lat} ms (max {latmax}) · CPU {cpu} % · RSS {rss} MB",
-        &[
-            ("path", out.display().to_string()),
-            ("dur", format!("{:.2}", summary.duration_ns as f64 / 1e9)),
-            ("frames", summary.video_frames.to_string()),
-            ("dropped", status.dropped.to_string()),
-            ("mb", format!("{:.1}", summary.bytes as f64 / 1e6)),
-            ("frags", summary.fragments.to_string()),
-            ("enc", format!("{:.2}", status.encode_ms_avg)),
-            ("encmax", format!("{:.2}", status.encode_ms_max)),
-            ("lat", format!("{:.1}", status.latency_ms_avg)),
-            ("latmax", format!("{:.1}", status.latency_ms_max)),
-            ("cpu", format!("{:.1}", status.cpu_percent)),
-            ("rss", format!("{:.0}", status.rss_mb)),
-        ],
-    ));
-    if let Some(i) = inspection {
-        for a in i.audio() {
-            con.say(format_args!("  {} · {} × 20 ms · {:.2}–{:.2} s", a.name, a.samples, a.start_s(), a.end_s()));
-        }
-    }
-    0
 }
 
 /// How often a held `record.start` is asked again while the person decides.
@@ -719,7 +467,8 @@ fn main() {
     }
     match cmd.as_str() {
         "record" => {
-            let code = record(rest, &Engine, &mut Console { out: &mut std::io::stdout(), err: &mut std::io::stderr() });
+            let service = |asked| socket_of(asked).map(|s| Arc::new(Socket(s)));
+            let code = record(rest, service, &mut Console { out: &mut std::io::stdout(), err: &mut std::io::stderr() });
             std::process::exit(code)
         }
         "sources" => {
@@ -799,11 +548,313 @@ fn main() {
     }
 }
 
+/// The longest the service's answer to a stop is waited for: it answers within its own wait (a file still being
+/// finished is said so), so this only guards against a service that is stuck; the recording is finished and kept by the
+/// service whatever happens here.
+const STOP_WAIT: Duration = Duration::from_secs(60);
+
+/// A call waited for up to `wait`: a stuck service never keeps this process waiting for good.
+fn bounded<S: Service>(svc: &Arc<S>, method: &'static str, params: Value, wait: Duration) -> Result<Value, String> {
+    call_apart(svc, method, params).recv_timeout(wait).map_err(|_| tr("The recording service did not answer in time").to_string())?
+}
+
+/// What is said of a start the service refused: the person's answer in its own words (denied, expired, replaced,
+/// withdrawn), or the service's reason.
+fn refusal(reply: &Value) -> String {
+    not_allowed(reply).map(str::to_string).unwrap_or_else(|| reply["error"]["message"].as_str().unwrap_or("error").to_string())
+}
+
+/// How asking the service to start ended.
+enum Started {
+    /// Recording: the service's status at the start.
+    Recording(Value),
+    /// It started as a signal came: stopped at once (the stop's answer).
+    Stopped(Value),
+    /// Not started: why (the person's answer, or the service's reason).
+    Refused(String),
+    /// A signal came before anything was recorded: the request withdrawn, or the start under way undone.
+    Cancelled,
+}
+
+/// Asks the service to start, and so the person: a request held for their answer is asked about again every
+/// [`ASK_AGAIN`] with its id (kept in memory and sent on the socket only, never on a command line) until they answer or
+/// it ends; one refused because another request waits is asked again too. A signal withdraws a request still waiting
+/// (the dialog goes away) and undoes a start under way.
+fn start<S: Service>(svc: &Arc<S>, set: &libc::sigset_t, mut params: Value, con: &mut Console) -> Started {
+    let mut until = Instant::now() + LONGEST_WAIT;
+    let mut said_busy = false;
+    let mut held: Option<String> = None;
+    loop {
+        let asked = call_apart(svc, "record.start", params.clone());
+        let reply = match wait_watching(&asked, set) {
+            Waited::Done(Ok(v)) => v,
+            Waited::Done(Err(e)) => return Started::Refused(e),
+            Waited::Gone => return Started::Refused(tr("The start failed unexpectedly").into()),
+            Waited::Interrupted => return withdraw(svc, &asked, held.as_deref()),
+        };
+        if reply.get("error").is_none() {
+            return Started::Recording(reply["result"].clone());
+        }
+        let id = reply["error"]["data"]["request_id"].as_str();
+        match reply["error"]["code"].as_i64() {
+            Some(BUSY | TOO_MANY) if !said_busy => {
+                con.say(tr("Another recording request is waiting for the person: asking again in a moment…"));
+                said_busy = true;
+            }
+            Some(BUSY | TOO_MANY) => {}
+            Some(CONSENT_REQUIRED) if held.is_none() && id.is_some() => {
+                // as long as the service says the request lives
+                let left = reply["error"]["data"]["ttl_s"].as_u64().map(Duration::from_secs).map_or(LONGEST_WAIT, |t| t.min(LONGEST_WAIT));
+                con.say(trf(
+                    "Waiting up to {n} s for the person's approval (in Kalango Cast, or with kalango-cast approve CODE on the terminal of kalango-castd)…",
+                    &[("n", left.as_secs().to_string())],
+                ));
+                params["request_id"] = json!(id);
+                held = id.map(str::to_string);
+                until = Instant::now() + left + ASK_AGAIN;
+            }
+            Some(CONSENT_REQUIRED) if held.is_some() => {}
+            _ => return Started::Refused(refusal(&reply)),
+        }
+        // still unanswered when the wait ends: withdrawn (no dialog is left behind), and said expired
+        if Instant::now() >= until {
+            withdraw_held(svc, held.as_deref());
+            return Started::Refused(refusal(&reply));
+        }
+        if take_signal(set, ASK_AGAIN).is_some() {
+            withdraw_held(svc, held.as_deref());
+            return Started::Cancelled;
+        }
+    }
+}
+
+/// Takes back the request held for the person (`id`), if any: its dialog goes away.
+fn withdraw_held<S: Service>(svc: &Arc<S>, id: Option<&str>) {
+    if let Some(id) = id {
+        let _ = bounded(svc, "consent.cancel", json!({"request_id": id}), START_GRACE);
+    }
+}
+
+/// A signal came while a start was asked (`asked`): its answer decides, within [`START_GRACE`]. A recording that
+/// started is stopped at once (it is this one: the answer says so); a request still held is withdrawn. A call with no
+/// answer by then is the start itself under way (a held request is answered at once): the service is told to undo it.
+fn withdraw<S: Service>(svc: &Arc<S>, asked: &mpsc::Receiver<Result<Value, String>>, held: Option<&str>) -> Started {
+    let stopped = match asked.recv_timeout(START_GRACE) {
+        Ok(Ok(v)) if v.get("error").is_none() => bounded(svc, "record.stop", json!({}), STOP_WAIT).ok(),
+        Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        // (a start that ended meanwhile is stopped by the same call, and what it recorded said)
+        Err(mpsc::RecvTimeoutError::Timeout) => bounded(svc, "record.stop", json!({}), STOP_WAIT).ok().filter(|v| v["result"]["path"].is_string()),
+    };
+    withdraw_held(svc, held);
+    stopped.map_or(Started::Cancelled, Started::Stopped)
+}
+
+/// `kalango-cast record`: its exit code (0 recorded; 1 failed, not allowed by the person, or cancelled before anything
+/// was recorded; 2 a wrong command line). The recording is the service's (`service` reaches it, on the socket asked
+/// for): it asks the person first, as it does for any program.
+fn record<S: Service>(args: &[String], service: impl FnOnce(Option<PathBuf>) -> Result<Arc<S>, String>, con: &mut Console) -> i32 {
+    // Ctrl+C, SIGTERM and SIGHUP (the terminal closing) end the recording cleanly (the service finishes the file, or
+    // takes back the question): held from the very start, before any thread exists, and waited for
+    let set = hold_signals();
+    let Some(a) = RecordArgs::parse(args) else {
+        con.say(usage_line());
+        return 2;
+    };
+    if !seconds_ok(a.seconds) {
+        con.say(format_args!(
+            "kalango-cast: {}",
+            trf("--seconds takes a number of seconds above 0 and up to {max} (7 days)", &[("max", format!("{MAX_SECONDS:.0}"))])
+        ));
+        return 2;
+    }
+    // an area too small to show anything or past any screen: said now (never recorded as the whole monitor)
+    if let Some(Err(e)) = a.source.as_ref().map(|s| s.check_area()) {
+        con.say(format_args!("kalango-cast: {e}"));
+        return 2;
+    }
+    let svc = match service(a.socket.clone()) {
+        Ok(s) => s,
+        Err(e) => return con.failed(e),
+    };
+    // with no source given, the service's first monitor (asked while the signals are watched)
+    let source = match &a.source {
+        Some(s) => s.clone(),
+        None => match ask(&svc, &set, "sources.list", json!({})) {
+            Waited::Done(Ok(v)) => match v["result"]["monitors"][0]["connector"].as_str() {
+                Some(connector) => Source::Monitor { connector: connector.into() },
+                None => return con.failed(v["error"]["message"].as_str().unwrap_or(tr("No monitor to record"))),
+            },
+            Waited::Done(Err(e)) => return con.failed(e),
+            Waited::Gone => return con.failed(tr("No monitor to record")),
+            Waited::Interrupted => return con.cancelled(a.json),
+        },
+    };
+    // a signal that came meanwhile: nothing is asked
+    if pending(&set) {
+        return con.cancelled(a.json);
+    }
+    let out = a.out.clone().unwrap_or_else(|| PathBuf::from(format!("kalango-cast-{}.mp4", std::process::id())));
+    let out = if out.is_absolute() { out } else { std::env::current_dir().unwrap_or_default().join(out) };
+    let s = match start(&svc, &set, a.start_params(&source, &out), con) {
+        Started::Recording(s) => s,
+        Started::Stopped(reply) => return finish(con, &svc, &a, &out, Ok(reply)),
+        Started::Refused(why) => return con.failed_json(a.json, &why),
+        Started::Cancelled => return con.cancelled(a.json),
+    };
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let num = |v: &Value| v.as_f64().unwrap_or(0.0);
+    if !a.json {
+        con.say(trf(
+            "Recording {w}×{h} with {encoder} ({device}{zc}) to {path}",
+            &[
+                ("w", num(&s["width"]).to_string()),
+                ("h", num(&s["height"]).to_string()),
+                ("encoder", text(&s["encoder"])),
+                ("device", text(&s["device"])),
+                ("zc", if s["zero_copy"] == true { format!(", {}", tr("zero-copy")) } else { String::new() }),
+                ("path", s["path"].as_str().map_or_else(|| out.display().to_string(), str::to_string)),
+            ],
+        ));
+    }
+    let begun = Instant::now();
+    let mut next_status = STATUS_EVERY;
+    loop {
+        let left = a.seconds - begun.elapsed().as_secs_f64();
+        if left <= 0.0 || take_signal(&set, Duration::from_secs_f64(left).min(TICK)).is_some() {
+            break;
+        }
+        if begun.elapsed() < next_status {
+            continue;
+        }
+        next_status += STATUS_EVERY;
+        let s = match ask(&svc, &set, "record.status", json!({})) {
+            Waited::Done(Ok(v)) if v["result"].is_object() => v["result"].clone(),
+            Waited::Interrupted => break,
+            // a status that did not come: the next one
+            _ => continue,
+        };
+        // it ended under us: it failed (the disk is full, the file too large), or the person stopped it in the app
+        if s["recording"] == false {
+            return ended_elsewhere(con, &svc, &a, &out, &s);
+        }
+        if !a.json {
+            con.say(trf(
+                "{t} s · {fps} fps · {frames} frames · {dropped} dropped · encode {enc} ms · latency {lat} ms · {kbps} kbit/s · CPU {cpu} %",
+                &[
+                    ("t", format!("{:.0}", num(&s["duration_s"]))),
+                    ("fps", format!("{:.1}", num(&s["fps"]))),
+                    ("frames", num(&s["frames"]).to_string()),
+                    ("dropped", num(&s["dropped"]).to_string()),
+                    ("enc", format!("{:.2}", num(&s["encode_ms_avg"]))),
+                    ("lat", format!("{:.1}", num(&s["latency_ms_avg"]))),
+                    ("kbps", format!("{:.0}", num(&s["bitrate_kbps"]))),
+                    ("cpu", format!("{:.1}", num(&s["cpu_percent"]))),
+                ],
+            ));
+        }
+    }
+    let reply = bounded(&svc, "record.stop", json!({}), STOP_WAIT);
+    finish(con, &svc, &a, &out, reply)
+}
+
+/// The recording ended under this process (`s`, the service's status): a failure is said with where what was
+/// recorded was kept (the stop's final word, as the app's), exit code 1; a stop from the app is said, exit code 0.
+fn ended_elsewhere<S: Service>(con: &mut Console, svc: &Arc<S>, a: &RecordArgs, out: &Path, s: &Value) -> i32 {
+    let Some(why) = s["error"].as_str().or(s["last_error"].as_str()) else {
+        if a.json {
+            con.answer(&json!({"path": out, "stopped_elsewhere": true}));
+        }
+        con.say(trf("The recording was stopped elsewhere (in Kalango Cast): {path}", &[("path", out.display().to_string())]));
+        return 0;
+    };
+    let said = match bounded(svc, "record.stop", json!({}), STOP_WAIT) {
+        Ok(v) => v["error"]["message"].as_str().unwrap_or(why).to_string(),
+        Err(_) => why.to_string(),
+    };
+    if a.json {
+        con.answer(&json!({"error": said, "path": out}));
+    }
+    con.failed(said)
+}
+
+/// What the stop's answer (`reply`) says: the summary (and, with --json, what the file holds), a file still being
+/// finished by the service, a start that was undone, or why it failed.
+fn finish<S: Service>(con: &mut Console, svc: &Arc<S>, a: &RecordArgs, out: &Path, reply: Result<Value, String>) -> i32 {
+    let reply = match reply {
+        Ok(v) => v,
+        Err(e) => return con.failed_json(a.json, &e),
+    };
+    if let Some(e) = reply["error"]["message"].as_str() {
+        return con.failed_json(a.json, e);
+    }
+    let r = &reply["result"];
+    if r["cancelled"] == true {
+        return con.cancelled(a.json);
+    }
+    let out = r["path"].as_str().map_or_else(|| out.to_path_buf(), PathBuf::from);
+    if r["finishing"] == true {
+        if a.json {
+            con.answer(&json!({"path": out, "finishing": true, "status": r["status"]}));
+        } else {
+            con.say(trf("Stopped: the service is still finishing {path} on the disk", &[("path", out.display().to_string())]));
+        }
+        return 0;
+    }
+    let num = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let st = &r["status"];
+    let inspection = svc.inspect(&out);
+    if a.json {
+        let audio: Vec<_> = inspection
+            .iter()
+            .flat_map(|i| i.audio())
+            .map(|a| json!({"name": a.name, "packets": a.samples, "start_s": a.start_s(), "duration_s": a.duration_s()}))
+            .collect();
+        let video = inspection
+            .as_ref()
+            .and_then(|i| i.video())
+            .map(|v| json!({"frames": v.samples, "keyframes": v.sync_samples, "start_s": v.start_s(), "duration_s": v.duration_s()}));
+        con.answer(&json!({
+            "path": out,
+            "duration_s": r["duration_s"],
+            "bytes": r["bytes"],
+            "fragments": r["fragments"],
+            "video": video,
+            "audio": audio,
+            "status": st,
+        }));
+        return 0;
+    }
+    con.say(trf(
+        "Done: {path} · {dur} s · {frames} frames · {dropped} dropped · {mb} MB · {frags} fragments · encode {enc} ms (max {encmax}) · latency {lat} ms (max {latmax}) · CPU {cpu} % · RSS {rss} MB",
+        &[
+            ("path", out.display().to_string()),
+            ("dur", format!("{:.2}", num(&r["duration_s"]))),
+            ("frames", num(&r["video_frames"]).to_string()),
+            ("dropped", num(&st["dropped"]).to_string()),
+            ("mb", format!("{:.1}", num(&r["bytes"]) / 1e6)),
+            ("frags", num(&r["fragments"]).to_string()),
+            ("enc", format!("{:.2}", num(&st["encode_ms_avg"]))),
+            ("encmax", format!("{:.2}", num(&st["encode_ms_max"]))),
+            ("lat", format!("{:.1}", num(&st["latency_ms_avg"]))),
+            ("latmax", format!("{:.1}", num(&st["latency_ms_max"]))),
+            ("cpu", format!("{:.1}", num(&st["cpu_percent"]))),
+            ("rss", format!("{:.0}", num(&st["rss_mb"]))),
+        ],
+    ));
+    if let Some(i) = inspection {
+        for a in i.audio() {
+            con.say(format_args!("  {} · {} × 20 ms · {:.2}–{:.2} s", a.name, a.samples, a.start_s(), a.end_s()));
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cast_engine::rpc::{DENIED, EXPIRED, REPLACED, WITHDRAWN};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Mutex, MutexGuard};
 
     /// The signals a recording must end on, written out (not ENDING: a signal left out of it must fail these tests).
     const ALL: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
@@ -852,12 +903,6 @@ mod tests {
         }
     }
 
-    /// Raises `sig` at this very thread (held: it waits; ignored: it is dropped).
-    fn raise(sig: libc::c_int) {
-        // SAFETY: a signal at the calling thread, alive; every caller holds it or has it ignored
-        unsafe { libc::pthread_kill(libc::pthread_self(), sig) };
-    }
-
     /// Whether this thread holds `sig`.
     fn held_here(sig: libc::c_int) -> bool {
         // SAFETY: reads this thread's mask into a local set
@@ -868,126 +913,80 @@ mod tests {
         }
     }
 
-    /// Whether this thread holds every ending signal.
-    fn holds_them() -> bool {
-        ALL.iter().all(|&s| held_here(s))
+    type Answer = Box<dyn Fn(&Fake, &str, &Value) -> Result<Value, String> + Send + Sync>;
+
+    /// A recording service that is not real: it answers as a test says, notes every call, and can raise a signal at the
+    /// thread that runs `record` (as a terminal's Ctrl+C reaches the process) in the middle of a call.
+    struct Fake {
+        calls: Mutex<Vec<(String, Value)>>,
+        answer: Answer,
+        caller: Mutex<Option<libc::pthread_t>>,
     }
 
-    type Log = Arc<Mutex<Vec<&'static str>>>;
-
-    /// A recording that is not real: says what was done to it; a signal can be raised at its thread when it is published.
-    struct FakeRec {
-        log: Log,
-        frames: u64,
-        on_publish: Option<libc::c_int>,
-        /// What its stop says after the recording failed (where what was recorded is).
-        stop_error: Option<String>,
-    }
-
-    impl Recording for FakeRec {
-        fn publish(&self) {
-            self.log.lock().unwrap().push("publish");
-            if let Some(sig) = self.on_publish {
-                raise(sig);
-            }
+    impl Fake {
+        fn new(answer: impl Fn(&Fake, &str, &Value) -> Result<Value, String> + Send + Sync + 'static) -> Arc<Fake> {
+            Arc::new(Fake { calls: Mutex::default(), answer: Box::new(answer), caller: Mutex::default() })
         }
-        fn cancel(self) {
-            self.log.lock().unwrap().push("cancel");
-        }
-        fn status(&self) -> Status {
-            Status { recording: true, frames: self.frames, path: "/x/a.mp4".into(), ..Status::default() }
-        }
-        fn stop(self) -> Result<(Summary, Status), String> {
-            self.log.lock().unwrap().push("stop");
-            match self.stop_error {
-                Some(e) => Err(e),
-                None => Ok((Summary { video_frames: self.frames, ..Summary::default() }, Status::default())),
-            }
-        }
-    }
 
-    /// The search a test gives, with the recording's thread (to raise a signal at it while it waits).
-    type FakeSearch = Box<dyn FnOnce(libc::pthread_t) -> Result<String, String> + Send>;
-
-    /// A world that is not real: no compositor, no engine; signals can be raised during the start or right after it.
-    #[derive(Default)]
-    struct FakeWorld {
-        log: Log,
-        frames: u64,
-        on_start: Option<libc::c_int>,
-        on_publish: Option<libc::c_int>,
-        search: Mutex<Option<FakeSearch>>,
-        /// The recording fails this long after its start (the disk), as the engine tells it: from another thread.
-        fails_after: Option<Duration>,
-        /// The start never ends (the compositor never answers CreateSession).
-        hang: bool,
-    }
-
-    /// A start under way in the fake world: its slow part on the start's thread, as the engine's.
-    struct FakeStarting {
-        log: Log,
-        frames: u64,
-        /// Raised at the recording's thread (as a terminal's signal reaches the process) during the slow part.
-        on_start: Option<libc::c_int>,
-        on_publish: Option<libc::c_int>,
-        fails_after: Option<Duration>,
-        hang: bool,
-        caller: libc::pthread_t,
-    }
-
-    impl Begin for FakeStarting {
-        type Rec = FakeRec;
-        fn undoer(&self) -> Box<dyn FnOnce() + Send> {
-            let log = self.log.clone();
-            Box::new(move || log.lock().unwrap().push("undo"))
+        /// The methods called, in order.
+        fn methods(&self) -> Vec<String> {
+            self.calls.lock().unwrap().iter().map(|(m, _)| m.clone()).collect()
         }
-        fn start(self, failed: FailNotify) -> Result<FakeRec, String> {
-            self.log.lock().unwrap().push("start");
-            if let Some(sig) = self.on_start {
-                // SAFETY: the recording's thread is alive: it waits for this start
-                unsafe { libc::pthread_kill(self.caller, sig) };
-            }
-            if self.hang {
-                // the compositor never answers
-                loop {
-                    std::thread::park();
-                }
-            }
-            if let Some(after) = self.fails_after {
-                std::thread::spawn(move || {
-                    std::thread::sleep(after);
-                    failed("File too large (os error 27)".into());
-                });
-            }
-            let stop_error = self.fails_after.map(|_| "File too large (os error 27): what was recorded is in /x/a.mp4, unfinished".to_string());
-            Ok(FakeRec { log: self.log.clone(), frames: self.frames, on_publish: self.on_publish, stop_error })
+
+        /// The parameters of the `n`th call of `method`.
+        fn params(&self, method: &str, n: usize) -> Value {
+            self.calls.lock().unwrap().iter().filter(|(m, _)| m == method).nth(n).map(|(_, p)| p.clone()).unwrap_or_default()
+        }
+
+        /// How many calls of `method` came.
+        fn count(&self, method: &str) -> usize {
+            self.calls.lock().unwrap().iter().filter(|(m, _)| m == method).count()
+        }
+
+        /// Raises `sig` at the thread that runs `record` (it holds it: it waits there).
+        fn raise(&self, sig: libc::c_int) {
+            let caller = self.caller.lock().unwrap().expect("record runs");
+            // SAFETY: the thread that runs `record` is alive while it waits for this call
+            unsafe { libc::pthread_kill(caller, sig) };
         }
     }
 
-    impl World for FakeWorld {
-        type Rec = FakeRec;
-        type Starting = FakeStarting;
-        fn first_monitor(&self, _bus: Option<String>) -> Search {
-            self.log.lock().unwrap().push("search");
-            // SAFETY: the calling thread's id (the recording's), alive while it waits for the search
-            let caller = unsafe { libc::pthread_self() };
-            let search = self.search.lock().unwrap().take();
-            Box::new(move || search.map_or_else(|| Ok("FAKE-1".to_string()), |f| f(caller)))
-        }
-        fn prepare(&self, _o: RecordOptions) -> Result<FakeStarting, String> {
-            Ok(FakeStarting {
-                log: self.log.clone(),
-                frames: self.frames,
-                on_start: self.on_start,
-                on_publish: self.on_publish,
-                fails_after: self.fails_after,
-                hang: self.hang,
-                // SAFETY: the calling thread's id (the recording's), alive while it waits for the start
-                caller: unsafe { libc::pthread_self() },
-            })
+    impl Service for Fake {
+        fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+            self.calls.lock().unwrap().push((method.to_string(), params.clone()));
+            (self.answer)(self, method, &params)
         }
         fn inspect(&self, _path: &Path) -> Option<Inspection> {
             None
+        }
+    }
+
+    fn ok(v: Value) -> Result<Value, String> {
+        Ok(json!({"result": v}))
+    }
+
+    fn refused(code: i64, message: &str, data: Value) -> Result<Value, String> {
+        Ok(json!({"error": {"code": code, "message": message, "data": data}}))
+    }
+
+    /// The request held for the person, as the service says it.
+    fn held() -> Result<Value, String> {
+        refused(CONSENT_REQUIRED, "consent_required", json!({"request_id": "r1", "ttl_s": 120}))
+    }
+
+    /// What a service that records answers (the start, the status, the stop, the monitors).
+    fn recording(method: &str) -> Result<Value, String> {
+        match method {
+            "sources.list" => ok(json!({"monitors": [{"connector": "FAKE-1"}], "windows": [], "cameras": []})),
+            "record.start" => {
+                ok(json!({"recording": true, "path": "/x/a.mp4", "width": 1280, "height": 720, "encoder": "openh264", "device": "cpu"}))
+            }
+            "record.status" => ok(json!({"recording": true, "path": "/x/a.mp4", "frames": 5, "duration_s": 1.0})),
+            "record.stop" => {
+                ok(json!({"path": "/x/a.mp4", "duration_s": 0.3, "video_frames": 5, "fragments": 1, "bytes": 1000, "status": {"dropped": 0}}))
+            }
+            "consent.cancel" => ok(json!({"cancelled": true})),
+            _ => refused(-32601, "Unknown method", Value::Null),
         }
     }
 
@@ -1022,13 +1021,17 @@ mod tests {
         }
     }
 
-    /// Runs `record` on a thread of its own (the signals it holds are its own), with a watchdog: its exit code.
-    fn run_with(args: &[&str], world: FakeWorld, out: Sink, err: Sink) -> i32 {
+    /// Runs `record` against `svc` on a thread of its own (the signals it holds are its own), with a watchdog: its exit
+    /// code.
+    fn run_with(args: &[&str], svc: &Arc<Fake>, out: Sink, err: Sink) -> i32 {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let svc = svc.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            // SAFETY: the calling thread's own id
+            *svc.caller.lock().unwrap() = Some(unsafe { libc::pthread_self() });
             let (mut out, mut err) = (out, err);
-            let _ = tx.send(record(&args, &world, &mut Console { out: &mut out, err: &mut err }));
+            let _ = tx.send(record(&args, move |_| Ok(svc), &mut Console { out: &mut out, err: &mut err }));
         });
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(code) => code,
@@ -1038,50 +1041,204 @@ mod tests {
     }
 
     /// The same, with what it said on stdout and stderr.
-    fn run(args: &[&str], world: FakeWorld) -> (i32, String, String) {
+    fn run(args: &[&str], svc: &Arc<Fake>) -> (i32, String, String) {
         let (out, err) = (Sink::default(), Sink::default());
-        let code = run_with(args, world, out.clone(), err.clone());
+        let code = run_with(args, svc, out.clone(), err.clone());
         (code, out.text(), err.text())
     }
 
     const CANCELLED_JSON: &str = r#"{"cancelled":true}"#;
 
-    /// A start interrupted while it was under way is undone (never published, so never in the old one's place); one
-    /// that was not is published.
+    /// Every recording is the service's, and so asked of the person (critic r1: `record` ran the engine in this process
+    /// and recorded the screen, the microphone and the sound with no dialog): the start waits while the person decides,
+    /// asking again with the request's id; another request waiting is waited for too; the first monitor is the
+    /// service's; what runs is what was asked.
     #[test]
-    fn an_interrupted_start_is_undone() {
-        let log = Log::default();
-        let rec = || FakeRec { log: log.clone(), frames: 0, on_publish: None, stop_error: None };
-        assert!(begin(rec(), true).is_none());
-        assert_eq!(*log.lock().unwrap(), ["cancel"]);
-        log.lock().unwrap().clear();
-        assert!(begin(rec(), false).is_some());
-        assert_eq!(*log.lock().unwrap(), ["publish"]);
-    }
-
-    /// Each held signal (Ctrl+C, SIGTERM, the terminal closing) that came during the start undoes it; a thread started
-    /// after the signals were held holds them too.
-    #[test]
-    fn a_signal_during_the_start_undoes_it() {
+    fn every_recording_is_asked_of_the_person_through_the_service() {
         let _one = one_at_a_time();
         let _default = Dispositions::fresh();
-        std::thread::spawn(|| {
-            let set = hold_signals();
-            let log = Log::default();
-            for sig in ALL {
-                assert!(held_here(sig), "signal {sig} is held");
-                log.lock().unwrap().clear();
-                raise(sig);
-                assert!(after_start(FakeRec { log: log.clone(), frames: 0, on_publish: None, stop_error: None }, &set).is_none(), "signal {sig}");
-                assert_eq!(*log.lock().unwrap(), ["cancel"]);
-                assert_eq!(take_signal(&set, Duration::ZERO), Some(sig), "it was held, and is taken now");
+        let starts = AtomicUsize::new(0);
+        let svc = Fake::new(move |_, method, _| {
+            if method != "record.start" {
+                return recording(method);
             }
-            log.lock().unwrap().clear();
-            assert!(after_start(FakeRec { log: log.clone(), frames: 0, on_publish: None, stop_error: None }, &set).is_some(), "no signal: published");
-            assert!(std::thread::spawn(holds_them).join().unwrap(), "later threads hold the signals");
-        })
-        .join()
-        .unwrap();
+            match starts.fetch_add(1, Ordering::SeqCst) {
+                0 => refused(BUSY, "busy", Value::Null),
+                1 | 2 => held(),
+                _ => recording(method),
+            }
+        });
+        let (code, _, err) = run(&["--seconds", "0.3", "--out", "/x/a.mp4", "--no-mic", "--desktop-sink", "alto"], &svc);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(svc.methods(), ["sources.list", "record.start", "record.start", "record.start", "record.start", "record.stop"]);
+        assert!(err.contains(tr("Another recording request is waiting for the person: asking again in a moment…")), "{err}");
+        assert!(err.contains("kalango-cast approve"), "the person is waited for: {err}");
+        assert!(err.contains("/x/a.mp4"), "the start's and the end's lines: {err}");
+        let first = svc.params("record.start", 0);
+        assert_eq!(first["source"], json!({"kind": "monitor", "connector": "FAKE-1"}), "the service's first monitor");
+        assert_eq!((&first["path"], &first["mic"], &first["desktop_audio"]), (&json!("/x/a.mp4"), &json!(false), &json!("alto")));
+        assert!(first.get("request_id").is_none());
+        assert_eq!(svc.params("record.start", 2)["request_id"], "r1", "asked again by its id");
+        assert_eq!(svc.params("record.start", 3)["request_id"], "r1");
+    }
+
+    /// Each way the person does not allow it (denied, expired, replaced, withdrawn) is said in its own words: exit code
+    /// 1, in JSON too, nothing recorded (no stop, nothing to stop).
+    #[test]
+    fn each_way_it_is_not_allowed_is_said_and_nothing_is_recorded() {
+        let _one = one_at_a_time();
+        let _default = Dispositions::fresh();
+        for (code, word) in [
+            (DENIED, "Denied: the person did not allow this recording. Nothing was recorded."),
+            (EXPIRED, "Expired: the person did not answer in time. Nothing was recorded."),
+            (REPLACED, "Replaced: another request took this one's place before the person answered. Nothing was recorded."),
+            (WITHDRAWN, "Withdrawn: the request was taken back before the person answered. Nothing was recorded."),
+        ] {
+            for json in [false, true] {
+                let starts = AtomicUsize::new(0);
+                let svc = Fake::new(move |_, method, _| match method {
+                    "record.start" if starts.fetch_add(1, Ordering::SeqCst) == 0 => held(),
+                    "record.start" => refused(code, "ended", json!({"ended": "x"})),
+                    _ => recording(method),
+                });
+                let mut args = vec!["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4"];
+                if json {
+                    args.push("--json");
+                }
+                let (exit, out, err) = run(&args, &svc);
+                assert_eq!(exit, 1, "{code}: {err}");
+                assert!(err.contains(tr(word)), "{code}: {err}");
+                assert_eq!(svc.methods(), ["record.start", "record.start"], "{code}");
+                if json {
+                    let v: Value = serde_json::from_str(out.trim()).unwrap();
+                    assert_eq!(v["error"], tr(word), "{out}");
+                }
+            }
+        }
+    }
+
+    /// A request nobody answers ends when the service says it does: withdrawn (its dialog goes away), said expired.
+    #[test]
+    fn a_request_nobody_answers_expires_and_is_withdrawn() {
+        let _one = one_at_a_time();
+        let _default = Dispositions::fresh();
+        let svc = Fake::new(|_, method, _| match method {
+            "record.start" => refused(CONSENT_REQUIRED, "consent_required", json!({"request_id": "r1", "ttl_s": 0})),
+            _ => recording(method),
+        });
+        let (code, _, err) = run(&["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4"], &svc);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains(tr("Expired: the person did not answer in time. Nothing was recorded.")), "{err}");
+        assert_eq!(svc.methods().last().map(String::as_str), Some("consent.cancel"));
+        assert_eq!(svc.params("consent.cancel", 0)["request_id"], "r1");
+        assert_eq!(svc.count("record.stop"), 0);
+    }
+
+    /// Each signal while the person decides withdraws the request (its dialog goes away) and starts nothing: exit code
+    /// 1, said cancelled.
+    #[test]
+    fn a_signal_while_the_person_decides_withdraws_the_request() {
+        let _one = one_at_a_time();
+        let _default = Dispositions::fresh();
+        for sig in ALL {
+            let starts = AtomicUsize::new(0);
+            let svc = Fake::new(move |fake, method, _| match method {
+                "record.start" => {
+                    if starts.fetch_add(1, Ordering::SeqCst) == 1 {
+                        fake.raise(sig);
+                    }
+                    held()
+                }
+                _ => recording(method),
+            });
+            let (code, out, err) = run(&["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4", "--json"], &svc);
+            assert_eq!(code, 1, "signal {sig}: {err}");
+            assert_eq!(out.trim(), CANCELLED_JSON, "signal {sig}");
+            assert!(err.contains(tr("The start was cancelled")), "{err}");
+            assert_eq!(svc.params("consent.cancel", 0)["request_id"], "r1", "signal {sig}: withdrawn");
+            assert_eq!(svc.count("record.stop"), 0, "signal {sig}: nothing to stop");
+        }
+    }
+
+    /// A start under way that never ends (the compositor never answers) is undone at the first signal, at once.
+    #[test]
+    fn a_signal_undoes_a_start_stuck_on_the_compositor() {
+        let _one = one_at_a_time();
+        let _default = Dispositions::fresh();
+        for sig in ALL {
+            let svc = Fake::new(move |fake, method, _| match method {
+                "record.start" => {
+                    fake.raise(sig);
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                "record.stop" => ok(json!({"cancelled": true})),
+                _ => recording(method),
+            });
+            let began = Instant::now();
+            let (code, out, err) = run(&["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4", "--json"], &svc);
+            assert!(began.elapsed() < Duration::from_secs(6), "at once: {:?}", began.elapsed());
+            assert_eq!(code, 1, "signal {sig}: {err}");
+            assert_eq!(out.trim(), CANCELLED_JSON, "signal {sig}");
+            assert_eq!(svc.methods(), ["record.start", "record.stop"], "signal {sig}: undone");
+        }
+    }
+
+    /// Each signal ends a recording under way at once: the service stops it and finishes the file, exit code 0.
+    #[test]
+    fn each_signal_ends_the_recording() {
+        let _one = one_at_a_time();
+        let _default = Dispositions::fresh();
+        for sig in ALL {
+            for during_the_start in [false, true] {
+                let svc = Fake::new(move |fake, method, _| {
+                    let r = recording(method);
+                    match method {
+                        "record.start" if during_the_start => fake.raise(sig),
+                        "record.status" => fake.raise(sig),
+                        _ => {}
+                    }
+                    r
+                });
+                let (code, _, err) = run(&["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4"], &svc);
+                assert_eq!(code, 0, "signal {sig}: {err}");
+                assert!(err.contains("/x/a.mp4"), "{err}");
+                assert_eq!(svc.count("record.stop"), 1, "signal {sig}, during the start {during_the_start}");
+                assert_eq!(svc.methods().last().map(String::as_str), Some("record.stop"));
+            }
+        }
+    }
+
+    /// A signal that whoever started us ignores (nohup's SIGHUP; the SIGINT of a job a script put in the background) is
+    /// not held: it stays ignored, and the recording goes on to its end.
+    #[test]
+    fn a_signal_the_parent_ignores_stays_ignored() {
+        let _one = one_at_a_time();
+        for ignored in ALL {
+            let _nohup = Dispositions::set(|sig| if sig == ignored { libc::SIG_IGN } else { libc::SIG_DFL });
+            std::thread::spawn(move || {
+                let set = hold_signals();
+                for sig in ALL {
+                    // SAFETY: reads the initialized set
+                    let held = unsafe { libc::sigismember(&set, sig) } == 1;
+                    assert_eq!(held, sig != ignored, "signal {sig} with {ignored} ignored");
+                    assert_eq!(held_here(sig), sig != ignored);
+                }
+            })
+            .join()
+            .unwrap();
+            let svc = Fake::new(move |fake, method, _| {
+                if method == "record.start" {
+                    fake.raise(ignored);
+                }
+                recording(method)
+            });
+            let (code, out, err) = run(&["--monitor", "FAKE-1", "--seconds", "0.3", "--out", "/x/a.mp4", "--json"], &svc);
+            assert_eq!(code, 0, "signal {ignored} ignored: {err}");
+            assert!(out.contains(r#""duration_s""#), "the recording's summary: {out}");
+            assert_eq!(svc.methods(), ["record.start", "record.stop"], "signal {ignored} ignored");
+        }
     }
 
     /// A held SIGTERM is seen as pending; none is not.
@@ -1102,152 +1259,49 @@ mod tests {
         }
     }
 
-    /// A signal that whoever started us ignores (nohup's SIGHUP; the SIGINT of a job a script put in the background) is
-    /// not held: it stays ignored, and a recording that gets it right after the start (no frame yet: held, it would
-    /// cancel it) goes on to its end.
+    /// A recording that fails under way (the disk is full, the file too large) ends at once, not when its time is up:
+    /// the stop's final word says why and where what was recorded is; exit code 1 (and the reason in JSON with --json).
     #[test]
-    fn a_signal_the_parent_ignores_stays_ignored() {
-        let _one = one_at_a_time();
-        for ignored in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
-            let _nohup = Dispositions::set(|sig| if sig == ignored { libc::SIG_IGN } else { libc::SIG_DFL });
-            std::thread::spawn(move || {
-                let set = hold_signals();
-                for sig in ALL {
-                    // SAFETY: reads the initialized set
-                    let held = unsafe { libc::sigismember(&set, sig) } == 1;
-                    assert_eq!(held, sig != ignored, "signal {sig} with {ignored} ignored");
-                }
-            })
-            .join()
-            .unwrap();
-            let world = FakeWorld { on_publish: Some(ignored), ..FakeWorld::default() };
-            let log = world.log.clone();
-            let (code, out, err) = run(&["--monitor", "FAKE-1", "--seconds", "0.3", "--out", "/x/a.mp4", "--json"], world);
-            assert_eq!(code, 0, "signal {ignored} ignored: {err}");
-            assert!(out.contains(r#""duration_s""#), "the recording's summary: {out}");
-            assert_eq!(*log.lock().unwrap(), ["start", "publish", "stop"], "signal {ignored} ignored");
-        }
-    }
-
-    /// Each signal during the start undoes it and says so, in JSON too ({"cancelled": true}): exit code 1.
-    #[test]
-    fn a_start_interrupted_by_each_signal_says_it_was_cancelled() {
+    fn a_recording_that_fails_ends_at_once_and_says_why() {
         let _one = one_at_a_time();
         let _default = Dispositions::fresh();
-        for sig in ALL {
-            let world = FakeWorld { on_start: Some(sig), frames: 5, ..FakeWorld::default() };
-            let log = world.log.clone();
-            let (code, out, err) = run(&["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4", "--json"], world);
-            assert_eq!(code, 1, "signal {sig}: {err}");
-            assert_eq!(out.trim(), CANCELLED_JSON, "signal {sig}");
-            assert!(err.contains(tr("The start was cancelled")), "{err}");
-            // undone as a start (its capture stopped), or, when the signal is taken in the instant the start ends, its
-            // file undone
-            let log = log.lock().unwrap().clone();
-            assert!(log == ["start", "cancel"] || log == ["start", "undo"], "signal {sig}: {log:?}");
-        }
-    }
-
-    /// Each signal ends a recording under way at once: the file is finished (stopped), exit code 0.
-    #[test]
-    fn each_signal_ends_the_recording() {
-        let _one = one_at_a_time();
-        let _default = Dispositions::fresh();
-        for sig in ALL {
-            let world = FakeWorld { on_publish: Some(sig), frames: 5, ..FakeWorld::default() };
-            let log = world.log.clone();
-            let (code, _, err) = run(&["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4"], world);
-            assert_eq!(code, 0, "signal {sig}: {err}");
-            assert!(err.contains("/x/a.mp4"), "the start's and the end's lines: {err}");
-            assert_eq!(*log.lock().unwrap(), ["start", "publish", "stop"], "signal {sig}");
-        }
-    }
-
-    /// A signal right after the start, before its first frame, cancels it as one during the start does: exit code 1,
-    /// said so, undone (nothing recorded is kept: the old recording stays, nothing is left beside it).
-    #[test]
-    fn a_signal_before_the_first_frame_cancels_the_start() {
-        let _one = one_at_a_time();
-        let _default = Dispositions::fresh();
-        let world = FakeWorld { on_publish: Some(libc::SIGINT), frames: 0, ..FakeWorld::default() };
-        let log = world.log.clone();
-        let (code, out, err) = run(&["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4", "--json"], world);
-        assert_eq!(code, 1, "{err}");
-        assert_eq!(out.trim(), CANCELLED_JSON);
-        assert_eq!(*log.lock().unwrap(), ["start", "publish", "cancel"]);
-        assert!(before_first_frame(0, Duration::from_millis(1900)));
-        assert!(!before_first_frame(1, Duration::ZERO), "a frame came: stopped, kept");
-        assert!(!before_first_frame(0, FIRST_FRAME_WAIT), "a broken stream later: stopped, what it has is kept");
-    }
-
-    /// With no source given, the search for the first monitor runs on a thread that holds the signals too, and each
-    /// signal ends it at once, even when the compositor never answers: nothing is started.
-    #[test]
-    fn a_signal_ends_a_search_that_never_answers() {
-        let _one = one_at_a_time();
-        let _default = Dispositions::fresh();
-        for sig in ALL {
-            let world = FakeWorld::default();
-            let log = world.log.clone();
-            *world.search.lock().unwrap() = Some(Box::new(move |caller| {
-                if !holds_them() {
-                    return Err("the search's thread does not hold the signals".into());
-                }
-                // SAFETY: the recording's thread is alive: it waits for this search
-                unsafe { libc::pthread_kill(caller, sig) };
-                // the compositor never answers
-                loop {
-                    std::thread::park();
-                }
-            }));
-            let (code, out, err) = run(&["--seconds", "600", "--out", "/x/a.mp4", "--json"], world);
-            assert_eq!(code, 1, "signal {sig}: {err}");
-            assert_eq!(out.trim(), CANCELLED_JSON, "signal {sig}: {err}");
-            assert_eq!(*log.lock().unwrap(), ["search"], "nothing started");
-        }
-    }
-
-    /// A start stuck on the compositor (CreateSession never answers) ends at the first signal, at once: said cancelled,
-    /// its file undone, nothing waits for the compositor.
-    #[test]
-    fn a_signal_ends_a_start_stuck_on_the_compositor() {
-        let _one = one_at_a_time();
-        let _default = Dispositions::fresh();
-        for sig in ALL {
-            let world = FakeWorld { on_start: Some(sig), hang: true, ..FakeWorld::default() };
-            let log = world.log.clone();
+        for json in [false, true] {
+            let svc = Fake::new(|_, method, _| match method {
+                "record.status" => ok(json!({"recording": false, "error": "File too large (os error 27)"})),
+                "record.stop" => refused(-32000, "File too large (os error 27): what was recorded is in /x/a.mp4, unfinished", Value::Null),
+                _ => recording(method),
+            });
+            let mut args = vec!["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4"];
+            if json {
+                args.push("--json");
+            }
             let began = Instant::now();
-            let (code, out, err) = run(&["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4", "--json"], world);
-            assert!(began.elapsed() < Duration::from_secs(5), "at once: {:?}", began.elapsed());
-            assert_eq!(code, 1, "signal {sig}: {err}");
-            assert_eq!(out.trim(), CANCELLED_JSON, "signal {sig}");
-            assert!(err.contains(tr("The start was cancelled")), "{err}");
-            assert_eq!(*log.lock().unwrap(), ["start", "undo"], "signal {sig}: its file undone");
+            let (code, out, err) = run(&args, &svc);
+            assert!(began.elapsed() < Duration::from_secs(5), "ended at the failure, not at 600 s: {:?}", began.elapsed());
+            assert_eq!(code, 1, "{err}");
+            let plain = cast_core::text::os_error(libc::EFBIG);
+            assert!(err.contains(&plain) && err.contains("/x/a.mp4"), "the reason and where: {err}");
+            assert!(!err.contains("os error"), "in plain words: {err}");
+            if json {
+                let v: Value = serde_json::from_str(out.trim()).unwrap();
+                assert!(v["error"].as_str().is_some_and(|e| e.contains(&plain) && !e.contains("os error")), "{out}");
+            }
         }
     }
 
-    /// A signal that came as the search answered: nothing is started either (no session, no encoder to undo).
+    /// A recording the person stops in the app ends here too, said so: exit code 0, nothing stopped twice.
     #[test]
-    fn a_signal_during_the_search_starts_nothing() {
+    fn a_recording_stopped_in_the_app_ends_here_too() {
         let _one = one_at_a_time();
         let _default = Dispositions::fresh();
-        let world = FakeWorld::default();
-        let log = world.log.clone();
-        *world.search.lock().unwrap() = Some(Box::new(|caller| {
-            // SAFETY: the recording's thread is alive: it waits for this search
-            unsafe { libc::pthread_kill(caller, libc::SIGINT) };
-            Ok("FAKE-1".into())
-        }));
-        let (code, out, err) = run(&["--seconds", "600", "--out", "/x/a.mp4", "--json"], world);
-        assert_eq!(code, 1, "{err}");
-        assert_eq!(out.trim(), CANCELLED_JSON);
-        assert_eq!(*log.lock().unwrap(), ["search"], "nothing started");
-        // and with no signal, the monitor found is recorded
-        let world = FakeWorld { frames: 5, ..FakeWorld::default() };
-        let log = world.log.clone();
-        let (code, _, err) = run(&["--seconds", "0.1", "--out", "/x/a.mp4", "--json"], world);
+        let svc = Fake::new(|_, method, _| match method {
+            "record.status" => ok(json!({"recording": false})),
+            _ => recording(method),
+        });
+        let (code, _, err) = run(&["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4"], &svc);
         assert_eq!(code, 0, "{err}");
-        assert_eq!(*log.lock().unwrap(), ["search", "start", "publish", "stop"]);
+        assert!(err.contains(&trf("The recording was stopped elsewhere (in Kalango Cast): {path}", &[("path", "/x/a.mp4".into())])), "{err}");
+        assert_eq!(svc.count("record.stop"), 0);
     }
 
     /// A terminal that can no longer take what is said (it closed under a job that got no SIGHUP: EIO) does not end the
@@ -1258,78 +1312,75 @@ mod tests {
         let _default = Dispositions::fresh();
         for json in [false, true] {
             let closed = Sink { closed: true, ..Sink::default() };
-            let world = FakeWorld { frames: 5, ..FakeWorld::default() };
-            let log = world.log.clone();
+            let svc = Fake::new(|_, method, _| recording(method));
             let mut args = vec!["--monitor", "FAKE-1", "--seconds", "1.05", "--out", "/x/a.mp4"];
             if json {
                 args.push("--json");
             }
-            let code = run_with(&args, world, closed.clone(), closed.clone());
+            let code = run_with(&args, &svc, closed.clone(), closed.clone());
             assert_eq!(code, 0, "json {json}");
-            assert_eq!(*log.lock().unwrap(), ["start", "publish", "stop"], "json {json}");
+            assert_eq!(svc.methods(), ["record.start", "record.status", "record.stop"], "json {json}");
             // the start's line, a status line at 1 s and the end's line (or the JSON summary) were tried
             assert!(closed.tries.load(Ordering::SeqCst) >= if json { 1 } else { 3 }, "json {json}");
         }
     }
 
-    /// A recording that fails under way (the disk is full, the file too large) ends at once, not when its time is up: the
-    /// stop keeps what was recorded and says where; exit code 1, the reason said (and in JSON with --json).
+    /// With no service there, nothing is recorded and why is said: exit code 1 (there is no other way to record).
     #[test]
-    fn a_recording_that_fails_ends_at_once_and_says_why() {
-        let _one = one_at_a_time();
-        let _default = Dispositions::fresh();
-        for json in [false, true] {
-            let world = FakeWorld { frames: 5, fails_after: Some(Duration::from_millis(300)), ..FakeWorld::default() };
-            let log = world.log.clone();
-            let mut args = vec!["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4"];
-            if json {
-                args.push("--json");
-            }
-            let began = Instant::now();
-            let (code, out, err) = run(&args, world);
-            assert!(began.elapsed() < Duration::from_secs(5), "ended at the failure, not at 600 s: {:?}", began.elapsed());
-            assert_eq!(code, 1, "{err}");
-            let plain = cast_core::text::os_error(libc::EFBIG);
-            assert!(err.contains(&plain) && err.contains("/x/a.mp4"), "the reason and where: {err}");
-            assert!(!err.contains("os error"), "in plain words: {err}");
-            assert_eq!(*log.lock().unwrap(), ["start", "publish", "stop"]);
-            if json {
-                let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-                assert!(v["error"].as_str().is_some_and(|e| e.contains(&plain) && !e.contains("os error")), "{out}");
-            }
-        }
+    fn with_no_service_nothing_is_recorded() {
+        let dir = cast_core::testing::path("kalango-cast-cli-noservice");
+        let _ = std::fs::create_dir_all(&dir);
+        let socket = dir.join("none.sock");
+        let (out, err) = (Sink::default(), Sink::default());
+        let (mut o, mut e, s) = (out.clone(), err.clone(), socket.clone());
+        let args: Vec<String> = ["--monitor", "FAKE-1", "--seconds", "1"].iter().map(|a| a.to_string()).collect();
+        let code =
+            std::thread::spawn(move || record(&args, move |_| Ok(Arc::new(Socket(s))), &mut Console { out: &mut o, err: &mut e })).join().unwrap();
+        assert_eq!(code, 1);
+        assert!(err.text().contains(&not_running(&socket)), "{}", err.text());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A duration out of range (zero, negative, 1e20, inf, NaN) is refused in words before anything starts: exit code 2,
-    /// no start (it used to panic after "Gravando…", with a file left of 0 fragments).
+    /// A duration out of range (zero, negative, 1e20, inf, NaN) is refused in words before anything is asked: exit code 2.
     #[test]
     fn a_duration_out_of_range_is_refused_before_anything_starts() {
         let _one = one_at_a_time();
         let _default = Dispositions::fresh();
         for s in ["1e20", "inf", "NaN", "-3", "0", "604801"] {
-            let world = FakeWorld::default();
-            let log = world.log.clone();
-            let (code, _, err) = run(&["--monitor", "FAKE-1", "--seconds", s, "--out", "/x/a.mp4"], world);
+            let svc = Fake::new(|_, method, _| recording(method));
+            let (code, _, err) = run(&["--monitor", "FAKE-1", "--seconds", s, "--out", "/x/a.mp4"], &svc);
             assert_eq!(code, 2, "{s}: {err}");
             assert!(err.contains("604800"), "the range is said: {err}");
-            assert!(log.lock().unwrap().is_empty(), "{s}: nothing started");
+            assert!(svc.methods().is_empty(), "{s}: nothing asked");
         }
         assert!(seconds_ok(MAX_SECONDS) && seconds_ok(0.5));
     }
 
     /// An area too small to show anything (1×1, 0×0, 15 px wide) or past any screen is refused with its reason before
-    /// anything starts (never recorded as the whole monitor).
+    /// anything is asked (never recorded as the whole monitor).
     #[test]
     fn a_tiny_or_off_screen_area_is_refused_before_anything_starts() {
         let _one = one_at_a_time();
         let _default = Dispositions::fresh();
         for area in ["FAKE-1:0,0,1x1", "FAKE-1:0,0,0x0", "FAKE-1:0,0,15x300", "FAKE-1:70000,0,640x360"] {
-            let world = FakeWorld::default();
-            let log = world.log.clone();
-            let (code, _, err) = run(&["--area", area, "--seconds", "1", "--out", "/x/a.mp4"], world);
+            let svc = Fake::new(|_, method, _| recording(method));
+            let (code, _, err) = run(&["--area", area, "--seconds", "1", "--out", "/x/a.mp4"], &svc);
             assert_eq!(code, 2, "{area}: {err}");
             assert!(err.contains("16×16") || err.contains(tr("The area is not on the screen")), "{area}: the reason is said: {err}");
-            assert!(log.lock().unwrap().is_empty(), "{area}: nothing started");
+            assert!(svc.methods().is_empty(), "{area}: nothing asked");
+        }
+    }
+
+    /// A wrong command line is said (exit code 2) and asks nothing; `--bus` is the service's own, not `record`'s.
+    #[test]
+    fn a_wrong_command_line_starts_nothing() {
+        let _one = one_at_a_time();
+        let _default = Dispositions::fresh();
+        for args in [&["--seconds", "x"][..], &["--monitor"], &["--fps", "x"], &["--codec", "vp9"], &["--what"], &["--bus", "unix:path=/x"]] {
+            let svc = Fake::new(|_, method, _| recording(method));
+            let (code, _, err) = run(args, &svc);
+            assert_eq!(code, 2, "{args:?}: {err}");
+            assert!(svc.methods().is_empty(), "{args:?}");
         }
     }
 
@@ -1393,19 +1444,5 @@ mod tests {
         assert!(wants_help(&v(&["--help"])) && wants_help(&v(&["a.mp4", "-h"])));
         assert!(!wants_help(&v(&["--", "--help"])), "after -- it is a name");
         assert_eq!(operand(&v(&[])), None);
-    }
-
-    /// A wrong command line is said (exit code 2) and starts nothing.
-    #[test]
-    fn a_wrong_command_line_starts_nothing() {
-        let _one = one_at_a_time();
-        let _default = Dispositions::fresh();
-        for args in [&["--seconds", "x"][..], &["--monitor"], &["--fps", "x"], &["--codec", "vp9"], &["--what"]] {
-            let world = FakeWorld::default();
-            let log = world.log.clone();
-            let (code, _, err) = run(args, world);
-            assert_eq!(code, 2, "{args:?}: {err}");
-            assert!(log.lock().unwrap().is_empty(), "{args:?}");
-        }
     }
 }

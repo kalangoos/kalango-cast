@@ -385,6 +385,69 @@ fn the_terminal_flow_never_puts_the_request_id_on_a_command_line() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `kalango-cast record` always asks (critic r1: it ran the engine in its own process and recorded the screen, the
+/// microphone and the computer's sound without any dialog): it goes through the service, which holds it for the person
+/// like any `record.start`; denied, nothing is recorded, no file is made, and the terminal says it was denied. With no
+/// service there, it records nothing either and says why.
+#[test]
+fn the_cli_record_asks_the_person_through_the_service() {
+    let dir = scratch("cli-rec");
+    let out = dir.join("gravacao.mp4");
+    let record = |socket: &Path| {
+        Reaped(
+            ours(&mut Command::new(CLI))
+                .args(["record", "--monitor", "DP-1", "--seconds", "1", "--no-mic", "--no-desktop", "--socket"])
+                .arg(socket)
+                .arg("--out")
+                .arg(&out)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let ended = |cli: &mut Reaped| {
+        let end = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(s) = cli.try_wait().unwrap() {
+                break s;
+            }
+            assert!(Instant::now() < end, "kalango-cast record did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut err = String::new();
+        cli.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        (status, err)
+    };
+    // no service: nothing is recorded, and why is said
+    let mut cli = record(&dir.join("nobody.sock"));
+    let (status, err) = ended(&mut cli);
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains("kalango-castd"), "{err}");
+    assert!(!out.exists(), "nothing recorded without the service");
+    // the service asks the person (its terminal here), and the person denies
+    let (daemon, _) = castd(&dir, None);
+    wait_for_socket(&dir);
+    let mut cli = record(&socket(&dir));
+    let end = Instant::now() + Duration::from_secs(10);
+    let code = loop {
+        if let Some(c) = std::fs::read_to_string(dir.join("castd.log")).ok().as_deref().and_then(code_in) {
+            break c;
+        }
+        assert!(Instant::now() < end, "the service never asked the person");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(cli.try_wait().unwrap().is_none(), "it waits for the person");
+    assert_eq!(call(&dir, "consent.deny", json!({"token": code}))["result"]["denied"], true);
+    let (status, err) = ended(&mut cli);
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains(cast_core::tr("Denied: the person did not allow this recording. Nothing was recorded.")), "{err}");
+    assert!(!out.exists(), "denied: no file");
+    stop(daemon);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The person denies while `kalango-cast rpc record.start` waits (critic r1: the terminal said "it was answered, replaced
 /// or has expired"): the command says it was denied, in its own words, and ends with an error; its answer says so too.
 #[test]

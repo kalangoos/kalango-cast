@@ -118,7 +118,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   shell). O `kalango-cast rpc record.start` faz isso sozinho: espera no próprio processo e pede de novo a cada segundo,
   com o id guardado na memória, até a pessoa responder ou o pedido acabar; o `approve` não mostra o id. Um pedido que
   traz um `request_id` nunca vira um pedido novo (não troca o que outro programa pediu enquanto isso). O
-  `kalango-cast record` na linha de comando é a própria pessoa pedindo e não passa por isso.
+  `kalango-cast record` na linha de comando também passa por isso: não grava no próprio processo, pede ao
+  `kalango-castd` (o do app, ou um iniciado à mão; `--socket` escolhe qual) e espera a resposta da pessoa no mesmo
+  diálogo do app (ou o `approve` no terminal do serviço). Sem o serviço, não grava nada e diz por quê. Ctrl+C enquanto a
+  pessoa decide retira o pedido (o diálogo some); negado, expirado, trocado ou retirado, o terminal diz qual, em
+  palavras, e sai com código 1. Nenhum programa entregue capta tela, microfone ou som sem passar pelo diálogo.
 - **Consentimento pela janela (feito, com autenticação por segredo)**: a `kalango-cast-app` se registra como **quem
   trata o consentimento** (`consent.handler.register`). Enquanto ela está registrada, o código e a descrição do
   pedido (a origem, o som, o microfone, a pasta e o arquivo, escapados pelo motor) vão **só para ela**, como
@@ -666,12 +670,12 @@ as cenas do perfil e o estado (gravando, pausado, há quanto tempo). Não há ap
 ```sh
 cargo build --release
 target/release/kalango-cast sources                         # monitores e janelas
-target/release/kalango-cast record --seconds 30 --out gravacao.mp4
-target/release/kalango-cast record --window 12 --no-mic --out janela.mp4   # --overwrite troca uma gravação anterior
-target/release/kalango-cast record --area DP-1:100,100,1280x720 --codec hevc --out area.mp4
 target/release/kalango-cast caps                            # codificadores desta máquina
 
-target/release/kalango-castd &                              # o serviço
+target/release/kalango-castd &                              # o serviço (o app inicia o seu; sem app, este)
+target/release/kalango-cast record --seconds 30 --out gravacao.mp4   # pede ao serviço: a pessoa aprova no app ou com o approve
+target/release/kalango-cast record --window 12 --no-mic --out janela.mp4   # --overwrite troca uma gravação anterior
+target/release/kalango-cast record --area DP-1:100,100,1280x720 --codec hevc --out area.mp4
 target/release/kalango-cast rpc record.start '{"source":{"kind":"monitor","connector":"DP-1"},"path":"'"$HOME"'/Videos/a.mp4"}'   # consent_required: o código aparece no terminal do kalango-castd, e este comando espera
 target/release/kalango-cast approve CÓDIGO                  # a pessoa aprova (outro terminal); o record.start que espera segue sozinho
 target/release/kalango-cast rpc record.status
