@@ -362,12 +362,13 @@
   "window {name}": "janela {name}",
   "camera {n}": "câmera {n}",
   "media {name}": "mídia {name}",
-  "The scenes have {n} video sources: at most {max} are recorded each in a file of its own, so none is (the sound's ISO files are)": "As cenas têm {n} fontes de vídeo: no máximo {max} são gravadas cada uma num arquivo próprio, então nenhuma é (os arquivos ISO do som são)",
   "a source alone is encoded only by the GPU's encoder (NVENC), which this recording does not use": "uma fonte sozinha só é codificada pelo encoder da placa de vídeo (NVENC), que esta gravação não usa",
   "one per sound and one per video source ({n}), next to the file (replacing the ones of the same name)": "um por som e um por fonte de vídeo ({n}), ao lado do arquivo (substituindo os de mesmo nome)",
   "one per sound and one per video source ({n}), next to the file": "um por som e um por fonte de vídeo ({n}), ao lado do arquivo",
   "Each source in its own file (ISO)": "Cada fonte em arquivo próprio (ISO)",
   "{source} is not recorded alone: {why}": "{source} não é gravada sozinha: {why}",
   "no part of it is shown by every layer that shows it": "nenhuma parte dela aparece em todas as camadas que a mostram",
-  "its layers cut it to different shapes, or to a shape in a part of it another layer shows differently: drawn alone, no one shape hides what each hides": "as camadas a recortam em formas diferentes, ou numa forma sobre uma parte que outra camada mostra de outro jeito: sozinha, nenhuma forma única esconde o que cada uma esconde"
+  "its layers cut it to different shapes, or to a shape in a part of it another layer shows differently: drawn alone, no one shape hides what each hides": "as camadas a recortam em formas diferentes, ou numa forma sobre uma parte que outra camada mostra de outro jeito: sozinha, nenhuma forma única esconde o que cada uma esconde",
+  "The scenes have {n} video sources: at this size, rate and formats at most {max} are recorded each in a file of its own without losing frames of the recording, so none is (the sound's ISO files are)": "As cenas têm {n} fontes de vídeo: com este tamanho, esta taxa de quadros e estes formatos, no máximo {max} são gravadas cada uma num arquivo próprio sem a gravação perder quadros, então nenhuma é (os arquivos ISO do som são)",
+  "At this size, rate and formats the GPU's encoder has no room for a source alone without losing frames of the recording: none is recorded in a file of its own (the sound's ISO files are)": "Com este tamanho, esta taxa de quadros e estes formatos, o codificador da GPU não tem folga para uma fonte sozinha sem a gravação perder quadros: nenhuma é gravada num arquivo próprio (os arquivos ISO do som são)"
 }

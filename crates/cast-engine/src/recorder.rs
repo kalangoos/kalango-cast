@@ -240,9 +240,23 @@ pub const MAX_APP_SOUNDS: usize = 4;
 /// The longest replay buffer, seconds.
 pub const MAX_REPLAY_S: u32 = 600;
 
-/// At most this many sources of a scene are recorded each in a file of its own (video ISO): each is one more encoder
-/// of the recording's size on the GPU, on the compositor's thread (see [`RecordOptions::video_isos`]).
+/// Never more than this many sources of a scene are recorded each in a file of its own (video ISO): each is one more
+/// encoder of the recording's size on the GPU, on the compositor's thread (see [`max_video_iso`]).
 pub const MAX_VIDEO_ISO: usize = 3;
+
+/// The most sources a scene recording at `fps` frames a second on a `canvas`, with `extra` other formats (9:16, 1:1),
+/// records each alone (video ISO) without losing frames of the recording. Measured on an RTX 3090 (NVENC, 1080p60 media
+/// sources, 2026-12-10): the encoders run on the compositor's thread, 3 to 4 ms each a frame at 1080p, and a media file
+/// alone is decoded at the canvas's size. At 60 fps four 1080p encodes a frame kept up (the recording, its 9:16 file and
+/// two sources alone: no frame lost); five did not (two alone with 9:16 and 1:1: 5 % lost), nor three sources alone
+/// (4 to 8 % lost); at 30 fps three alone kept up. So: what four 1080p60 encodes a second come to, at most two alone
+/// above 30 fps and [`MAX_VIDEO_ISO`] at 30 or less.
+pub fn max_video_iso(fps: u32, canvas: (u32, u32), extra: usize) -> usize {
+    const BUDGET: u64 = 4 * 1920 * 1080 * 60;
+    let per = u64::from(canvas.0.max(1)) * u64::from(canvas.1.max(1)) * u64::from(fps.max(1));
+    let encodes = usize::try_from(BUDGET / per).unwrap_or(usize::MAX);
+    encodes.saturating_sub(1 + extra).min(if fps <= 30 { MAX_VIDEO_ISO } else { 2 })
+}
 
 fn default_codec() -> VideoCodec {
     VideoCodec::H264
@@ -322,7 +336,7 @@ impl RecordOptions {
     /// recording (`<name> · ISO tela DP-1.mp4`): every screen, area, window, camera and media file its scenes show, each
     /// once (a picture is no video source), with its name, drawn as its layers let it show ([`IsoSource::of`]). None
     /// without ISO or a scene (one source recorded alone is the recording itself). And why one is not (a source no one
-    /// cut of could hide what each of its layers hides), or none is (more than [`MAX_VIDEO_ISO`]; the sound's ISO files
+    /// cut of could hide what each of its layers hides), or none is (more than [`max_video_iso`]; the sound's ISO files
     /// are still written).
     ///
     /// [`IsoSource::of`]: crate::scene::IsoSource::of
@@ -378,11 +392,16 @@ impl RecordOptions {
                 Err(why) => refused.push(trf("{source} is not recorded alone: {why}", &[("source", unique), ("why", tr(why).into())])),
             }
         }
-        if out.len() > MAX_VIDEO_ISO {
-            let why = trf(
-                "The scenes have {n} video sources: at most {max} are recorded each in a file of its own, so none is (the sound's ISO files are)",
-                &[("n", out.len().to_string()), ("max", MAX_VIDEO_ISO.to_string())],
-            );
+        let max = max_video_iso(self.fps, (scene.width, scene.height), self.extra_formats().len());
+        if out.len() > max {
+            let why = if max == 0 {
+                tr("At this size, rate and formats the GPU's encoder has no room for a source alone without losing frames of the recording: none is recorded in a file of its own (the sound's ISO files are)").to_string()
+            } else {
+                trf(
+                    "The scenes have {n} video sources: at this size, rate and formats at most {max} are recorded each in a file of its own without losing frames of the recording, so none is (the sound's ISO files are)",
+                    &[("n", out.len().to_string()), ("max", max.to_string())],
+                )
+            };
             return (Vec::new(), Some(why));
         }
         (out, (!refused.is_empty()).then(|| refused.join("; ")))
@@ -5453,7 +5472,7 @@ mod tests {
     /// With ISO on, every video source of the scenes a recording may show (a screen, an area, a window, a camera, a
     /// media file; not a picture) is recorded alone in a file of its own, each once whatever the layers and scenes that
     /// show it, named for what it is (each name once, a name a file can have); a window that a layer shows only with the
-    /// focus is shown alone only then too. More than [`MAX_VIDEO_ISO`]: none, and why. Without ISO, or one source
+    /// focus is shown alone only then too. More than [`max_video_iso`]: none, and why. Without ISO, or one source
     /// recorded alone (the recording is it): none.
     #[test]
     fn each_video_source_of_a_scene_is_recorded_alone_once_by_its_name() {
@@ -5469,6 +5488,8 @@ mod tests {
         o.scene = Some(Scene { width: 1920, height: 1080, layers });
         o.collection = vec![other.clone()];
         o.approved_windows = vec![(7, "org.gnome/Calc".into())];
+        // (three alone at 30 frames a second: see max_video_iso)
+        o.fps = 30;
         assert_eq!(o.video_isos(), (Vec::new(), None), "ISO off: none");
         o.iso_audio = true;
         let named = |k: &str, v: &str| trf(k, &[("name", v.to_string())]);
@@ -5494,6 +5515,7 @@ mod tests {
         let (m1, m2) = (media("/m/a/intro.mp4"), media("/m/b/intro.mp4"));
         let mut a = RecordOptions::new(screen.clone(), "/v/aula.mp4".into());
         a.iso_audio = true;
+        a.fps = 30;
         a.scene = Some(Scene { width: 1920, height: 1080, layers: [&area, &m1, &m2].map(|s| Layer::plain(s.clone(), r)).to_vec() });
         let area_name = trf("area {w}×{h} of {name}", &[("w", "800".into()), ("h", "600".into()), ("name", "DP-1".into())]);
         let intro = named("media {name}", "intro");
@@ -5501,15 +5523,37 @@ mod tests {
             a.video_isos(),
             (expect(vec![(alone(&area, false), area_name), (alone(&m1, false), intro.clone()), (alone(&m2, false), format!("{intro} 2"))]), None)
         );
-        // too many: none of them, and why
+        // too many for the size, rate and formats: none of them, and why
+        a.fps = 60;
+        let at_60 = a.video_isos();
+        assert_eq!(
+            at_60.1,
+            Some(trf(
+                "The scenes have {n} video sources: at this size, rate and formats at most {max} are recorded each in a file of its own without losing frames of the recording, so none is (the sound's ISO files are)",
+                &[("n", "3".into()), ("max", "2".into())]
+            ))
+        );
+        assert!(at_60.0.is_empty());
+        a.formats = vec![Format::Landscape, Format::Vertical, Format::Square];
+        a.fps = 30;
+        a.scene.as_mut().unwrap().width = 3840;
+        a.scene.as_mut().unwrap().height = 2160;
+        assert_eq!(
+            a.video_isos(),
+            (Vec::new(), Some(tr("At this size, rate and formats the GPU's encoder has no room for a source alone without losing frames of the recording: none is recorded in a file of its own (the sound's ISO files are)").to_string()))
+        );
+        a.formats = vec![Format::Landscape];
+        a.scene.as_mut().unwrap().width = 1920;
+        a.scene.as_mut().unwrap().height = 1080;
+        a.fps = 60;
         a.collection = vec![other];
         assert_eq!(
             a.video_isos(),
             (
                 Vec::new(),
                 Some(trf(
-                    "The scenes have {n} video sources: at most {max} are recorded each in a file of its own, so none is (the sound's ISO files are)",
-                    &[("n", "5".into()), ("max", MAX_VIDEO_ISO.to_string())]
+                    "The scenes have {n} video sources: at this size, rate and formats at most {max} are recorded each in a file of its own without losing frames of the recording, so none is (the sound's ISO files are)",
+                    &[("n", "5".into()), ("max", "2".into())]
                 ))
             )
         );
@@ -5541,6 +5585,22 @@ mod tests {
         assert_eq!(single.video_isos(), (Vec::new(), None));
     }
 
+    /// How many sources alone a recording takes, as measured (see [`max_video_iso`]): two at 1080p60 (one with 9:16
+    /// and 1:1 too), three at 30 fps, fewer on bigger canvases, none where the recording alone takes what four 1080p60
+    /// encodes do; never more than [`MAX_VIDEO_ISO`].
+    #[test]
+    fn the_sources_alone_are_as_many_as_the_encoders_keep_up_with() {
+        let hd = (1920, 1080);
+        assert_eq!([0, 1, 2].map(|extra| max_video_iso(60, hd, extra)), [2, 2, 1]);
+        assert_eq!([0, 1, 2].map(|extra| max_video_iso(30, hd, extra)), [3, 3, 3]);
+        assert_eq!(max_video_iso(50, hd, 0), 2);
+        assert_eq!((max_video_iso(60, (2560, 1440), 0), max_video_iso(60, (2560, 1440), 1)), (1, 0));
+        assert_eq!((max_video_iso(60, (3840, 2160), 0), max_video_iso(30, (3840, 2160), 0)), (0, 1));
+        assert_eq!((max_video_iso(60, (1280, 720), 2), max_video_iso(24, (1280, 720), 2)), (2, 3));
+        assert_eq!(max_video_iso(240, hd, 0), 0);
+        assert_eq!(max_video_iso(0, (0, 0), 0), MAX_VIDEO_ISO, "never more than the most");
+    }
+
     /// With ISO on, each source alone gets a file of its own next to the recording, opened with the other formats'
     /// before anything starts: its picture only (its sound is in the sound's ISO files), from the recording's first
     /// frame on its clock and ending with it, frame for frame; one whose encoder could not open leaves no file.
@@ -5556,6 +5616,8 @@ mod tests {
         let mut o = RecordOptions::new(screen.clone(), dir.join("a.mp4"));
         o.formats = vec![Format::Landscape, Format::Vertical];
         o.iso_audio = true;
+        // (three alone and a 9:16 file: at 30 frames a second, see max_video_iso)
+        o.fps = 30;
         o.scene = Some(Scene { width: 1920, height: 1080, layers: [&screen, &camera, &other].map(|s| Layer::plain(s.clone(), r)).to_vec() });
         let files = open_format_files(&o, false).unwrap();
         let names: Vec<String> = files.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().to_string()).collect();
