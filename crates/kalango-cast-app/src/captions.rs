@@ -4147,7 +4147,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
         }
         vtt_check.connect_toggled(|c| keep_choice(|p| p.vtt = c.is_active()));
         live_check.connect_toggled(|c| keep_choice(|p| p.live_track = c.is_active()));
-        let restore: Option<Rc<dyn Fn(bool)>> = kept.on.then(|| {
+        let restore: Option<Restore> = kept.on.then(|| {
             let (on, note) = (on.downgrade(), note.downgrade());
             Rc::new(move |alone: bool| {
                 let (Some(on), Some(note)) = (on.upgrade(), note.upgrade()) else { return };
@@ -4162,16 +4162,19 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                         "The captions were on when the app closed. They come on alone only when recordings with the microphone are allowed \"Always for this app\": turn them on to read it again.",
                     ));
                 }
-            }) as Rc<dyn Fn(bool)>
+            }) as Restore
         });
         RESTORE.with(|r| *r.borrow_mut() = restore);
     }
     root
 }
 
+/// What turns the captions on again as the person left them (given whether they may come on alone).
+type Restore = std::rc::Rc<dyn Fn(bool)>;
+
 thread_local! {
     /// What turns the captions on again as the person left them, once the service said what it allows always.
-    static RESTORE: std::cell::RefCell<Option<std::rc::Rc<dyn Fn(bool)>>> = const { std::cell::RefCell::new(None) };
+    static RESTORE: std::cell::RefCell<Option<Restore>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Whether captions left on may come on again alone at the start: only with an «Always» permission for Kalango Cast's

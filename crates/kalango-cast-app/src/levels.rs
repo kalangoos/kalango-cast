@@ -221,8 +221,11 @@ struct Gate {
     /// The window's messages.
     tx: RefCell<Option<async_channel::Sender<crate::model::Msg>>>,
     /// Each page's meters, told when that changes (or the service is back).
-    pages: RefCell<Vec<Rc<dyn Fn(bool)>>>,
+    pages: RefCell<Vec<PageMeters>>,
 }
+
+/// A page's meters: told whether they may read the sounds now.
+type PageMeters = Rc<dyn Fn(bool)>;
 
 thread_local! {
     static GATE: Gate = Gate::default();

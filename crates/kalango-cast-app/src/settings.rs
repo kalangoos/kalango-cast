@@ -795,10 +795,17 @@ mod tests {
             (false, "pt", 0, true, true)
         );
         for level in [Autonomy::Watches, Autonomy::Proposes, Autonomy::Acts] {
-            let mut p = Prefs::default();
-            p.director = DirectorPrefs { on: true, level, marks: false, clips: false, scenes: true, mutes: true };
-            p.captions =
-                CaptionPrefs { on: true, language: "es".into(), translations: vec!["de".into(), "en".into()], vtt: false, live_track: false };
+            let p = Prefs {
+                director: DirectorPrefs { on: true, level, marks: false, clips: false, scenes: true, mutes: true },
+                captions: CaptionPrefs {
+                    on: true,
+                    language: "es".into(),
+                    translations: vec!["de".into(), "en".into()],
+                    vtt: false,
+                    live_track: false,
+                },
+                ..Prefs::default()
+            };
             let back = Prefs::from_json(&serde_json::from_str(&p.to_json().to_string()).unwrap());
             assert_eq!(back, p, "{level:?}");
         }

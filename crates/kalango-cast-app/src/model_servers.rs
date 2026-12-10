@@ -194,7 +194,7 @@ fn socket_of(pid: i32, folder: &Path) -> Option<PathBuf> {
     // the program, or the script its interpreter runs (a wrapper the person's KALANGO_LLAMA_SERVER names)
     let named =
         |a: &&[u8]| Path::new(std::ffi::OsStr::from_bytes(a)).file_name().is_some_and(|n| n.as_bytes().windows(12).any(|w| w == b"llama-server"));
-    if !args.iter().take(2).any(|a| named(a)) {
+    if !args.iter().take(2).any(named) {
         return None;
     }
     let host = args.iter().position(|a| *a == b"--host").and_then(|i| args.get(i + 1))?;
