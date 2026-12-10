@@ -623,6 +623,8 @@
   "On air · {rate} · {time}": "No ar · {rate} · {time}",
   "On screen": "Na tela",
   "On the air with the recording. Ending the recording ends the live.": "No ar com a gravação. Terminar a gravação termina a transmissão.",
+  "Connecting to the destinations. Ending the recording ends the live.": "Conectando aos destinos. Terminar a gravação termina a transmissão.",
+  "Reconnecting to the destinations. Ending the recording ends the live.": "Reconectando aos destinos. Terminar a gravação termina a transmissão.",
   "On, port {port}: only this machine (127.0.0.1).": "Ligado, porta {port}: só esta máquina (127.0.0.1).",
   "On, port {port}: this machine and the local network.": "Ligado, porta {port}: esta máquina e a rede local.",
   "On-screen style": "Estilo na tela",

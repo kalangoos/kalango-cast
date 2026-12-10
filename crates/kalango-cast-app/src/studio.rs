@@ -632,17 +632,16 @@ fn toolbar_fit(w: i32) -> (i32, bool) {
 
 /// The Studio's "Broadcast" block while the live is on, from `live.status`: on the air once a destination is; before
 /// that, or while every one that was on reconnects, it says so (never "On air" with nothing on the air).
+/// The rule is the Streaming page's own ([`crate::broadcast::Air`]): its chip says the same.
 pub(crate) fn live_badge_text(v: &serde_json::Value) -> String {
-    let states: Vec<&str> = v["live"].as_array().map(|a| a.iter().filter_map(|d| d["state"].as_str()).collect()).unwrap_or_default();
-    if states.contains(&"live") {
-        tr("On air").to_string()
-    } else if states.contains(&"reconnecting") {
-        tr("Reconnecting…").to_string()
-    } else if states.contains(&"connecting") {
-        tr("Connecting…").to_string()
-    } else {
-        tr("Off").to_string()
+    use crate::broadcast::Air;
+    match Air::of(v) {
+        Air::OnAir => tr("On air"),
+        Air::Reconnecting => tr("Reconnecting…"),
+        Air::Connecting => tr("Connecting…"),
+        Air::Off => tr("Off"),
     }
+    .to_string()
 }
 
 /// A page in the window: it scrolls both ways where the window is smaller than it, so no page ever widens the window

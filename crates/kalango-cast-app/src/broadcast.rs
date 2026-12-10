@@ -189,6 +189,58 @@ fn call(method: &'static str, timeout: Duration) -> Result<Value, String> {
     crate::client::call(&socket, method, json!({}), timeout).map_err(|e| e.message())
 }
 
+/// How the live stands, from a `live.status` answer: on the air once a destination is; before that, or while every one
+/// that was on the air reconnects, it says so. The page's chip and line and the Studio's block all follow it (never "On
+/// air" with nothing on the air: round of the screens, the page said it while its only destination connected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Air {
+    OnAir,
+    Reconnecting,
+    Connecting,
+    Off,
+}
+
+impl Air {
+    pub fn of(v: &Value) -> Air {
+        let states: Vec<&str> = v["live"].as_array().map(|a| a.iter().filter_map(|d| d["state"].as_str()).collect()).unwrap_or_default();
+        if states.contains(&"live") {
+            Air::OnAir
+        } else if states.contains(&"reconnecting") {
+            Air::Reconnecting
+        } else if states.contains(&"connecting") {
+            Air::Connecting
+        } else {
+            Air::Off
+        }
+    }
+
+    /// The page's chip.
+    fn chip(self) -> &'static str {
+        match self {
+            Air::OnAir => tr("On air"),
+            Air::Reconnecting => tr("Reconnecting…"),
+            Air::Connecting => tr("Connecting…"),
+            Air::Off => tr("Off the air"),
+        }
+    }
+
+    /// The page's line while the live is on (and the window's banner, when it was started from another page).
+    fn note(self) -> Option<&'static str> {
+        match self {
+            Air::OnAir => Some(tr("On the air with the recording. Ending the recording ends the live.")),
+            Air::Reconnecting => Some(tr("Reconnecting to the destinations. Ending the recording ends the live.")),
+            Air::Connecting => Some(tr("Connecting to the destinations. Ending the recording ends the live.")),
+            Air::Off => None,
+        }
+    }
+}
+
+/// Whether the page's line says how the live stands (it follows the live then), not something else (an error, why it
+/// ended) that stays.
+fn is_air_note(text: &str) -> bool {
+    text == tr("Going live…") || [Air::OnAir, Air::Reconnecting, Air::Connecting].iter().any(|a| a.note() == Some(text))
+}
+
 /// Whether a `live.status` answer has a destination still on (connecting, live or reconnecting).
 pub fn is_on(v: &serde_json::Value) -> bool {
     v["live"].as_array().is_some_and(|a| a.iter().any(|d| d["state"].as_str().is_some_and(|s| s != "stopped")))
@@ -834,12 +886,9 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
                 side.rec_text.set_label(tr("The recording keeps its own quality and encoder, whatever the live does."));
             }
             go_label.set_label(if on { tr("End live") } else { tr("Go live") });
-            chip.set_label(if on { tr("On air") } else { tr("Off the air") });
-            if on {
-                chip.add_css_class("live");
-            } else {
-                chip.remove_css_class("live");
-            }
+            // on: connecting until the destinations' states say a destination is on the air ([`Air`], in `show`)
+            chip.set_label(if on { Air::Connecting.chip() } else { Air::Off.chip() });
+            chip.remove_css_class("live");
             add.set_sensitive(!on && rows.borrow().len() < MAX);
             for r in rows.borrow().iter() {
                 for w in [r.on.upcast_ref::<gtk::Widget>(), r.name.upcast_ref(), r.url.upcast_ref(), r.key.upcast_ref()] {
@@ -852,6 +901,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
     // the states, every second while on the air (a recording that ends takes the live with it)
     let show = {
         let (rows, set_live, live_on, side) = (rows.clone(), set_live.clone(), live_on.clone(), side.clone());
+        let (chip, note) = (chip.clone(), note.clone());
         Rc::new(move |v: &Value| {
             // the governor of a live under way: its rungs, the one in use, the live's own encoder
             if let Some(g) = v.get("governor").filter(|g| g.is_object()) {
@@ -883,6 +933,21 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
             for r in rows.iter().filter(|r| r.on.is_active()) {
                 if let Some(s) = sent.next() {
                     r.state.set_label(&status_line(s));
+                }
+            }
+            // the chip and the line say how the live stands, as the Studio's block does: "On air" only once a
+            // destination is on the air (a line that says something else, an error, stays)
+            if live_on.get() {
+                let air = Air::of(v);
+                chip.set_label(if air == Air::Off { Air::Connecting.chip() } else { air.chip() });
+                if air == Air::OnAir {
+                    chip.add_css_class("live");
+                } else {
+                    chip.remove_css_class("live");
+                }
+                let said = air.note().unwrap_or(Air::Connecting.note().unwrap_or(""));
+                if is_air_note(&note.label()) && note.label() != said {
+                    note.set_label(said);
                 }
             }
         })
@@ -988,8 +1053,9 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
                 match rx.recv().await {
                     Ok(Ok(v)) => {
                         set_live(true);
+                        // how it stands (connecting, most likely), until the states say a destination is on the air
+                        note.set_label(tr("Going live…"));
                         show(&v);
-                        note.set_label(tr("On the air with the recording. Ending the recording ends the live."));
                     }
                     Ok(Err(e)) if e == tr("No recording is running") => note.set_label(tr("Start a recording first: the live goes out with it.")),
                     Ok(Err(e)) => note.set_label(&e),
@@ -1160,6 +1226,32 @@ mod tests {
         );
     }
     use super::*;
+
+    /// The page's chip and line say "On air" only once a destination is on the air: its only destination connecting or
+    /// reconnecting is said as it is (as the Studio's block says it); what the line says otherwise (an error) stays.
+    #[test]
+    fn the_page_is_on_air_only_with_a_destination_on_the_air() {
+        let of = |states: &[&str]| Air::of(&json!({"live": states.iter().map(|s| json!({"state": s})).collect::<Vec<_>>()}));
+        let on_air = tr("On the air with the recording. Ending the recording ends the live.");
+        for (states, air, chip) in [
+            (&["connecting"][..], Air::Connecting, tr("Connecting…")),
+            (&["reconnecting"][..], Air::Reconnecting, tr("Reconnecting…")),
+            (&["connecting", "reconnecting"][..], Air::Reconnecting, tr("Reconnecting…")),
+            (&["reconnecting", "live"][..], Air::OnAir, tr("On air")),
+            (&["stopped", "live"][..], Air::OnAir, tr("On air")),
+            (&["stopped"][..], Air::Off, tr("Off the air")),
+            (&[][..], Air::Off, tr("Off the air")),
+        ] {
+            assert_eq!(of(states), air, "{states:?}");
+            assert_eq!(air.chip(), chip, "{states:?}");
+            assert_eq!(air.note() == Some(on_air), air == Air::OnAir, "{states:?}: {:?}", air.note());
+            // the Studio's block follows the same rule
+            let block = crate::studio::live_badge_text(&json!({"live": states.iter().map(|s| json!({"state": s})).collect::<Vec<_>>()}));
+            assert_eq!(block == tr("On air"), air == Air::OnAir, "{states:?}: {block}");
+        }
+        assert!(is_air_note(tr("Going live…")) && is_air_note(on_air) && is_air_note(Air::Connecting.note().unwrap()));
+        assert!(!is_air_note("") && !is_air_note(tr("Start a recording first: the live goes out with it.")), "an error stays");
+    }
 
     #[test]
     fn states_read_like_the_design() {
