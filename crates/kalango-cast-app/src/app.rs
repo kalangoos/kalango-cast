@@ -911,7 +911,11 @@ impl App {
                         // decided again now: the recording may have started, resumed or ended while the dialog was open
                         let decided = crate::obsws::decide(yes, starting, &app.model.borrow());
                         let answer = match decided {
-                            Ok(crate::obsws::AfterYes::Start) => app.obs_answer(crate::obsws::Action::StartRecord),
+                            // answered once the start is decided (the service's approval comes after this yes)
+                            Ok(crate::obsws::AfterYes::Start) => match app.obs_answer(crate::obsws::Action::StartRecord) {
+                                Ok(_) => app.start_outcome().await,
+                                Err(e) => Err(e),
+                            },
                             Ok(crate::obsws::AfterYes::Resume) => {
                                 app.link.resume().map(|_| serde_json::Value::Null).map_err(|e| (code::REQUEST_FAILED, e))
                             }
@@ -1521,6 +1525,21 @@ impl App {
     }
 
     /// An obs-websocket request the studio answers.
+    /// How a start pressed for a program ended: recording, or why not (the person denied the service's approval, it
+    /// failed, or nobody answered in time).
+    async fn start_outcome(self: &Rc<Self>) -> crate::obsws::Answer {
+        let until = Instant::now() + crate::obsws::START_ANSWERED_WITHIN;
+        loop {
+            if let Some(a) = crate::obsws::start_answer(&self.model.borrow()) {
+                return a;
+            }
+            if Instant::now() >= until {
+                return Err((crate::obsws::code::REQUEST_FAILED, tr("The recording's approval was not answered in time.").into()));
+            }
+            glib::timeout_future(Duration::from_millis(100)).await;
+        }
+    }
+
     fn obs_answer(self: &Rc<Self>, action: crate::obsws::Action) -> crate::obsws::Answer {
         use crate::obsws::{code, Action};
         let recording = self.model.borrow().is_recording();

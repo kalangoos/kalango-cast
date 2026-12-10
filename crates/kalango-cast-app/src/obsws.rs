@@ -289,10 +289,15 @@ fn engine_status() -> Option<Value> {
 fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
     let failed = |e: String| (code::REQUEST_FAILED, e);
     let via_studio = |action: Action| -> Answer {
+        // starting (or resuming) waits for the person: the app's question, then the service's approval of the capture
+        let within = if matches!(action, Action::StartRecord | Action::ToggleRecord | Action::ResumeRecord | Action::TogglePause) {
+            START_ANSWERED_WITHIN + Duration::from_secs(20)
+        } else {
+            Duration::from_secs(60)
+        };
         let (tx, rx) = std::sync::mpsc::channel();
-        ask.send_blocking(Ask { action, reply: tx }).map_err(|_| (code::REQUEST_FAILED, "the studio is closed".to_string()))?;
-        // resuming waits for the person's answer in the app
-        rx.recv_timeout(Duration::from_secs(60)).map_err(|_| (code::REQUEST_FAILED, "the studio did not answer".to_string()))?
+        ask.send_blocking(Ask { action, reply: tx }).map_err(|_| (code::REQUEST_FAILED, cast_core::tr("the studio is closed").to_string()))?;
+        rx.recv_timeout(within).map_err(|_| (code::REQUEST_FAILED, cast_core::tr("the studio did not answer").to_string()))?
     };
     match action {
         Action::Version => Ok(json!({
@@ -434,6 +439,27 @@ pub fn decide(yes: bool, starting: bool, now: &crate::model::Model) -> Result<Af
         return Err(if starting { cast_core::tr("The person did not start the recording.") } else { cast_core::tr("The person kept it paused.") });
     }
     Ok(after_yes(starting, now.is_recording(), now.stats.paused))
+}
+
+/// The most a start asked by a program waits for the person (the app's question, then the service's approval, which
+/// itself runs out in 2 min): past it, the program is told it was not answered.
+pub const START_ANSWERED_WITHIN: Duration = Duration::from_secs(280);
+
+/// The answer to a program's start, from the studio as it is after the person said yes (Q01: it was "done" at once, and
+/// stayed so when the person then denied the service's approval): recording, or why not; None while it is still being
+/// decided (starting, the approval open).
+pub fn start_answer(now: &crate::model::Model) -> Option<Answer> {
+    use crate::model::Phase;
+    match &now.phase {
+        Phase::Recording | Phase::Stopping => Some(Ok(Value::Null)),
+        Phase::Starting | Phase::AwaitingConsent => None,
+        Phase::Error(why) => Some(Err((code::REQUEST_FAILED, cast_core::text::humane(why)))),
+        // denied, run out or withdrawn: the studio's word of it
+        Phase::Idle => Some(Err((
+            code::REQUEST_FAILED,
+            now.notice.as_deref().map_or_else(|| cast_core::tr("The recording did not start.").to_string(), cast_core::text::humane),
+        ))),
+    }
 }
 
 /// Whether a program connected by obs-websocket asking for `action` needs the person's yes first: capturing (again)
@@ -591,6 +617,25 @@ fn serve(conn: TcpStream, password: &str, ask: &async_channel::Sender<Ask>, stop
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program's start is answered once it is decided (Q01: "done" at once, and so it stayed when the person denied
+    /// the service's approval next): recording is a success, a denial or a failure an error saying why, and while the
+    /// approval is open there is no answer yet.
+    #[test]
+    fn a_programs_start_is_answered_once_decided() {
+        use crate::model::{Model, Phase};
+        let at = |phase: Phase| Model { phase, ..Model::default() };
+        assert_eq!(start_answer(&at(Phase::Starting)), None);
+        assert_eq!(start_answer(&at(Phase::AwaitingConsent)), None);
+        assert_eq!(start_answer(&at(Phase::Recording)), Some(Ok(Value::Null)));
+        let denied = Model { notice: Some("A captura foi negada.".into()), ..at(Phase::Idle) };
+        assert_eq!(start_answer(&denied), Some(Err((code::REQUEST_FAILED, "A captura foi negada.".into()))));
+        assert_eq!(start_answer(&at(Phase::Idle)), Some(Err((code::REQUEST_FAILED, cast_core::tr("The recording did not start.").into()))));
+        let failed = start_answer(&at(Phase::Error("disco cheio".into())));
+        assert_eq!(failed, Some(Err((code::REQUEST_FAILED, "disco cheio".into()))));
+        // and the program waits for it: longer than the service's approval lasts
+        assert!(START_ANSWERED_WITHIN > Duration::from_secs(120));
+    }
 
     /// The obs-websocket 5 documentation's example: password "supersecretpassword", salt
     /// "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=", challenge "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=".

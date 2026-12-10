@@ -140,8 +140,75 @@ fn date_text(t: SystemTime) -> Option<String> {
 }
 
 thread_local! {
-    /// Where the last file was chosen.
+    /// Where the last file was chosen (read from its file once, then kept here).
     static LAST: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// The file the last folder is kept in (W12: it was kept only while the app ran).
+fn last_path() -> PathBuf {
+    glib::user_config_dir().join("kalango").join("cast").join("ultima-pasta")
+}
+
+/// The folder where the last file was chosen, this run's or (the first time) the one kept on disk; one gone since is
+/// none.
+fn last_folder() -> Option<PathBuf> {
+    if let Some(p) = LAST.with(|l| l.borrow().clone()) {
+        return Some(p);
+    }
+    let kept = crate::kept::read(&last_path(), 4096).and_then(|b| String::from_utf8(b).ok())?;
+    let p = PathBuf::from(kept.trim_end_matches('\n'));
+    (p.is_absolute() && p.is_dir()).then(|| {
+        LAST.with(|l| *l.borrow_mut() = Some(p.clone()));
+        p
+    })
+}
+
+/// Keeps `dir` as the last folder, here and on disk (off the GTK thread; one that cannot be written is only this run's).
+fn keep_last_folder(dir: Option<PathBuf>) {
+    LAST.with(|l| *l.borrow_mut() = dir.clone());
+    let Some(dir) = dir else { return };
+    let _ = std::thread::Builder::new().name("cast-last-folder".into()).spawn(move || {
+        let path = last_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = crate::kept::write(&path, dir.as_os_str().as_encoded_bytes());
+    });
+}
+
+/// The end of a name to save that names its kind ("kalango-cast.kalcast.toml": ".kalcast.toml"): the words after its
+/// last dots that start with a letter and are short (an extension, not a part of the name like "23.21").
+fn kept_suffix(name: &str) -> String {
+    let parts: Vec<&str> = name.split('.').collect();
+    let mut from = parts.len();
+    while from > 1 {
+        let p = parts[from - 1];
+        let ext = !p.is_empty() && p.len() <= 8 && p.chars().all(|c| c.is_ascii_alphanumeric()) && p.starts_with(|c: char| c.is_ascii_alphabetic());
+        if !ext {
+            break;
+        }
+        from -= 1;
+    }
+    if from == parts.len() || parts[..from].concat().is_empty() {
+        return String::new();
+    }
+    parts[from..].iter().map(|p| format!(".{p}")).collect()
+}
+
+/// The name saved as: what was typed, with the end that names its kind when it was left out (W07: "exp-teste" over the
+/// selected "kalango-cast.kalcast" became "exp-teste.toml", a file the import does not take as one of its own); only
+/// its last part typed (".toml"), the whole end in its place.
+fn with_suffix(typed: &str, suffix: &str) -> String {
+    let low = typed.to_lowercase();
+    if suffix.is_empty() || low.ends_with(&suffix.to_lowercase()) {
+        return typed.to_string();
+    }
+    let base = suffix
+        .match_indices('.')
+        .map(|(i, _)| &suffix[i..])
+        .find(|tail| low.ends_with(&tail.to_lowercase()))
+        .map_or(typed, |tail| &typed[..typed.len() - tail.len()]);
+    format!("{base}{suffix}")
 }
 
 struct Chooser {
@@ -161,6 +228,8 @@ struct Chooser {
     /// The file there already, which "Replace" was offered for.
     replacing: RefCell<Option<PathBuf>>,
     done: RefCell<Option<Done>>,
+    /// The end of the name that names its kind, kept whatever is typed before it (saving).
+    suffix: String,
 }
 
 /// What is done with the path chosen.
@@ -219,7 +288,7 @@ impl Chooser {
             Pick::Open => (tr("Choose"), e.is_some()),
             Pick::Folder => (tr("Choose this folder"), true),
             Pick::Save(_) => {
-                let target = self.folder.borrow().join(self.name.text().trim());
+                let target = self.folder.borrow().join(self.save_name());
                 let replace = self.replacing.borrow().as_ref() == Some(&target);
                 (if replace { tr("Replace") } else { tr("Save") }, good_name(self.name.text().trim()))
             }
@@ -246,10 +315,10 @@ impl Chooser {
 
     /// Saves as the name written; over a file that is there, only once the person said so.
     fn save(self: &Rc<Self>) {
-        let name = self.name.text().trim().to_string();
-        if !good_name(&name) {
+        if !good_name(self.name.text().trim()) {
             return;
         }
+        let name = self.save_name();
         let target = self.folder.borrow().join(&name);
         if self.replacing.borrow().as_ref() == Some(&target) {
             return self.finish(target);
@@ -296,9 +365,14 @@ impl Chooser {
         });
     }
 
+    /// The name typed, as it is saved (its kind's end kept).
+    fn save_name(&self) -> String {
+        with_suffix(self.name.text().trim(), &self.suffix)
+    }
+
     fn finish(&self, path: PathBuf) {
         let Some(done) = self.done.borrow_mut().take() else { return };
-        LAST.with(|l| *l.borrow_mut() = if self.pick == Pick::Folder { Some(path.clone()) } else { path.parent().map(Path::to_path_buf) });
+        keep_last_folder(if self.pick == Pick::Folder { Some(path.clone()) } else { path.parent().map(Path::to_path_buf) });
         if let Some(w) = self.window.upgrade() {
             dialogs::close(&w);
         }
@@ -426,13 +500,14 @@ pub fn choose(parent: Option<&gtk::Window>, ask: Ask, done: impl FnOnce(PathBuf)
     foot.append(&act);
     root.append(&foot);
 
-    let start = ask
-        .folder
-        .or_else(|| LAST.with(|l| l.borrow().clone()))
-        .or_else(|| glib::user_special_dir(glib::UserDirectory::Videos))
-        .unwrap_or_else(glib::home_dir);
+    let start = ask.folder.or_else(last_folder).or_else(|| glib::user_special_dir(glib::UserDirectory::Videos)).unwrap_or_else(glib::home_dir);
+    let suffix = match &ask.pick {
+        Pick::Save(n) => kept_suffix(n),
+        _ => String::new(),
+    };
     let c = Rc::new(Chooser {
         window: w.downgrade(),
+        suffix,
         pick: ask.pick,
         kind: ask.kind,
         every: Cell::new(false),
@@ -579,9 +654,9 @@ pub fn choose(parent: Option<&gtk::Window>, ask: Ask, done: impl FnOnce(PathBuf)
     dialogs::show(&w, &root);
     if name.parent().is_some() {
         name.grab_focus();
-        // (the name without its extension is what a person changes)
+        // (the name without the end that names its kind is what a person changes)
         let t = name.text();
-        let stem = Path::new(t.as_str()).file_stem().map_or(0, |s| s.to_string_lossy().chars().count());
+        let stem = t.chars().count() - kept_suffix(t.as_str()).chars().count();
         name.select_region(0, stem as i32);
     } else {
         view.grab_focus();
@@ -616,6 +691,23 @@ listview.files-list > row:selected { background: @k_raised; box-shadow: inset 0 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name to save keeps the end that names its kind whatever is typed before it (W07: "exp-teste" over the selected
+    /// "kalango-cast.kalcast" saved "exp-teste.toml"); the part selected at first is the name without that end.
+    #[test]
+    fn a_saved_name_keeps_its_kinds_end() {
+        assert_eq!(kept_suffix("kalango-cast.kalcast.toml"), ".kalcast.toml");
+        assert_eq!(kept_suffix("Cast 2026-12-09 23.21.12.mp4"), ".mp4", "a time in the name is no extension");
+        assert_eq!(kept_suffix("sem-extensao"), "");
+        assert_eq!(kept_suffix(".toml"), "", "a hidden name is all name");
+        let s = ".kalcast.toml";
+        assert_eq!(with_suffix("exp-teste", s), "exp-teste.kalcast.toml");
+        assert_eq!(with_suffix("exp-teste.toml", s), "exp-teste.kalcast.toml");
+        assert_eq!(with_suffix("exp-teste.kalcast.toml", s), "exp-teste.kalcast.toml");
+        assert_eq!(with_suffix("Exp.KALCAST.TOML", s), "Exp.KALCAST.TOML");
+        assert_eq!(with_suffix("notas.txt", s), "notas.txt.kalcast.toml");
+        assert_eq!(with_suffix("qualquer", ""), "qualquer");
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = cast_core::testing::path(&format!("cast-files-{name}"));
