@@ -1823,7 +1823,7 @@ impl App {
         let profile = self.model.borrow().profile;
         let sources = self.model.borrow().sources.clone();
         let key = self.st.borrow().selected.clone();
-        let (out, filled) = {
+        let (out, filled, changed, on_air) = {
             let mut scenes = self.w.scenes.borrow_mut();
             let before = scenes.collections.get(crate::scenes::profile_key(profile)).cloned();
             let c = scenes.collection(profile, || key.as_ref().map(|k| key_scene_source(k, &sources)));
@@ -1837,14 +1837,19 @@ impl App {
             }
             let out = f(c);
             // written only when it changed (most calls only read it: the Studio's column every second while recording)
-            if before.as_ref() != Some(&*c) {
+            let changed = before.as_ref() != Some(&*c);
+            if changed {
                 self.w.scene_saver.soon();
             }
-            (out, filled)
+            // another scene on the air: the editor goes to it
+            let on_air = (before.as_ref().map(|b| b.selected) != Some(c.selected)).then_some(c.selected);
+            (out, filled, changed, on_air)
         };
-        // the editor shows what changed under it
-        if filled {
-            self.w.scene_editor.refresh();
+        // the editor shows what changed under it, and follows the scene on the air
+        match on_air {
+            Some(i) => self.w.scene_editor.show_scene(i),
+            None if filled || changed => self.w.scene_editor.refresh(),
+            None => {}
         }
         out
     }

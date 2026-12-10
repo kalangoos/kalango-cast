@@ -77,10 +77,15 @@ fn file_key(path: &Path) -> Result<(FileKey, PathBuf), String> {
     Ok(((path.to_path_buf(), meta.len(), changed), out))
 }
 
+/// The file's name in quotes, as an error says it (its folders are long and say nothing of what is wrong).
+fn quoted_name(path: &Path) -> String {
+    format!("“{}”", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()))
+}
+
 /// Whether the picture at `path` can be decoded: its size, read from its header (nothing decoded), is in the engine's
 /// bounds. A file whose header says no size is not a picture this app reads.
 fn check_header(path: &Path) -> Result<(), String> {
-    let file = path.display().to_string();
+    let file = quoted_name(path);
     let Some((_, w, h)) = gtk::gdk_pixbuf::Pixbuf::file_info(path) else {
         return Err(trf("{file} is not a picture this app can read", &[("file", file)]));
     };
@@ -189,7 +194,7 @@ pub fn picture(path: &Path) -> Result<PathBuf, String> {
 /// Decodes the picture at `path` (its header already checked) into the engine's file `out`.
 fn decode(path: &Path, out: &Path) -> Result<PathBuf, String> {
     let tex = gdk::Texture::from_filename(path)
-        .map_err(|e| trf("{file} is not a picture: {why}", &[("file", path.display().to_string()), ("why", e.to_string())]))?;
+        .map_err(|e| trf("{file} is not a picture: {why}", &[("file", quoted_name(path)), ("why", e.to_string())]))?;
     let (w, h) = (tex.width() as u32, tex.height() as u32);
     if w == 0 || h == 0 || w > MAX.0 || h > MAX.1 {
         return Err(trf("A picture can be at most {w} × {h}", &[("w", MAX.0.to_string()), ("h", MAX.1.to_string())]));
@@ -548,7 +553,7 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_millis(200), "only the header read: {:?}", t.elapsed());
         let want = trf(
             "{file} is {pw} × {ph} pixels: a picture can be at most {w} × {h}",
-            &[("file", huge.display().to_string()), ("pw", "12000".into()), ("ph", "9000".into()), ("w", "7680".into()), ("h", "4320".into())],
+            &[("file", "“enorme.png”".to_string()), ("pw", "12000".into()), ("ph", "9000".into()), ("w", "7680".into()), ("h", "4320".into())],
         );
         assert_eq!(e, want);
         assert_eq!(picture(&huge).unwrap_err(), want, "the same, without decoding");
