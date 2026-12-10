@@ -46,6 +46,8 @@ pub struct Counters {
     pub mic_sound_ns: AtomicU64,
     /// Frames in the last full second, and the second it was counted in.
     pub fps_window: Mutex<(u64, u64, f64)>,
+    /// When the last frame came (CLOCK_MONOTONIC ns; 0: none yet).
+    pub last_frame_ns: AtomicU64,
 }
 
 impl Counters {
@@ -57,6 +59,7 @@ impl Counters {
     /// Counts a frame for the per-second frame rate (called on the capture thread).
     pub fn tick_frame(&self, now_ns: u64) {
         self.frames.fetch_add(1, Ordering::Relaxed);
+        self.last_frame_ns.store(now_ns, Ordering::Relaxed);
         {
             let mut w = lock(&self.fps_window);
             let (count, since, fps) = *w;
@@ -72,12 +75,18 @@ impl Counters {
 
     /// Frames per second as of `now_ns` (CLOCK_MONOTONIC), for the status: the last full second's, or, when the second
     /// that is open now has already lasted longer (few frames or none came: a still screen, a pause, a capture that
-    /// stopped giving), what came in it over its length. The window only closes on a frame, so without this a recording
-    /// whose frames stopped kept saying its last rate, and one with a single frame said 0.0 for ever.
+    /// stopped giving), what came in it over its length, and never more than one frame over the time since the last
+    /// one (no frame for 4 s is at most 0.25 a second, whatever came before it). The window only closes on a frame, so
+    /// without this a recording whose frames stopped kept saying its last rate, and one with a single frame said 0.0 for
+    /// ever.
     pub fn fps_now(&self, now_ns: u64) -> f64 {
         let (count, since, fps) = *lock(&self.fps_window);
         match now_ns.checked_sub(since) {
-            Some(open) if since != 0 && open >= 1_000_000_000 => count as f64 * 1e9 / open as f64,
+            Some(open) if since != 0 && open >= 1_000_000_000 => {
+                let average = count as f64 * 1e9 / open as f64;
+                let still = now_ns.saturating_sub(self.last_frame_ns.load(Ordering::Relaxed)).max(1);
+                average.min(1e9 / still as f64)
+            }
             _ => fps,
         }
     }
