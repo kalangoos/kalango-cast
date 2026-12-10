@@ -7623,7 +7623,8 @@ mod tests {
     #[test]
     fn the_end_waits_for_the_answer_on_the_wire() {
         use std::io::Write as _;
-        let dir = scratch("answer-on-the-wire");
+        // (a short name: the socket's path must fit in sun_path under any temporary folder)
+        let dir = scratch("wire");
         let sock = dir.join("kalango").join("cast.sock");
         let stopped = Arc::new(AtomicUsize::new(0));
         let fake = Fake { path: "/x/a.mp4".into(), stopped: stopped.clone(), stop_takes: Duration::from_millis(100), ..Fake::default() };
@@ -10407,16 +10408,21 @@ mod tests {
         changed["request_id"] = json!(id);
         assert_eq!(call_from(&d, &cli, "record.start", changed)["error"]["message"], gone);
         assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(id.clone()), "the held request stays");
-        // another program's request replaces it meanwhile: asking again with the old id is told so and replaces nothing
+        // another program's request replaces it meanwhile: asking again with the old id is told so (replaced, in its own
+        // words and code) and replaces nothing
+        let replaced = Ended::Replaced.error();
+        // (what goes on the wire: the words, and how it ended apart in `data.ended`)
+        let replaced = (replaced.0, replaced.1.split(ENDED_MARK).next().unwrap_or_default().to_string());
         let theirs = call_from(&d, &other, "record.start", start_params(&dir.join("c.mp4")));
         let their_id = theirs["error"]["data"]["request_id"].as_str().unwrap().to_string();
         let r = call_from(&d, &cli, "record.start", again.clone());
-        assert_eq!(r["error"]["message"], gone, "{r}");
+        assert_eq!((r["error"]["code"].as_i64(), r["error"]["message"].as_str()), (Some(replaced.0), Some(replaced.1.as_str())), "{r}");
+        assert_eq!(r["error"]["data"]["ended"], "replaced", "{r}");
         assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(their_id), "the other program's request stays");
         assert_eq!(log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count(), 2, "no third code");
-        // nothing held at all: the same
+        // nothing held at all: how it ended is still said
         *lock(&d.pending) = None;
-        assert_eq!(call_from(&d, &cli, "record.start", again)["error"]["message"], gone);
+        assert_eq!(call_from(&d, &cli, "record.start", again)["error"]["message"], replaced.1.as_str());
         assert!(lock(&d.pending).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
