@@ -708,10 +708,13 @@ estado; só a janela registrada, sob `ask`), `privacy.set` (`on`, `marked`: cobr
 consentimento: `consent.approve` (`token`, e `scope`: `once`,
 `session` ou `always`, como `facts.scopes` diz) e `consent.deny` (`token`), `consent.grants` e `consent.revoke` (`key`),
 `consent.cancel` (quem perguntou retira o pedido) e `consent.handler.register` (para a janela; veja "Privacidade e
-consentimento"). Pausar, marcar, desfazer um marcador, salvar replay e parar uma gravação só valem para o programa que
-a iniciou (ou um processo seguinte do mesmo executável, quando não foi a janela) e para a janela; retomar e começar a
-transmissão, só para a janela (sem janela, ninguém retoma); qualquer outro recebe -32009 ou -32003 (num serviço com
-`consent = "allow"` não há essa restrição).
+consentimento"). Pausar, retomar, marcar, desfazer um marcador, salvar replay e parar uma gravação só valem para o
+programa que a iniciou com a aprovação da pessoa (ou um processo seguinte do mesmo executável, quando não foi a janela)
+e para a janela — pausar e retomar seguem a mesma regra, então quem pausou pode retomar e uma gravação nunca fica presa
+na pausa sem a janela; começar a transmissão, só a janela; qualquer outro recebe -32009 ou -32003 (num serviço com
+`consent = "allow"` não há essa restrição). `record.start` confere a pasta e o arquivo (a pasta existe e dá para
+gravar nela, o arquivo não existe — ou `overwrite`) antes de perguntar à pessoa, e um pedido novo apaga o
+`last_error` da gravação anterior do `record.status`.
 
 ## Peças
 

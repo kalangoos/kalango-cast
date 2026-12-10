@@ -880,17 +880,7 @@ mod tests {
             if !self.0.load(std::sync::atomic::Ordering::SeqCst) {
                 return Vec::new();
             }
-            vec![cast_engine::live::DestStatus {
-                name: "Local".into(),
-                state: "live",
-                error: None,
-                sent_bytes: 0,
-                kbps: 0,
-                dropped: 0,
-                reconnects: 0,
-                live_s: 0.0,
-                warning: None,
-            }]
+            vec![cast_engine::live::DestStatus { name: "Local".into(), state: "live", ..Default::default() }]
         }
     }
 

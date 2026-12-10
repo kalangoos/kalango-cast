@@ -242,8 +242,6 @@
   "The live would use {use} with the sound ({pct} %) · suggested for {pic}: {sug} of picture per destination": "A live usaria {use} com o som ({pct} %) · sugerido para {pic}: {sug} de imagem por destino",
   "The live would use {use} with the sound ({pct} %) · suggested: {sug} of picture per destination": "A live usaria {use} com o som ({pct} %) · sugerido: {sug} de imagem por destino",
   "The live's own encoder could not run, the live carries the recording's video: {why}": "O codificador próprio da transmissão não pôde rodar, a transmissão leva o vídeo da gravação: {why}",
-  "The live would need {use} ({pct} %): more than this connection carries · suggested: {sug} per destination": "A transmissão precisaria de {use} ({pct} %): mais do que esta conexão leva · sugestão: {sug} por destino",
-  "The live would use {use} ({pct} %) · suggested: {sug} per destination": "A transmissão usaria {use} ({pct} %) · sugestão: {sug} por destino",
   "The pairing was not confirmed on the computer.": "O emparelhamento não foi confirmado no computador.",
   "The person just said no: wait a little before asking again.": "A pessoa acabou de dizer não: espere um pouco antes de pedir de novo.",
   "The disk did not answer in time: look at the list of phones when you open Kalango Cast again.": "O disco não respondeu a tempo: confira a lista de celulares ao abrir o Kalango Cast de novo.",
@@ -1409,5 +1407,6 @@
   "track": "faixa",
   "{file} has no such sound track.": "{file} não tem essa faixa de som.",
   "Could not copy the sound {name} of {file}: {why}": "Não foi possível copiar o som {name} de {file}: {why}",
-  "{w}×{h} · {encoder} · picture only, in its own ISO file": "{w}×{h} · {encoder} · só a imagem, no próprio arquivo ISO"
+  "{w}×{h} · {encoder} · picture only, in its own ISO file": "{w}×{h} · {encoder} · só a imagem, no próprio arquivo ISO",
+  "On air · slow network": "No ar · rede lenta"
 }

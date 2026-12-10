@@ -634,7 +634,11 @@ fn toolbar_fit(w: i32) -> (i32, bool) {
 /// that, or while every one that was on reconnects, it says so (never "On air" with nothing on the air).
 pub(crate) fn live_badge_text(v: &serde_json::Value) -> String {
     let states: Vec<&str> = v["live"].as_array().map(|a| a.iter().filter_map(|d| d["state"].as_str()).collect()).unwrap_or_default();
-    if states.contains(&"live") {
+    // a destination on the air over a network slower than the live (it goes out late, or loses frames): said here too
+    let slow = v["live"].as_array().is_some_and(|a| a.iter().any(|d| d["state"] == "live" && d["slow"] == true));
+    if states.contains(&"live") && slow {
+        tr("On air · slow network").to_string()
+    } else if states.contains(&"live") {
         tr("On air").to_string()
     } else if states.contains(&"reconnecting") {
         tr("Reconnecting…").to_string()
@@ -2213,6 +2217,9 @@ mod tests {
         assert_eq!(of(&["reconnecting", "live"]), tr("On air"));
         assert_eq!(of(&["connecting", "reconnecting"]), tr("Reconnecting…"));
         assert_eq!(of(&[]), tr("Off"));
+        // on the air over a network slower than the live: said in the block too
+        let slow = serde_json::json!({"live": [{"state": "live", "slow": true}, {"state": "live", "slow": false}]});
+        assert_eq!(live_badge_text(&slow), tr("On air · slow network"));
     }
 
     /// The narrow window as the design draws it (960 px): scenes as a strip, "Programa | Prévia" tabs with the

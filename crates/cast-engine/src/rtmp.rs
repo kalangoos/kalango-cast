@@ -87,6 +87,17 @@ pub fn tcp_info(sock: &TcpStream) -> Option<TcpInfo> {
     Some(TcpInfo { bytes_acked: u64_at(120), notsent: u32_at(144), rtt_us: u32_at(68), min_rtt_us: u32_at(148), delivery_bytes_s: u64_at(160) })
 }
 
+/// The bytes written into a TCP socket that the other end has not confirmed yet (unsent, and sent but not
+/// acknowledged: Linux `SIOCOUTQ`); None where the system does not say it.
+pub fn send_queue(sock: &TcpStream) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    let mut n: libc::c_int = 0;
+    // SAFETY: SIOCOUTQ (TIOCOUTQ) writes one int into `n`, which lives through the call; the descriptor is the
+    // stream's own, open while it is borrowed.
+    let r = unsafe { libc::ioctl(sock.as_raw_fd(), libc::TIOCOUTQ, &mut n as *mut libc::c_int) };
+    (r == 0 && n >= 0).then_some(n as u64)
+}
+
 /// TLS trusting the system's certificates (loaded once).
 pub fn system_tls() -> Result<Arc<rustls::ClientConfig>, String> {
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
@@ -280,11 +291,75 @@ fn bad(m: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.to_string())
 }
 
+/// Where in the publication the server said no.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// `connect` (the address's app, or an account the server checks there).
+    Connect,
+    /// `releaseStream`, `FCPublish`, `createStream` and `publish`: the stream key.
+    Publish,
+}
+
+/// The server refused the publication itself after the handshake: trying again the same way would not help (a wrong
+/// stream key, an account that may not stream). `sure` when the server said so (an error status, an `_error`
+/// answer); not when it only closed the connection before taking the stream — what the big platforms do with a wrong
+/// key, and what a network dropping just then looks like too: the live tries a few times before taking it for a no.
+#[derive(Clone, Debug)]
+pub struct Refused {
+    pub stage: Stage,
+    pub sure: bool,
+    /// The server's own words, escaped (empty when it said nothing); the destination takes the key out.
+    pub said: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let words = match (self.sure, self.stage) {
+            (false, _) => cast_core::tr("the server closed the connection before taking the stream (a wrong stream key?)"),
+            (true, Stage::Connect) => cast_core::tr("key refused: the server refused the connection (check the address and the stream key)"),
+            (true, Stage::Publish) => cast_core::tr("key refused: the server refused the stream (check the stream key)"),
+        };
+        if self.said.is_empty() {
+            f.write_str(words)
+        } else {
+            write!(f, "{words}: {}", self.said)
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The server's refusal, when that is what `e` is.
+pub fn refusal(e: &io::Error) -> Option<&Refused> {
+    e.get_ref().and_then(|i| i.downcast_ref::<Refused>())
+}
+
+fn refused(stage: Stage, said: String) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, Refused { stage, sure: true, said })
+}
+
+/// The server's `code: description` of an answer's information object (escaped; empty when it has neither).
+fn status_words(v: &[Value]) -> String {
+    let info = v.iter().find_map(|x| if let Value::Object(f) = x { Some(f.clone()) } else { None }).unwrap_or_default();
+    let field = |k: &str| info.iter().find(|(n, _)| n == k).and_then(|(_, v)| if let Value::String(s) = v { Some(s.clone()) } else { None });
+    let said = match (field("code"), field("description")) {
+        (Some(c), Some(d)) if !d.is_empty() => format!("{c}: {d}"),
+        (Some(c), _) => c,
+        (None, Some(d)) => d,
+        (None, None) => String::new(),
+    };
+    // whole (the destination takes the key out, then cuts it): cut first, a key could be left half shown
+    cast_core::text::escape_unsafe(&said)
+}
+
 /// What went wrong with a destination's connection, in plain words: never the TLS library's or the system's English
 /// (a Twitch with a wrong key showed "peer closed connection without sending TLS close_notify: https://docs.rs/…").
 /// Our own messages ([`bad`]) and anything not known here go as they are (the system's errors said plainly).
 pub fn said(e: &io::Error) -> String {
     use io::ErrorKind as K;
+    if let Some(r) = refusal(e) {
+        return r.to_string();
+    }
     let text = e.to_string();
     let tls = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>());
     let words = match (e.kind(), tls) {
@@ -292,9 +367,8 @@ pub fn said(e: &io::Error) -> String {
             cast_core::tr("the server's certificate is not valid (a wrong address, or a clock out of time)")
         }
         (_, Some(_)) => cast_core::tr("the secure connection with the server failed"),
-        (K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe, _) => {
-            cast_core::tr("the server closed the connection (a wrong stream key, or a server that refuses this stream)")
-        }
+        // (a server that closes before taking the stream is a refusal, above: this is a connection that was up)
+        (K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe, _) => cast_core::tr("the connection to the server dropped"),
         (K::ConnectionRefused, _) => cast_core::tr("the server refused the connection (a wrong address or port)"),
         (K::TimedOut | K::WouldBlock, _) => cast_core::tr("the server did not answer in time"),
         (K::HostUnreachable | K::NetworkUnreachable | K::NetworkDown, _) => cast_core::tr("there is no network to the server"),
@@ -379,6 +453,31 @@ impl Publisher {
         };
         let mut p = Publisher { sock, in_chunk: 128, streams: Default::default(), stream_id: 0, out: Vec::new() };
         p.handshake()?;
+        // past the handshake the server speaks RTMP: one that closes the connection before taking the stream is saying
+        // no (the big platforms do that with a wrong key), unless the network dropped just then (the live tries a few
+        // times before taking it for a no)
+        let mut stage = Stage::Connect;
+        if let Err(e) = p.publish(target, key, &mut stage) {
+            use io::ErrorKind as K;
+            let closed = matches!(e.kind(), K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe);
+            return Err(if closed && refusal(&e).is_none() {
+                io::Error::new(e.kind(), Refused { stage, sure: false, said: String::new() })
+            } else {
+                e
+            });
+        }
+        let sock = p.sock.sock_mut();
+        sock.deadline = None;
+        // from here on the server is not read (it could stall a slow reader); a write error ends the live (a server that
+        // stops taking the stream ends it after `timeout`)
+        sock.tcp.set_read_timeout(None)?;
+        sock.tcp.set_write_timeout(Some(timeout))?;
+        Ok(p)
+    }
+
+    /// The commands that put the stream on the air (after the handshake); `stage` says how far it went.
+    fn publish(&mut self, target: &Target, key: &str, stage: &mut Stage) -> io::Result<()> {
+        let p = self;
         // our chunk size first
         p.send(2, 0, 1, 0, &(CHUNK as u32).to_be_bytes())?;
         p.command(
@@ -395,11 +494,12 @@ impl Publisher {
                 ]),
             ],
         )?;
-        p.expect_result(1.0)?;
+        p.expect_result(1.0, Stage::Connect)?;
+        *stage = Stage::Publish;
         p.command(3, 0, &[Value::String("releaseStream".into()), Value::Number(2.0), Value::Null, Value::String(key.into())])?;
         p.command(3, 0, &[Value::String("FCPublish".into()), Value::Number(3.0), Value::Null, Value::String(key.into())])?;
         p.command(3, 0, &[Value::String("createStream".into()), Value::Number(4.0), Value::Null])?;
-        let r = p.expect_result(4.0)?;
+        let r = p.expect_result(4.0, Stage::Publish)?;
         p.stream_id = r
             .iter()
             .rev()
@@ -410,14 +510,7 @@ impl Publisher {
             p.stream_id,
             &[Value::String("publish".into()), Value::Number(5.0), Value::Null, Value::String(key.into()), Value::String("live".into())],
         )?;
-        p.expect_status("NetStream.Publish.Start")?;
-        let sock = p.sock.sock_mut();
-        sock.deadline = None;
-        // from here on the server is not read (it could stall a slow reader); a write error ends the live (a server that
-        // stops taking the stream ends it after `timeout`)
-        sock.tcp.set_read_timeout(None)?;
-        sock.tcp.set_write_timeout(Some(timeout))?;
-        Ok(p)
+        p.expect_status("NetStream.Publish.Start")
     }
 
     fn handshake(&mut self) -> io::Result<()> {
@@ -531,7 +624,8 @@ impl Publisher {
     }
 
     /// Waits for `_result` of transaction `id` (an `_error` is an error).
-    fn expect_result(&mut self, id: f64) -> io::Result<Vec<Value>> {
+    /// Waits for the answer to command `id`; an `_error` is the server's no ([`Refused`], at `stage`).
+    fn expect_result(&mut self, id: f64, stage: Stage) -> io::Result<Vec<Value>> {
         for _ in 0..64 {
             let m = self.read_message()?;
             if m.kind != 20 {
@@ -541,7 +635,7 @@ impl Publisher {
             match (v.first(), v.get(1)) {
                 (Some(Value::String(name)), Some(Value::Number(n))) if *n == id && name == "_result" => return Ok(v),
                 (Some(Value::String(name)), Some(Value::Number(n))) if *n == id && name == "_error" => {
-                    return Err(bad(cast_core::tr("the server refused the request")))
+                    return Err(refused(stage, status_words(&v)));
                 }
                 _ => {}
             }
@@ -564,11 +658,8 @@ impl Publisher {
             let field = |k: &str| info.iter().find(|(n, _)| n == k).and_then(|(_, v)| if let Value::String(s) = v { Some(s.clone()) } else { None });
             match field("code") {
                 Some(c) if c == code => return Ok(()),
-                Some(c) if field("level").as_deref() == Some("error") => {
-                    // whole (the destination takes the key out, then cuts it): cut first, a key could be left half shown
-                    let said = format!("{c}: {}", field("description").unwrap_or_default());
-                    return Err(bad(&cast_core::text::escape_unsafe(&said)));
-                }
+                // the publication refused (NetStream.Publish.BadName, .Denied…): the key, said with the server's words
+                Some(_) if field("level").as_deref() == Some("error") => return Err(refused(Stage::Publish, status_words(&v))),
                 _ => {}
             }
         }
@@ -617,7 +708,15 @@ mod tests {
         let theirs = io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/");
         let s = said(&theirs);
         assert!(!s.contains("close_notify") && !s.contains("https://"), "{s}");
-        assert_eq!(s, cast_core::tr("the server closed the connection (a wrong stream key, or a server that refuses this stream)"));
+        assert_eq!(s, cast_core::tr("the connection to the server dropped"));
+        // closed before the stream was taken: a probable no, said as one; the server's own no names the key
+        let closed = io::Error::new(io::ErrorKind::UnexpectedEof, Refused { stage: Stage::Connect, sure: false, said: String::new() });
+        assert_eq!(said(&closed), cast_core::tr("the server closed the connection before taking the stream (a wrong stream key?)"));
+        let no = refused(Stage::Publish, "NetStream.Publish.BadName: no".into());
+        assert_eq!(
+            said(&no),
+            format!("{}: NetStream.Publish.BadName: no", cast_core::tr("key refused: the server refused the stream (check the stream key)"))
+        );
         let cert = io::Error::new(io::ErrorKind::InvalidData, rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer));
         assert_eq!(said(&cert), cast_core::tr("the server's certificate is not valid (a wrong address, or a clock out of time)"));
         assert_eq!(
@@ -680,6 +779,54 @@ mod tests {
     fn header(len: u32) -> Vec<u8> {
         let l = len.to_be_bytes();
         vec![0x03, 0, 0, 0, l[1], l[2], l[3], 20, 0, 0, 0, 0]
+    }
+
+    /// A server that shakes hands (all of it with `full`, else only reads C0C1 and hangs up), sends `answer`, reads a
+    /// moment and closes: the connect's error.
+    fn closing(full: bool, answer: Vec<u8>) -> io::Error {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut c0c1 = vec![0u8; 1537];
+            c.read_exact(&mut c0c1).unwrap();
+            if full {
+                c.write_all(&[3]).unwrap();
+                c.write_all(&[0u8; 3072]).unwrap();
+                let mut c2 = vec![0u8; 1536];
+                c.read_exact(&mut c2).unwrap();
+                let _ = c.write_all(&answer);
+                let _ = c.set_read_timeout(Some(Duration::from_millis(300)));
+                let _ = c.read(&mut [0u8; 4096]);
+            }
+        });
+        let t = parse_url(&format!("rtmp://127.0.0.1:{port}/live")).unwrap();
+        let e = Publisher::connect(&t, "k", Duration::from_secs(20)).err().expect("not on the air");
+        server.join().unwrap();
+        e
+    }
+
+    /// The server's no is told apart from a network that dropped: an `_error` answer or an error status is a sure no
+    /// (at the stage it came), a connection closed after the handshake and before the stream was taken a probable one,
+    /// a connection closed during the handshake none at all (the network, or not an RTMP server).
+    #[test]
+    fn a_server_that_says_no_is_told_from_a_network_that_drops() {
+        let answer = |values: &[Value]| {
+            let b = amf0::encode(values);
+            let mut m = header(b.len() as u32);
+            m.extend(b);
+            m
+        };
+        let info = |code: &str| Value::Object(vec![("level".into(), Value::String("error".into())), ("code".into(), Value::String(code.into()))]);
+        let e = closing(true, answer(&[Value::String("_error".into()), Value::Number(1.0), Value::Null, info("NetConnection.Connect.Rejected")]));
+        let r = refusal(&e).expect("a refusal");
+        assert!(r.sure && r.stage == Stage::Connect && r.said == "NetConnection.Connect.Rejected", "{r:?}");
+        assert!(said(&e).starts_with(cast_core::tr("key refused: the server refused the connection (check the address and the stream key)")));
+        let e = closing(true, Vec::new());
+        let r = refusal(&e).expect("a probable refusal");
+        assert!(!r.sure && r.stage == Stage::Connect, "{r:?}");
+        let e = closing(false, Vec::new());
+        assert!(refusal(&e).is_none(), "a handshake cut short is the network's: {e}");
     }
 
     #[test]
