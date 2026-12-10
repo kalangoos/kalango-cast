@@ -4190,7 +4190,8 @@ mod tests {
         m.update(Msg::DaemonReady);
         m.update(Msg::Sources(Err("no ScreenCast service on the bus".into())));
         let p = m.preview();
-        assert!(p.body.contains("no ScreenCast service on the bus"), "the real reason is shown: {p:?}");
+        // (said as a sentence: its first letter up)
+        assert!(p.body.contains("No ScreenCast service on the bus"), "the real reason is shown: {p:?}");
         assert!(!p.body.is_empty());
         m.update(Msg::Sources(Ok(SourceList::default())));
         assert_ne!(m.preview().body, "", "an empty list is said, not hidden");
@@ -4205,7 +4206,7 @@ mod tests {
         assert!(p.body.contains("1920×1080") && p.body.contains("nvenc"), "{p:?}");
         let mut gone = Model::default();
         gone.update(Msg::DaemonUnavailable("connection refused".into()));
-        assert!(gone.preview().body.contains("connection refused"));
+        assert!(gone.preview().body.to_lowercase().contains("connection refused"), "{:?}", gone.preview());
     }
 
     #[test]
