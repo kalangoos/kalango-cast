@@ -318,6 +318,17 @@ fn heading(found: &[Found], folder: &Path, scanning: bool, unjudged: &[Unjudged]
     }
 }
 
+/// The recording to show or open among `found` (newest first): the first that is a recording itself, not a file written
+/// beside another one of them (`<name> · ISO microfone.mp4`, `<name> · 9x16.mp4` next to `<name>.mp4`: with the ISO track
+/// on, its files came first and were opened in its place); the first one when all are.
+fn recording_of(found: Vec<&Found>) -> Option<PathBuf> {
+    let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let beside_another = |f: &Found| {
+        found.iter().any(|o| o.path != f.path && o.path.parent() == f.path.parent() && stem(&f.path).starts_with(&format!("{} · ", stem(&o.path))))
+    };
+    found.iter().find(|f| !beside_another(f)).or(found.first()).map(|f| f.path.clone())
+}
+
 impl Found {
     /// It could not be read: whose it is is not known (said apart).
     fn unreadable(&self) -> bool {
@@ -1090,16 +1101,16 @@ fn idle(
                 let open = btn(tr("Open in After recording"), "timeline", true);
                 open.set_widget_name("recovery-open");
                 {
-                    let (win, first) = (win.clone(), found.first().map(|f| f.path.clone()));
+                    let (win, first) = (win.clone(), recording_of(found.iter().collect()));
                     show.connect_clicked(move |_| {
                         if let Some(p) = &first {
                             crate::dialogs::reveal(&win, crate::dialogs::Reveal::FileIn(p.clone()));
                         }
                     });
                 }
-                // both go to the After recording page with the recording finished here (the first one): shown there, never
-                // the folder's newest in its place
-                let recovered = found.iter().find(|f| f.finished()).map(|f| f.path.clone());
+                // both go to the After recording page with the recording finished here (the first one, itself: not one of
+                // its ISO files finished with it): shown there, never the folder's newest in its place
+                let recovered = recording_of(found.iter().filter(|f| f.finished()).collect());
                 {
                     let (open_after, first) = (open_after.clone(), recovered.clone());
                     open.connect_clicked(move |_| {
@@ -1637,6 +1648,32 @@ mod tests {
         // something in one of them, nothing finished: not "nothing was recorded"
         assert_eq!(Outcome::of(&[aside(), refused()]), Outcome::NothingRecovered);
         assert_eq!(Outcome::of(&[refused(), f(Err("x".into()), Some(Nothing::Unreadable("x".into())))]), Outcome::NothingRecovered);
+    }
+
+    /// "Open in After recording" and "Show in folder" go to the recording itself: with the ISO track on, its ISO files
+    /// (finished with it, newer or listed first) were opened in its place.
+    #[test]
+    fn the_recording_itself_is_opened_not_its_iso_files() {
+        let d = Path::new("/v/Cast");
+        let f = |name: &str| Found {
+            path: d.join(name),
+            when: 0,
+            result: Ok(Recovered { duration_s: 3.0, cut_bytes: 0, kept: None, sound_only: false }),
+            nothing: None,
+        };
+        let names = ["Cast 1 · ISO tela Virtual-1.mp4", "Cast 1 · ISO microfone.mp4", "Cast 1.mp4", "Cast 1 · 9x16.mp4"];
+        let all: Vec<Found> = names.iter().map(|n| f(n)).collect();
+        assert_eq!(recording_of(all.iter().collect()), Some(d.join("Cast 1.mp4")));
+        // a name with " · " in it is still a recording; its own ISO file is not
+        let dotted = [f("Aula · parte 2 · ISO microfone.mp4"), f("Aula · parte 2.mp4")];
+        assert_eq!(recording_of(dotted.iter().collect()), Some(d.join("Aula · parte 2.mp4")));
+        // only ISO files there (the recording was not interrupted, or is elsewhere): the first one
+        let alone = [f("Cast 2 · ISO microfone.mp4")];
+        assert_eq!(recording_of(alone.iter().collect()), Some(d.join("Cast 2 · ISO microfone.mp4")));
+        // two recordings: the newest (the first), itself
+        let two = [f("Cast 4 · ISO microfone.mp4"), f("Cast 4.mp4"), f("Cast 3.mp4")];
+        assert_eq!(recording_of(two.iter().collect()), Some(d.join("Cast 4.mp4")));
+        assert_eq!(recording_of(Vec::new()), None);
     }
 
     /// The card's heading speaks of our recordings only; files it could not read are said apart (round 34: with only an
