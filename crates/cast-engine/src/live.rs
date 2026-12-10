@@ -1218,12 +1218,12 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                s.reconnects.fetch_add(1, Ordering::Relaxed);
-                // the server said no: said, and not tried again
+                // the server said no: said, and not tried again (no reconnection counted)
                 if let Some(why) = refused_for_good(&e, &mut refusals) {
                     set("stopped", Some(redact(&why, &key)), None);
                     break;
                 }
+                s.reconnects.fetch_add(1, Ordering::Relaxed);
                 set("reconnecting", Some(redact(&crate::rtmp::said(&e), &key)), None);
                 backoff = next_backoff(backoff, Duration::ZERO);
                 if !wait_draining(&rx, &mut header, backoff, &stop) {

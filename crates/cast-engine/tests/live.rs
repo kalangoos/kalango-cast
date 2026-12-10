@@ -280,9 +280,12 @@ fn reconnections_wait_longer_each_time() {
     let live =
         Live::start(vec![Destination { name: "Fechado".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
     std::thread::sleep(Duration::from_millis(4500));
-    let tries = live.status()[0].reconnects;
+    let st = live.status()[0].clone();
+    let tries = st.reconnects;
     live.stop();
     assert!((2..=4).contains(&tries), "{tries} tries in 4.5 s (1 + 2 s waits)");
+    // a network that does not answer is not a refused key: it goes on trying
+    assert_eq!(st.state, "reconnecting", "{st:?}");
 }
 
 /// A server that answers the publication with an error that repeats the stream key: the key never reaches the status.
@@ -327,6 +330,76 @@ fn the_key_never_reaches_the_status() {
     for i in 0..=key.len() - 8 {
         assert!(!shown.contains(&key[i..i + 8]), "a piece of the key in the status: {shown}");
     }
+}
+
+/// The server's side of the RTMP handshake on `c` (false: the client went away).
+fn handshake(c: &mut std::net::TcpStream) -> bool {
+    use std::io::{Read, Write};
+    let mut c0c1 = vec![0u8; 1537];
+    if c.read_exact(&mut c0c1).is_err() || c.write_all(&[3]).is_err() || c.write_all(&[0u8; 3072]).is_err() {
+        return false;
+    }
+    c.read_exact(&mut vec![0u8; 1536]).is_ok()
+}
+
+/// A server that takes the handshake and hangs up after the `connect` (what a service does with a wrong stream key,
+/// as the lab's rtmpreject.py): the destination stops after three tries in a row and says the key was refused, instead
+/// of trying again forever; a server that answers the publication with an error stops it at once.
+#[test]
+fn a_refused_key_stops_the_tries() {
+    use cast_mux::flv::amf0::{encode, Value::*};
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (seen, connections) = mpsc::channel();
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten().take(6) {
+            if handshake(&mut c) {
+                // the connect, then the end
+                c.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                let _ = c.read(&mut [0u8; 4096]);
+                let _ = seen.send(());
+            }
+        }
+    });
+    let (rv, _keep_v) = mpsc::sync_channel(64);
+    let (rp, _keep_p) = mpsc::sync_channel(64);
+    let live =
+        Live::start(vec![Destination { name: "Errada".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
+    wait_for(&live, "stopped", 15);
+    let st = live.status()[0].clone();
+    live.stop();
+    let refused = cast_core::trf(
+        "key refused: the server closed the connection {n} times before taking the stream (check the stream key)",
+        &[("n", "3".into())],
+    );
+    assert_eq!(st.error.as_deref(), Some(refused.as_str()), "{st:?}");
+    assert_eq!(connections.try_iter().count(), 3, "three tries, then no more");
+    assert_eq!(st.reconnects, 2, "two of them again: {st:?}");
+    // an error answer to the publication: stopped at once, in the server's words
+    let port = fake_server(|mut c| {
+        let mut b = chunk(20, &encode(&[String("_result".into()), Number(1.0), Null, Null]));
+        b.extend(chunk(20, &encode(&[String("_result".into()), Number(4.0), Null, Number(1.0)])));
+        let status = Object(vec![
+            ("level".into(), String("error".into())),
+            ("code".into(), String("NetStream.Publish.BadName".into())),
+            ("description".into(), String("bad key".into())),
+        ]);
+        b.extend(chunk(20, &encode(&[String("onStatus".into()), Number(0.0), Null, status])));
+        let _ = c.write_all(&b);
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    let (rv, _keep_v) = mpsc::sync_channel(64);
+    let (rp, _keep_p) = mpsc::sync_channel(64);
+    let live =
+        Live::start(vec![Destination { name: "Errada".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
+    wait_for(&live, "stopped", 5);
+    let st = live.status()[0].clone();
+    live.stop();
+    let refused = cast_core::tr("key refused: the server refused the stream (check the stream key)");
+    let error = st.error.clone().unwrap_or_default();
+    assert!(error.starts_with(refused) && error.contains("NetStream.Publish.BadName"), "{st:?}");
+    assert_eq!(st.reconnects, 0, "at once: {st:?}");
 }
 
 /// A connect whose TCP connection is made after the live ended does not go on with it: it gives up at once and closes
