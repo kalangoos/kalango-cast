@@ -161,6 +161,8 @@ fn program_command(program: &std::fs::File, bin: &Path, args: &[&str]) -> Comman
     cmd.arg0(bin).args(args);
     // (first: the steps below run after it, and the script's descriptor is kept)
     crate::captions::closing_inherited(&mut cmd);
+    // the model servers it starts are the app's, and it dies with the app
+    crate::model_servers::for_agent(&mut cmd);
     let mut head = [0u8; 4];
     let elf = program.read_at(&mut head, 0).is_ok_and(|n| n == 4) && head == *b"\x7fELF";
     if elf {

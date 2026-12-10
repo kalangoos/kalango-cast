@@ -378,7 +378,9 @@ fn agent_captions_at(bin: &Path, now: Instant) -> AgentCaptions {
         .then(|| {
             // (never more: a model starting meanwhile — "· " on its error output — is no reason to wait 150 s for a list)
             run_watched(
-                closing_inherited(std::process::Command::new(bin).args(["--json", "capacidades"]).stdin(std::process::Stdio::null())),
+                crate::model_servers::for_agent(closing_inherited(
+                    std::process::Command::new(bin).args(["--json", "capacidades"]).stdin(std::process::Stdio::null()),
+                )),
                 CAPABILITIES_WITHIN,
                 CAPABILITIES_WITHIN,
             )
@@ -1211,7 +1213,7 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
     let within = pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).within();
     // (its own start, not the file's: a model that could not even start is not slow)
     let out = run_within(
-        closing_inherited(&mut std::process::Command::new(bin))
+        crate::model_servers::for_agent(closing_inherited(&mut std::process::Command::new(bin)))
             .args(["--json", "transcrever"])
             .arg(&file)
             .env("LANGUAGE", locale_for(language))
@@ -1283,7 +1285,9 @@ fn translate_in(dir: &Path, bin: &Path, text: &str, from: &str, to: &[String]) -
     let _ = std::fs::remove_file(&file);
     let t0 = Instant::now();
     let (ok, out, err) = run_watched(
-        closing_inherited(std::process::Command::new(bin).args(["--json", "traduzir"]).stdin(std::process::Stdio::from(input?))),
+        crate::model_servers::for_agent(closing_inherited(
+            std::process::Command::new(bin).args(["--json", "traduzir"]).stdin(std::process::Stdio::from(input?)),
+        )),
         TRANSLATE_WITHIN,
         COLD_WITHIN,
     )
