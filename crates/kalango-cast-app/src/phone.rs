@@ -387,6 +387,9 @@ struct Conn {
 pub struct Shared {
     dir: PathBuf,
     devices: Mutex<Vec<Device>>,
+    /// Phones revoked whose token opens nothing any more, still on disk: the window lists them as being revoked until the
+    /// list without them is there (the file and its folder synced), and only then says they are gone.
+    revoking: Mutex<Vec<Device>>,
     settings: Mutex<Settings>,
     pairing: Mutex<Option<Pairing>>,
     fails: Mutex<HashMap<IpAddr, (u32, Instant)>>,
@@ -426,6 +429,7 @@ impl Shared {
         let shared = Arc::new(Shared {
             dir: dir.to_path_buf(),
             devices: Mutex::new(devices),
+            revoking: Mutex::new(Vec::new()),
             settings: Mutex::new(if believed { Settings::load(dir) } else { Settings::default() }),
             // (none until the page showing it is seen)
             pairing: Mutex::new(None),
@@ -488,10 +492,14 @@ impl Shared {
             }
         };
         if let Some(asked) = self.owed_devices.due() {
-            let body = serde_json::to_vec_pretty(&*lock(&self.devices)).unwrap_or_default();
-            let r = kept::keep(&self.dir.join(DEVICES), &body);
+            let (body, gone) = self.devices_body();
+            let r = kept::keep(&self.dir.join(DEVICES), &body.unwrap_or_default());
             if r.is_ok() {
                 self.owed_devices.kept.store(asked, Ordering::Release);
+            }
+            // (the old list erased also takes them off the disk; one that could not be erased still holds them)
+            if !matches!(r, Err(Unkept::Stuck(_))) {
+                self.off_the_disk(&gone);
             }
             went(r);
         }
@@ -535,6 +543,25 @@ impl Shared {
         if std::thread::Builder::new().name("cast-phone-keep".into()).spawn(move || drop(me.keep_now())).is_err() {
             let _ = self.keep_now();
         }
+    }
+
+    /// [`Shared::keep_now`] off the GTK thread; `done` runs on it once what is owed is on disk (or why not was said).
+    pub fn keep_then(self: &Arc<Self>, done: impl FnOnce() + 'static) {
+        let (tx, rx) = async_channel::bounded::<()>(1);
+        let me = self.clone();
+        let spawned = std::thread::Builder::new().name("cast-phone-keep".into()).spawn(move || {
+            let _ = me.keep_now();
+            let _ = tx.send_blocking(());
+        });
+        if spawned.is_err() {
+            let _ = self.keep_now();
+            done();
+            return;
+        }
+        gtk::glib::spawn_future_local(async move {
+            let _ = rx.recv().await;
+            done();
+        });
     }
 
     fn keep_trying(self: &Arc<Self>) {
@@ -582,10 +609,14 @@ impl Shared {
         lock(&self.devices).clone()
     }
 
-    /// Forgets a phone at once: its token opens nothing any more, its connections are cut. It is off the disk when
-    /// [`Shared::keep_now`] says so.
+    /// Forgets a phone at once: its token opens nothing any more, its connections are cut. It is listed as being revoked
+    /// ([`Shared::revoking`]) until it is off the disk, which [`Shared::keep_now`] waits for.
     pub fn forget(&self, id: &str) {
-        lock(&self.devices).retain(|d| d.id != id);
+        let mut devices = lock(&self.devices);
+        if let Some(i) = devices.iter().position(|d| d.id == id) {
+            lock(&self.revoking).push(devices.remove(i));
+        }
+        drop(devices);
         self.owed_devices.ask();
         self.cut(|d| d == Some(id));
         self.changed.fetch_add(1, Ordering::AcqRel);
@@ -598,15 +629,39 @@ impl Shared {
         self.keep_now()
     }
 
+    /// The phones revoked that are still on disk (the window says "Revoking…" for each, and that they are gone only
+    /// once they are not).
+    pub fn revoking(&self) -> Vec<Device> {
+        lock(&self.revoking).clone()
+    }
+
+    /// The paired phones' list as it is now, and the phones revoked it no longer holds (taken together, under its lock).
+    fn devices_body(&self) -> (serde_json::Result<Vec<u8>>, Vec<String>) {
+        let devices = lock(&self.devices);
+        let gone = lock(&self.revoking).iter().map(|d| d.id.clone()).collect();
+        (serde_json::to_vec_pretty(&*devices), gone)
+    }
+
+    /// The phones `gone` are off the disk now: no longer listed as being revoked.
+    fn off_the_disk(&self, gone: &[String]) {
+        let mut revoking = lock(&self.revoking);
+        let before = revoking.len();
+        revoking.retain(|d| !gone.contains(&d.id));
+        if revoking.len() != before {
+            self.changed.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     /// The paired phones as they are now, on disk (with [`Shared::disk`] held). Not for a phone taken away: a failure
     /// leaves what was there.
     fn write_devices(&self) -> std::io::Result<()> {
         let due = self.owed_devices.due();
-        let body = serde_json::to_vec_pretty(&*lock(&self.devices)).map_err(std::io::Error::other)?;
-        kept::write(&self.dir.join(DEVICES), &body)?;
+        let (body, gone) = self.devices_body();
+        kept::write(&self.dir.join(DEVICES), &body.map_err(std::io::Error::other)?)?;
         if let Some(asked) = due {
             self.owed_devices.kept.store(asked, Ordering::Release);
         }
+        self.off_the_disk(&gone);
         Ok(())
     }
 
@@ -1764,6 +1819,100 @@ mod tests {
         s.keep_soon();
         drop(s);
         crate::app::end_now(gtk::glib::ExitCode::from(7));
+    }
+
+    /// Security review (2026-12-10): a phone revoked and the app killed (kill -9) right after could come back: the window
+    /// said it was gone before the list without it was on disk. Killed at several instants after the click and after the
+    /// window said it was gone (the app going on pairing phones, the list written again and again), a phone said gone
+    /// never comes back, and the list on disk is never torn: the other phone always stays.
+    #[test]
+    fn a_phone_said_revoked_never_comes_back_after_a_kill() {
+        // (microseconds after the word)
+        let kills = [("revoking", 0u64), ("revoking", 50), ("revoking", 300), ("revoking", 1500)]
+            .into_iter()
+            .chain([0u64, 0, 0, 20, 100, 500, 2_000, 10_000].map(|us| ("said gone", us)));
+        let mut came_back = 0;
+        for (word, us) in kills {
+            let d = dir("kill");
+            let s = Shared::new(&d);
+            let ((_, a_token), (_, b_token)) = (s.add("A", here()).unwrap(), s.add("B", here()).unwrap());
+            s.choose(Settings { enabled: true, ..Settings::default() });
+            s.keep_now().unwrap();
+            drop(s);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "phone::tests::revokes_and_is_killed", "--ignored", "--test-threads=1", "--nocapture"])
+                .env_clear()
+                .env("KALANGO_CAST_TEST_KILL", &d)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let out = child.stdout.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut said = Vec::new();
+                for line in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) {
+                    let _ = tx.send(line.clone());
+                    said.push(line);
+                }
+                said
+            });
+            let t0 = Instant::now();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(30).saturating_sub(t0.elapsed())) {
+                    Ok(l) if l == word => break,
+                    Ok(_) => {}
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("the child never said {word:?}");
+                    }
+                }
+            }
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(us) {
+                std::hint::spin_loop();
+            }
+            // (SIGKILL: nothing of the app's end runs)
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let said = reader.join().unwrap();
+            let s = Shared::new(&d);
+            let back = lets_in(&s, &a_token);
+            assert!(!(back && said.iter().any(|l| l == "said gone")), "killed {us} µs after {word:?}: said gone, came back");
+            assert!(lets_in(&s, &b_token), "killed {us} µs after {word:?}: the list on disk was torn, the other phone lost");
+            came_back += usize::from(back);
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // (whether a kill landed before the list was written, at the click, is up to the machine: said only)
+        eprintln!("killed before it was off the disk (and so not said gone): {came_back}");
+    }
+
+    /// The child of [`a_phone_said_revoked_never_comes_back_after_a_kill`] (only there: run with the other ignored tests,
+    /// it does nothing): what the window does to revoke "A", the word when it would say it is gone, then the app going on
+    /// until it is killed.
+    #[test]
+    #[ignore]
+    fn revokes_and_is_killed() {
+        let Some(d) = std::env::var_os("KALANGO_CAST_TEST_KILL") else { return };
+        let s = Shared::new(Path::new(&d));
+        let a = s.devices().into_iter().find(|d| d.name == "A").unwrap().id;
+        // (on lines of their own: the test's name is on the first one, without its end)
+        println!("\nrevoking");
+        s.forget(&a);
+        s.keep_soon();
+        // what the window lists: gone once it is neither paired nor being revoked
+        let t0 = Instant::now();
+        while s.devices().iter().chain(&s.revoking()).any(|d| d.id == a) {
+            assert!(t0.elapsed() < Duration::from_secs(20), "never off the disk");
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        println!("\nsaid gone");
+        for i in 0..400 {
+            let _ = s.add(&format!("C{i}"), here());
+        }
+        std::thread::sleep(Duration::from_secs(30));
     }
 
     /// A phone that cannot be kept is not paired (said to it), and the ones there were stay.

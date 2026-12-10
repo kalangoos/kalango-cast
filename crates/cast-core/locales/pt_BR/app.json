@@ -225,6 +225,7 @@
   "Point the phone's camera at the code, or open https://{ip}:{port} on it and type the 6 digits. Same network, no cloud; you confirm each phone here.": "Aponte a câmera do celular para o código, ou abra https://{ip}:{port} nele e digite os 6 dígitos. Mesma rede, sem nuvem; você confirma cada celular aqui.",
   "Reading the recording…": "Lendo a gravação…",
   "Revoke": "Revogar",
+  "Revoking…": "Revogando…",
   "Save the project file ({format})": "Salvar o arquivo de projeto ({format})",
   "Saved {file}. {how}": "Salvo {file}. {how}",
   "Scenes": "Cenas",

@@ -820,12 +820,14 @@ fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
             while let Some(c) = list.first_child() {
                 list.remove(&c);
             }
-            let devices = shared.devices();
-            if devices.is_empty() {
+            let (devices, revoking) = (shared.devices(), shared.revoking());
+            if devices.is_empty() && revoking.is_empty() {
                 list.append(&label(tr("No device paired."), &["t11", "muted"]));
             }
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            for d in devices {
+            // (a phone revoked is said gone only once it is off the disk: until then, "Revoking…", its token already refused)
+            let going = revoking.len();
+            for (i, d) in revoking.into_iter().chain(devices).enumerate() {
                 let r = hbox(8);
                 r.add_css_class("ctl-row");
                 r.append(&icon("phone", 14, &["muted-fg"]));
@@ -838,11 +840,26 @@ fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
                 l.set_xalign(0.0);
                 col.append(&l);
                 r.append(&col);
+                if i < going {
+                    let l = label(tr("Revoking…"), &["t11", "muted"]);
+                    l.set_valign(gtk::Align::Center);
+                    r.append(&l);
+                    list.append(&r);
+                    continue;
+                }
                 let b = gtk::Button::builder().label(tr("Revoke")).css_classes(["after-btn"]).valign(gtk::Align::Center).build();
                 let (shared, id) = (shared.clone(), d.id.clone());
-                // forgotten now; off the disk as soon as it can be (said below when it cannot)
-                b.connect_clicked(move |_| {
+                // forgotten now (its token refused, its connections cut); said gone once it is off the disk, the file and
+                // its folder synced (said below when it cannot be): a revoked phone never comes back, the app killed
+                // right after included
+                b.connect_clicked(move |b| {
                     shared.forget(&id);
+                    if let Some(row) = b.parent().and_downcast::<gtk::Box>() {
+                        row.remove(b);
+                        let l = label(tr("Revoking…"), &["t11", "muted"]);
+                        l.set_valign(gtk::Align::Center);
+                        row.append(&l);
+                    }
                     shared.keep_soon();
                 });
                 r.append(&b);
@@ -966,7 +983,10 @@ fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
                 settings.borrow_mut().enabled = w.is_active();
                 shared.choose(settings.borrow().clone());
                 apply();
-                shared.keep_soon();
+                // (what it shows is on disk before it can be moved again)
+                w.set_sensitive(false);
+                let w = w.clone();
+                shared.keep_then(move || w.set_sensitive(true));
             }
         });
     }
