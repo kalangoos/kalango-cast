@@ -120,6 +120,13 @@ thread_local! {
     static SUMMARIES: RefCell<HashMap<PathBuf, String>> = RefCell::new(HashMap::new());
     /// The recording whose summary was asked for from another page (the recovery's card).
     static WANTED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// Who is told when a recording gets another name here (the window: its "Saved" banner names it as it is now).
+    static ON_RENAMED: RefCell<Option<Box<dyn Fn(&Path, &Path)>>> = const { RefCell::new(None) };
+}
+
+/// `f(from, to)` each time a recording is renamed here (or its rename undone), on the GTK thread.
+pub fn on_renamed(f: impl Fn(&Path, &Path) + 'static) {
+    ON_RENAMED.with(|o| *o.borrow_mut() = Some(Box::new(f)));
 }
 
 /// The summary of `recording` made here, if one was.
@@ -946,12 +953,18 @@ impl Titles {
         );
     }
 
-    /// A recording has another name: its summary goes with it.
+    /// A recording has another name: its summary goes with it, and the window is told (9: "Saved in …" kept the old
+    /// name).
     fn moved(&self, from: &Path, to: &Path) {
         SUMMARIES.with(|s| {
             let mut s = s.borrow_mut();
             if let Some(t) = s.remove(from) {
                 s.insert(to.to_path_buf(), t);
+            }
+        });
+        ON_RENAMED.with(|o| {
+            if let Some(f) = o.borrow().as_ref() {
+                f(from, to);
             }
         });
     }

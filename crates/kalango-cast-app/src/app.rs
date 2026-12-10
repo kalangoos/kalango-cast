@@ -2114,6 +2114,14 @@ impl App {
                 app.panic();
             }
         });
+        // a recording renamed in After recording: the "Saved" banner names it as it is now
+        let app = Rc::downgrade(self);
+        crate::after_director::on_renamed(move |from, to| {
+            if let Some(app) = app.upgrade() {
+                let (from, to) = (from.to_string_lossy().to_string(), to.to_string_lossy().to_string());
+                app.dispatch(Msg::Renamed { from, to });
+            }
+        });
         for (i, b) in self.w.mute_now.iter().enumerate() {
             let app = Rc::downgrade(self);
             b.connect_toggled(move |b| {

@@ -670,6 +670,11 @@ pub enum Msg {
     /// A banner's "×": the notice, or the last "Saved", is put away.
     CloseNotice,
     CloseSaved,
+    /// A recording was renamed (After recording's "Rename", or its undo): the last "Saved" names it as it is now.
+    Renamed {
+        from: String,
+        to: String,
+    },
     /// The service is there (it took the connection) but did not answer in time, at that moment: nothing is taken for
     /// stopped.
     ServiceSilent {
@@ -2233,6 +2238,15 @@ impl Model {
             }
             Msg::CloseNotice => self.notice = None,
             Msg::CloseSaved => self.set_saved(None, None),
+            Msg::Renamed { from, to } => {
+                if self.saved_path.as_deref() == Some(from.as_str()) {
+                    let text = self
+                        .saved
+                        .take()
+                        .map(|t| t.replace(&cast_core::text::escape_unsafe(&from), &cast_core::text::escape_unsafe(&to)).replace(&from, &to));
+                    self.set_saved(text, Some(&to));
+                }
+            }
             Msg::BannerAction(now) => {
                 if self.offers_kill(now) {
                     self.stopping_service = true;
@@ -2555,6 +2569,27 @@ mod tests {
         assert_eq!(m.notice, None);
         assert!(m.saved.is_some(), "the other banner stays");
         m.update(Msg::CloseSaved);
+        assert_eq!((m.saved.clone(), m.saved_path.clone()), (None, None));
+    }
+
+    /// Renamed in After recording, the recording is named as it is now by its "Saved" banner (the old path stayed, and
+    /// "Show in folder" looked for a file that was no longer there); another file renamed changes nothing.
+    #[test]
+    fn the_saved_banner_follows_a_rename() {
+        let mut m = Model { phase: Phase::Recording, ..Model::default() };
+        m.update(Msg::Stopped { path: "/v/Cast 1.mp4".into(), duration_s: 106.0, problem: None });
+        let saved = |p: &str| trf("Saved {path} ({time})", &[("path", p.to_string()), ("time", "01:46".to_string())]);
+        assert_eq!((m.saved.clone(), m.saved_path.as_deref()), (Some(saved("/v/Cast 1.mp4")), Some("/v/Cast 1.mp4")));
+        m.update(Msg::Renamed { from: "/v/Outra.mp4".into(), to: "/v/Nova.mp4".into() });
+        assert_eq!(m.saved_path.as_deref(), Some("/v/Cast 1.mp4"), "another file");
+        m.update(Msg::Renamed { from: "/v/Cast 1.mp4".into(), to: "/v/Como montar um teclado.mp4".into() });
+        assert_eq!((m.saved.clone(), m.saved_path.as_deref()), (Some(saved("/v/Como montar um teclado.mp4")), Some("/v/Como montar um teclado.mp4")));
+        // its undo: back
+        m.update(Msg::Renamed { from: "/v/Como montar um teclado.mp4".into(), to: "/v/Cast 1.mp4".into() });
+        assert_eq!(m.saved, Some(saved("/v/Cast 1.mp4")));
+        // put away: a rename brings nothing back
+        m.update(Msg::CloseSaved);
+        m.update(Msg::Renamed { from: "/v/Cast 1.mp4".into(), to: "/v/B.mp4".into() });
         assert_eq!((m.saved.clone(), m.saved_path.clone()), (None, None));
     }
 
