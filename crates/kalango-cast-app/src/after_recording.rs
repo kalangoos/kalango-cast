@@ -103,6 +103,29 @@ fn when(secs: i64) -> String {
     glib::DateTime::from_unix_local(secs).ok().and_then(|d| d.format("%d/%m %H:%M").ok()).map(|s| s.to_string()).unwrap_or_default()
 }
 
+/// What a file of the list is, said under its name (a highlight cut from a recording was "recording · MP4"): a
+/// recording, one of its other formats, an ISO track, or a clip cut from a recording that is in the list.
+fn row_kind(path: &Path, all: &[Recording]) -> &'static str {
+    let stem = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    for f in cast_core::Format::ALL {
+        if stem.ends_with(&format!(" · {}", f.file_tag())) {
+            return match f {
+                cast_core::Format::Vertical => tr("recording in 9:16 · MP4"),
+                cast_core::Format::Square => tr("recording in 1:1 · MP4"),
+                cast_core::Format::Landscape => tr("recording in 16:9 · MP4"),
+            };
+        }
+    }
+    if stem.contains(" · ISO ") {
+        return tr("ISO sound track · MP4");
+    }
+    let cut_from = stem.split_once(" · ").map(|(base, _)| path.with_file_name(format!("{base}.mp4")));
+    if cut_from.is_some_and(|main| all.iter().any(|r| r.path == main)) {
+        return tr("highlight in 9:16 · MP4");
+    }
+    tr("recording · MP4")
+}
+
 fn file_name(p: &Path) -> String {
     cast_core::text::escape_unsafe(&p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
 }
@@ -144,6 +167,15 @@ fn craft_note(installed: bool, have: bool) -> &'static str {
         (false, _) => tr("Not installed"),
         (true, true) => tr("Installed: opens the recording"),
         (true, false) => tr("Installed: no recording to open yet"),
+    }
+}
+
+/// What saving a file did, said: where it is, or why it is not.
+fn saved_text(path: &Path, done: Result<(), String>) -> String {
+    let shown = cast_core::text::escape_unsafe(&path.display().to_string());
+    match done {
+        Ok(()) => trf("Saved: {path}", &[("path", shown)]),
+        Err(why) => trf("Not saved: {why}", &[("why", trf("{path}: {why}", &[("path", shown), ("why", why)]))]),
     }
 }
 
@@ -300,13 +332,19 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     );
     s2.set_widget_name("share-highlights");
     let s3 = share_card(tr("Final file"), tr("The MP4 as recorded, with no re-encoding: show it in its folder."), "folder", true);
-    // on only with a recording to show (set when the page is filled)
-    s3.set_sensitive(false);
-    s3.set_tooltip_text(Some(tr("No recording in this folder yet: press Record in the Studio.")));
+    // each shown only when it has something to act on (set when the page is filled): never a card that cannot be pressed
+    for s in [&s1, &s2, &s3] {
+        s.set_visible(false);
+    }
     share.append(&s1);
     share.append(&s2);
     share.append(&s3);
     tlb.append(&share);
+    // what saving the summary did: where it went, or why not (O08: it was saved, or not, in silence)
+    let share_note = later_note("");
+    share_note.set_widget_name("after-share-note");
+    share_note.set_visible(false);
+    tlb.append(&share_note);
     tl.append(&tlb);
     left.append(&tl);
     body.append(&left);
@@ -345,12 +383,16 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
         line_height(&note, 13);
         col.append(&note);
         r.append(&col);
-        let b = gtk::Button::builder().child(&r).css_classes(["after-open"]).sensitive(false).build();
+        let b = gtk::Button::builder().child(&r).css_classes(["after-open"]).visible(false).build();
         b.set_size_request(388, 52);
         b.set_margin_top(if i == 0 { 13 } else { 6 });
         right.append(&b);
         craft_btns.push((b, bin, note));
     }
+    // the Craft apps that are not here (their buttons are not shown): said, and where they come from
+    let craft_missing = later_note("");
+    craft_missing.set_margin_top(6);
+    right.append(&craft_missing);
     let others = label(tr("Other editors (project file)"), &["t11", "medium", "muted"]);
     line_height(&others, 13);
     others.set_margin_top(10);
@@ -361,7 +403,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     let export_btns: Vec<(gtk::Button, Kind)> = Kind::ALL
         .into_iter()
         .map(|kind| {
-            let b = gtk::Button::builder().label(kind.label()).css_classes(["first-chip", "after-chip"]).sensitive(false).build();
+            let b = gtk::Button::builder().label(kind.label()).css_classes(["first-chip", "after-chip"]).visible(false).build();
             b.set_tooltip_text(Some(kind.about()));
             chips.append(&b);
             (b, kind)
@@ -457,7 +499,8 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 .borrow()
                 .as_ref()
                 .is_some_and(|r| after_director::summary_of(&r.path).is_some() || !cast_core::markers::read(&recap::main_of(&r.path)).is_empty());
-            s1.set_sensitive(some);
+            // (with neither, the chapters and the summary above say why there is nothing to save)
+            s1.set_visible(some);
         })
     };
     let director = after_director::panels(after_director::Page {
@@ -486,16 +529,13 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
         },
         highlights: {
             let s2 = s2.clone();
-            Box::new(move |there| {
-                s2.set_sensitive(there);
-                s2.set_tooltip_text((!there).then(|| tr("This recording has neither captions nor markers to find its highlights in.")));
-            })
+            // (with neither captions nor markers, the chapters and the summary above say so)
+            Box::new(move |there| s2.set_visible(there))
         },
     });
     summary_place.append(&director.summary);
     tlb.append(&director.highlights);
     titles_place.append(&director.titles);
-    s2.set_sensitive(false);
     {
         let director = director.clone();
         s2.connect_clicked(move |_| director.find_highlights());
@@ -640,6 +680,8 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     let fill = {
         let (rows, empty, summary, film, reveal, chip_l, current, pick, s3) =
             (rows.clone(), empty.clone(), summary.clone(), film.clone(), reveal.clone(), chip_l.clone(), current.clone(), pick.clone(), s3.clone());
+        let (video, track, share_t, share, open_s, craft_missing) =
+            (video.clone(), track.clone(), share_t.clone(), share.clone(), open_s.clone(), craft_missing.clone());
         let craft = craft_btns.iter().map(|(b, bin, note)| (b.clone(), *bin, note.clone())).collect::<Vec<_>>();
         let (exports, export_note, auto_state, show_auto, auto_note, auto_read) =
             (export_btns.clone(), export_note.clone(), auto_state.clone(), show_auto.clone(), auto_note.clone(), auto_read.clone());
@@ -668,6 +710,8 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             );
             let (exports, export_note, auto_state, show_auto, auto_note, auto_read) =
                 (exports.clone(), export_note.clone(), auto_state.clone(), show_auto.clone(), auto_note.clone(), auto_read.clone());
+            let (video, track, share_t, share, open_s, craft_missing) =
+                (video.clone(), track.clone(), share_t.clone(), share.clone(), open_s.clone(), craft_missing.clone());
             glib::spawn_future_local(async move {
                 let Ok((recs, auto)) = rx.recv().await else { return };
                 if let Some(auto) = auto.filter(|_| !auto_read.get()) {
@@ -710,23 +754,40 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                     n.set_max_width_chars(1);
                     n.set_hexpand(true);
                     col.append(&n);
-                    col.append(&label(tr("recording · MP4"), &["t11", "muted"]));
+                    col.append(&label(row_kind(&r.path, &recs), &["t11", "muted"]));
                     b.append(&col);
                     b.append(&label(&human_size(r.bytes), &["t11", "semibold", "text2"]));
                     rows.append(&gtk::ListBoxRow::builder().child(&b).build());
                 }
                 let have = !recs.is_empty();
                 let can = actions(have, installed);
-                film.set_sensitive(can.film);
-                reveal.set_sensitive(can.reveal);
-                s3.set_sensitive(can.final_file);
-                s3.set_tooltip_text(if can.final_file { None } else { Some(tr("No recording in this folder yet: press Record in the Studio.")) });
+                // only what can be pressed is there (no player over nothing, no Program bar of nothing, no button that
+                // cannot act); with no recording, the list's line says why
+                film.set_visible(can.film);
+                reveal.set_visible(can.reveal);
+                video.set_visible(have);
+                track.set_visible(have);
+                share_t.set_visible(have);
+                share.set_visible(have);
+                s3.set_visible(can.final_file);
                 for ((b, bin, note), on) in craft.iter().zip(can.craft) {
-                    b.set_sensitive(on);
+                    b.set_visible(on);
                     note.set_label(craft_note(installed(bin), have));
                 }
+                open_s.set_label(if have {
+                    tr("The file goes as it is, with no re-encoding.")
+                } else {
+                    tr("No recording in this folder yet: press Record in the Studio.")
+                });
+                let missing: Vec<&str> = CRAFT.iter().filter(|(_, bin, _)| !installed(bin)).map(|(name, _, _)| *name).collect();
+                craft_missing.set_label(&if missing.is_empty() {
+                    String::new()
+                } else {
+                    trf("Not installed here: {apps} (on KalangoOS, in the Central de Apps).", &[("apps", missing.join(", "))])
+                });
+                craft_missing.set_visible(have && !missing.is_empty());
                 for (b, _) in &exports {
-                    b.set_sensitive(can.export);
+                    b.set_visible(can.export);
                 }
                 // why they cannot be pressed (and that reason gone once there is a recording)
                 let none = tr("No recording in this folder yet: press Record in the Studio.");
@@ -792,7 +853,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
         });
     }
     {
-        let (selected, win) = (selected.clone(), win.clone());
+        let (selected, win, share_note) = (selected.clone(), win.clone(), share_note.clone());
         s1.connect_clicked(move |_| {
             let Some(r) = selected.borrow().clone() else { return };
             let marks = cast_core::markers::read(&recap::main_of(&r.path));
@@ -804,8 +865,19 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 kind: None,
                 folder: r.path.parent().map(Path::to_path_buf),
             };
+            let share_note = share_note.clone();
             crate::files::choose(Some(&win), ask, move |path| {
-                let _ = std::fs::write(path, &text);
+                // written off the GTK thread; what happened is said under the cards
+                let (tx, rx) = async_channel::bounded(1);
+                let to = path.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(std::fs::write(&to, &text).map_err(|e| cast_core::text::humane(&e.to_string())));
+                });
+                glib::spawn_future_local(async move {
+                    let Ok(done) = rx.recv().await else { return };
+                    share_note.set_label(&saved_text(&path, done));
+                    share_note.set_visible(true);
+                });
             });
         });
     }
@@ -934,6 +1006,29 @@ button.after-kind:checked { background: alpha(@k_accent, 0.3); color: @k_text; }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each file of the list is said for what it is (a highlight cut from a recording was "recording · MP4").
+    #[test]
+    fn each_file_of_the_list_says_what_it_is() {
+        let d = Path::new("/v");
+        let rec = |n: &str| Recording { path: d.join(n), bytes: 1, modified: 0 };
+        let all =
+            vec![rec("Cast 1.mp4"), rec("Cast 1 · destaque.mp4"), rec("Cast 1 · 9x16.mp4"), rec("Cast 1 · ISO microfone.mp4"), rec("Solta · x.mp4")];
+        let kinds: Vec<&str> = all.iter().map(|r| row_kind(&r.path, &all)).collect();
+        assert_eq!(
+            kinds,
+            [tr("recording · MP4"), tr("highlight in 9:16 · MP4"), tr("recording in 9:16 · MP4"), tr("ISO sound track · MP4"), tr("recording · MP4"),]
+        );
+    }
+
+    /// Saving says where it went, or why it did not (O08: in silence).
+    #[test]
+    fn saving_says_where_or_why_not() {
+        let p = Path::new("/v/aula · capítulos.md");
+        assert_eq!(saved_text(p, Ok(())), trf("Saved: {path}", &[("path", "/v/aula · capítulos.md".into())]));
+        let no = saved_text(p, Err("disco cheio".into()));
+        assert!(no.contains("disco cheio") && no.contains("/v/aula · capítulos.md"), "{no}");
+    }
 
     #[test]
     fn only_mp4_files_are_listed_newest_first() {

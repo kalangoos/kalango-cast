@@ -547,7 +547,8 @@ impl Highlights {
             1 => tr("Cut 1 clip").to_string(),
             n => trf("Cut {n} clips", &[("n", n.to_string())]),
         });
-        self.cut.set_sensitive(n > 0);
+        // nothing chosen: no "Cut 0 clips" (the line above says to choose)
+        self.cut.set_visible(n > 0 && !self.stop.is_visible());
     }
 
     fn stopped(self: &Rc<Self>) {

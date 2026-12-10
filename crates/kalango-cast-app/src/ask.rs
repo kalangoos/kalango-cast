@@ -251,7 +251,8 @@ pub fn understand(text: &str, acts: &[Act]) -> Found {
     let names = has(RECORD) || has(LIVE);
     // "continuar a gravação" while it is paused: its resume, not a start
     let resume = has(RESUME) && !has(LIVE) && acts.contains(&Act::Resume);
-    if scene.is_none() && names && !has(CLIP) && !has(PAUSE) && !resume && (has(START_STOP) || first(FIRST)) {
+    // (going on with the live is the live's too: never from here)
+    if scene.is_none() && names && !has(CLIP) && !has(PAUSE) && !resume && (has(START_STOP) || first(FIRST) || (has(LIVE) && has(RESUME))) {
         return Found::Never;
     }
     let mut out: Vec<Act> = Vec::new();

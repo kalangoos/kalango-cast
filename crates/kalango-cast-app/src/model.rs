@@ -1549,7 +1549,7 @@ impl Model {
                 self.daemon = DaemonState::Unavailable(why);
                 self.handler = false;
                 self.requests.clear();
-                let path = self.recording_path();
+                let path = self.recording_path().or_else(|| self.stopped_file.clone());
                 self.service_recording = None;
                 self.capture_now = None;
                 if matches!(self.phase, Phase::Recording | Phase::Starting | Phase::AwaitingConsent | Phase::Stopping) {
@@ -2158,6 +2158,11 @@ impl Model {
             Msg::BannerAction(now) => {
                 if self.offers_kill(now) {
                     self.stopping_service = true;
+                    // the file is named now: the service, let go, may end the recording itself before it exits (its
+                    // "stopped" first, then its end: the end was said with no file, then nothing at all)
+                    if let Some(path) = self.recording_path() {
+                        self.stopped_file = Some(path);
+                    }
                     self.notice = Some(tr("Stopping the recording service that does not answer…").to_string());
                     return vec![Effect::KillService];
                 }
@@ -2254,7 +2259,10 @@ impl Model {
                     } else if v["recording"].as_bool() == Some(false) {
                         self.phase = Phase::Idle;
                         self.started_at = None;
-                        self.notice = Some(tr("The recording ended outside this app.").to_string());
+                        // (the service the person asked to stop ended it: that stop is what is said)
+                        if !self.stopping_service {
+                            self.notice = Some(tr("The recording ended outside this app.").to_string());
+                        }
                     } else {
                         self.stats = Stats::from_json(&v);
                         // the engine's list of lost sources: what it no longer lists was captured again (said)
@@ -2323,7 +2331,10 @@ impl Model {
                 if self.phase == Phase::Recording && (self.stats.path.is_empty() || self.stats.path == path) {
                     self.phase = Phase::Idle;
                     self.started_at = None;
-                    self.notice = Some(tr("The recording ended outside this app.").to_string());
+                    // (the service the person asked to stop ended it as it went: that stop is what is said)
+                    if !self.stopping_service {
+                        self.notice = Some(tr("The recording ended outside this app.").to_string());
+                    }
                     if !path.is_empty() {
                         return vec![Effect::RecordingSaved(path)];
                     }
@@ -2956,6 +2967,21 @@ mod tests {
         assert!(!k.stopping_service);
         let n = k.notice.clone().unwrap_or_default();
         assert!(n.contains("/v/aula.mp4") && !n.contains("signal 9") && !matches!(k.phase, Phase::Error(_)), "{n}");
+        // let go, the service ends the recording itself first (its "stopped", or a late status), then exits: the end
+        // still names the file, never "ended outside this app" nor nothing at all (T61)
+        for first in [
+            Msg::ServiceStopped { path: "/v/aula.mp4".into(), duration_s: Some(19.0) },
+            Msg::Status(json!({"recording": false, "path": "/v/aula.mp4"})),
+        ] {
+            let mut e = m.clone();
+            e.phase = Phase::Recording;
+            e.update(first);
+            assert_eq!(e.notice.as_deref(), Some(tr("Stopping the recording service that does not answer…")));
+            e.update(Msg::ServiceExited("signal 15".into()));
+            e.update(Msg::DaemonReady);
+            let n = e.notice.clone().unwrap_or_default();
+            assert!(n.contains("/v/aula.mp4"), "{n}");
+        }
         // a new service answers: the file is still said, the restart no more
         k.update(Msg::DaemonReady);
         assert_eq!(

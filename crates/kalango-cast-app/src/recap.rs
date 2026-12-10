@@ -107,12 +107,22 @@ fn sample(cues: &[Cue], n: usize) -> Vec<Cue> {
     (0..n).map(|k| cues[k * (cues.len() - 1) / (n - 1).max(1)].clone()).collect()
 }
 
+/// Why there are no titles of a recording with neither captions nor named markers.
+fn nothing_to_title() -> &'static str {
+    tr("This recording has no captions and its markers have no names: there is nothing to make a title of. Turn the captions on (Captions page) before the next recording.")
+}
+
 /// Titles for a recording, from what was said, its markers and its summary (when there is one).
 pub fn titles(cues: &[Cue], marks: &[Marker], summary: Option<&str>, ask: Ask) -> Result<Vec<String>, String> {
     if cues.is_empty() && marks.is_empty() {
         return Err(no_captions().to_string());
     }
     let chapters: Vec<&str> = marks.iter().map(named).filter(|l| !l.is_empty()).take(40).collect();
+    // markers with no name and nothing said: nothing to make a title of (O12: the model was asked with nothing, and
+    // its empty answer was said as the model not being there)
+    if cues.is_empty() && chapters.is_empty() && summary.is_none_or(|s| s.trim().is_empty()) {
+        return Err(nothing_to_title().to_string());
+    }
     let v = ask(&json!({"tarefa": "titulos", "resumo": summary.unwrap_or(""), "capitulos": chapters, "falas": said(&sample(cues, 60))}))?;
     let mut out: Vec<String> = Vec::new();
     for t in v["titulos"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -377,15 +387,70 @@ fn family(main: &Path) -> std::io::Result<Vec<String>> {
     Ok(out)
 }
 
+/// A project file made of the recording (an editor's file): its old and new name, and its text under each (the new one
+/// points at the files' new names).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectFile {
+    old: PathBuf,
+    new: PathBuf,
+    old_text: String,
+    new_text: String,
+}
+
 /// What a renaming did: each file's old and new name, to undo it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Renamed {
     pub recording: PathBuf,
     pairs: Vec<(PathBuf, PathBuf)>,
+    projects: Vec<ProjectFile>,
+}
+
+/// `text` with every file of `pairs` named by its new name where the project files name them (their `file://` URLs,
+/// the editors' two spellings), the longest names first (none is a part of another's).
+fn repointed(text: &str, pairs: &[(PathBuf, PathBuf)]) -> String {
+    let mut swaps: Vec<(String, String)> = pairs
+        .iter()
+        .flat_map(|(a, b)| [false, true].map(|l| (crate::project_export::file_url(a, l), crate::project_export::file_url(b, l))))
+        .collect();
+    swaps.sort_by_key(|(a, _)| std::cmp::Reverse(a.len()));
+    let mut out = text.to_string();
+    for (a, b) in swaps {
+        // (the whole URL only: one followed by more of a name is another file's)
+        let mut next = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(&a) {
+            let after = rest[i + a.len()..].chars().next();
+            let whole = after.is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '/' | '%')));
+            next.push_str(&rest[..i]);
+            next.push_str(if whole { &b } else { &a });
+            rest = &rest[i + a.len()..];
+        }
+        next.push_str(rest);
+        out = next;
+    }
+    out
+}
+
+/// Writes `text` as a new file at `to` (never over one).
+fn write_new(to: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
+}
+
+/// Moves a project file from `from` to `to` with `text` (the other name's), `from` gone once `to` is there.
+fn move_project(from: &Path, to: &Path, text: &str) -> std::io::Result<()> {
+    write_new(to, text)?;
+    std::fs::remove_file(from).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
 }
 
 /// Renames a recording (the one `path` belongs to) and its other files to `title`: all of them or none, never over another
-/// file, and not while it is being recorded or a project file points at its name.
+/// file, and not while it is being recorded. Its project files (the editors' files made of it) go with it, pointing at
+/// the new names.
 pub fn rename(path: &Path, title: &str) -> Result<Renamed, String> {
     let main = main_of(path);
     let stem = file_title(title);
@@ -399,16 +464,25 @@ pub fn rename(path: &Path, title: &str) -> Result<Renamed, String> {
         return Err(tr("It is still being recorded.").to_string());
     }
     drop(file);
-    if crate::project_export::Kind::ALL.into_iter().any(|k| main.with_file_name(k.file_name(&old)).exists()) {
-        return Err(tr("There is a project file made of this recording: it would not find it under another name.").to_string());
-    }
     let at = |stem: &str, rest: &str| main.with_file_name(format!("{stem}{rest}"));
     let pairs: Vec<(PathBuf, PathBuf)> = family(&main).map_err(human)?.iter().map(|rest| (at(&old, rest), at(&stem, rest))).collect();
-    if let Some((_, taken)) = pairs.iter().find(|(a, b)| a != b && std::fs::symlink_metadata(b).is_ok()) {
+    // the project files made of it (O16: renaming was refused whenever "Automático ao terminar" had written one)
+    let mut projects = Vec::new();
+    for k in crate::project_export::Kind::ALL {
+        let (a, b) = (main.with_file_name(k.file_name(&old)), main.with_file_name(k.file_name(&stem)));
+        if a == b || !std::fs::symlink_metadata(&a).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let old_text = std::fs::read_to_string(&a).map_err(human)?;
+        let new_text = repointed(&old_text, &pairs);
+        projects.push(ProjectFile { old: a, new: b, old_text, new_text });
+    }
+    let targets = pairs.iter().filter(|(a, b)| a != b).map(|(_, b)| b).chain(projects.iter().map(|p| &p.new));
+    if let Some(taken) = targets.into_iter().find(|b| std::fs::symlink_metadata(b).is_ok()) {
         let name = taken.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         return Err(trf("There is already a file named {name} in this folder.", &[("name", name)]));
     }
-    let done = Renamed { recording: at(&stem, ".mp4"), pairs };
+    let done = Renamed { recording: at(&stem, ".mp4"), pairs, projects };
     if old != stem {
         done.apply(false).map_err(human)?;
     }
@@ -419,15 +493,32 @@ impl Renamed {
     /// Gives every file its new name (its old one with `back`); one that cannot be puts back the ones that were.
     fn apply(&self, back: bool) -> std::io::Result<()> {
         let mut moved: Vec<(&Path, &Path)> = Vec::new();
+        let put_back = |moved: &[(&Path, &Path)]| {
+            for (f, t) in moved.iter().rev() {
+                let _ = rename_new(t, f);
+            }
+        };
         for (a, b) in &self.pairs {
             let (from, to) = if back { (b.as_path(), a.as_path()) } else { (a.as_path(), b.as_path()) };
             if let Err(e) = rename_new(from, to) {
-                for (f, t) in moved {
-                    let _ = rename_new(t, f);
-                }
+                put_back(&moved);
                 return Err(e);
             }
             moved.push((from, to));
+        }
+        // then the project files, each with the text that points at the names the files have now
+        let mut carried: Vec<(&Path, &Path, &str)> = Vec::new();
+        for p in &self.projects {
+            let (from, to, text, from_text) =
+                if back { (&p.new, &p.old, &p.old_text, &p.new_text) } else { (&p.old, &p.new, &p.new_text, &p.old_text) };
+            if let Err(e) = move_project(from, to, text) {
+                for (f, t, f_text) in carried.iter().rev() {
+                    let _ = move_project(t, f, f_text);
+                }
+                put_back(&moved);
+                return Err(e);
+            }
+            carried.push((from, to, from_text));
         }
         Ok(())
     }
@@ -663,16 +754,75 @@ mod tests {
         assert!(r.undo().is_err());
         assert!(d.join("Outro.mp4").exists() && d.join("Outro.vtt").exists(), "{:?}", names());
         assert_eq!(std::fs::read_to_string(d.join("aula.mp4")).unwrap(), "de outra pessoa");
-        // a project file points at its name; being recorded
+        // being recorded
         std::fs::remove_file(d.join("aula.mp4")).unwrap();
-        std::fs::write(d.join("Outro.otio"), "x").unwrap();
-        assert!(rename(&d.join("Outro.mp4"), "Mais um").is_err());
-        std::fs::remove_file(d.join("Outro.otio")).unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(d.join("Outro.mp4")).unwrap();
         cast_mux::lock_recording(&f).unwrap();
         assert!(rename(&d.join("Outro.mp4"), "Mais um").is_err());
         drop(f);
         assert!(rename(&d.join("Outro.mp4"), "Mais um").is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The project files made of a recording go with it, pointing at its files' new names, and come back with an undo
+    /// (O16: renaming was always refused once "Automático ao terminar" had written its .otio).
+    #[test]
+    fn a_recordings_project_files_go_with_it() {
+        use crate::project_export::{file_url, Kind};
+        let d = cast_core::testing::path("cast-recap-rename-projects");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (main, iso, other) = (d.join("Cast 1.mp4"), d.join("Cast 1 · ISO microfone.mp4"), d.join("Cast 1.mp4x"));
+        for f in [&main, &iso] {
+            std::fs::write(f, "mp4").unwrap();
+        }
+        let otio = format!(
+            "{{\"target_url\": \"{}\", \"iso\": \"{}\", \"x\": \"{}\"}}",
+            file_url(&main, false),
+            file_url(&iso, false),
+            file_url(&other, false)
+        );
+        let xml = format!("<pathurl>{}</pathurl><pathurl>{}</pathurl>", file_url(&main, true), file_url(&iso, true));
+        std::fs::write(d.join(Kind::Otio.file_name("Cast 1")), &otio).unwrap();
+        std::fs::write(d.join(Kind::Premiere.file_name("Cast 1")), &xml).unwrap();
+        let r = rename(&main, "Aula de hoje").unwrap();
+        let (new_main, new_iso) = (d.join("Aula de hoje.mp4"), d.join("Aula de hoje · ISO microfone.mp4"));
+        assert!(new_main.is_file() && new_iso.is_file() && !main.exists());
+        assert!(!d.join(Kind::Otio.file_name("Cast 1")).exists());
+        let o = std::fs::read_to_string(d.join(Kind::Otio.file_name("Aula de hoje"))).unwrap();
+        assert!(o.contains(&file_url(&new_main, false)) && o.contains(&file_url(&new_iso, false)), "{o}");
+        assert!(!o.contains(&format!("{}\"", file_url(&main, false))), "{o}");
+        assert!(o.contains(&file_url(&other, false)), "another file's name is left as it was: {o}");
+        let x = std::fs::read_to_string(d.join(Kind::Premiere.file_name("Aula de hoje"))).unwrap();
+        assert_eq!(x, format!("<pathurl>{}</pathurl><pathurl>{}</pathurl>", file_url(&new_main, true), file_url(&new_iso, true)));
+        r.undo().unwrap();
+        assert!(main.is_file() && iso.is_file());
+        assert_eq!(std::fs::read_to_string(d.join(Kind::Otio.file_name("Cast 1"))).unwrap(), otio);
+        assert_eq!(std::fs::read_to_string(d.join(Kind::Premiere.file_name("Cast 1"))).unwrap(), xml);
+        assert!(!d.join(Kind::Otio.file_name("Aula de hoje")).exists());
+        // a project file's new name taken: nothing changes
+        std::fs::write(d.join(Kind::Otio.file_name("Outra")), "de outra").unwrap();
+        assert!(rename(&main, "Outra").is_err());
+        assert!(main.is_file() && !d.join("Outra.mp4").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Markers with no name and nothing said: the titles say there is nothing to make one of, and the model is never
+    /// asked (O12: "the local model did not answer: it is not there").
+    #[test]
+    fn titles_of_nothing_are_not_asked() {
+        let asked = std::cell::Cell::new(false);
+        let ask = |_: &Value| -> Result<Value, String> {
+            asked.set(true);
+            Err("not there".to_string())
+        };
+        for label in ["", "  ", tr("Marker")] {
+            let unnamed = [Marker { at_s: 3.0, label: label.to_string() }];
+            assert_eq!(titles(&[], &unnamed, None, &ask), Err(nothing_to_title().to_string()));
+        }
+        assert!(!asked.get());
+        // a named one is something to make a title of
+        let named = [Marker { at_s: 3.0, label: "Compilou".into() }];
+        assert!(titles(&[], &named, None, &ask).is_err() && asked.get());
     }
 }
