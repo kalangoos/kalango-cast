@@ -21,6 +21,14 @@ use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 thread_local! {
     /// What the page does when a recording was saved.
     static SAVED: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    /// The recording another page asked this one to show ([`want_open`]).
+    static OPEN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// The page, when next filled, shows `recording` (asked for on another page: the recovery card's "Open in After
+/// recording"), not the newest in its place.
+pub fn want_open(recording: &Path) {
+    OPEN.with(|o| *o.borrow_mut() = Some(recording.to_path_buf()));
 }
 
 /// A recording of this app was saved (and its project files, when they were asked for): the page, if seen, shows it. On
@@ -230,7 +238,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     refresh.set_child(Some(&icon("undo", 24, &["muted-fg"])));
     lh.append(&refresh);
     list_col.append(&lh);
-    let rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["sources"]).build();
+    let rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["sources"]).name("after-recordings").build();
     let empty = later_note("");
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&rows).build();
     scroll.set_size_request(-1, 268);
@@ -730,10 +738,14 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                     export_note.set_visible(false);
                 }
                 *current.borrow_mut() = recs.clone();
-                // the one asked for (a summary asked elsewhere, a recording just renamed), else the one shown, else the
-                // newest
-                let asked =
-                    after_director::wanted().into_iter().chain(next.borrow_mut().take()).chain(selected.borrow().as_ref().map(|r| r.path.clone()));
+                // the one asked for (opened from another page, a summary asked elsewhere, a recording just renamed), else
+                // the one shown, else the newest
+                let asked = OPEN
+                    .with(|o| o.borrow_mut().take())
+                    .into_iter()
+                    .chain(after_director::wanted())
+                    .chain(next.borrow_mut().take())
+                    .chain(selected.borrow().as_ref().map(|r| r.path.clone()));
                 let i = asked.into_iter().find_map(|p| recs.iter().position(|r| r.path == p)).unwrap_or(0);
                 pick(recs.get(i));
                 if let Some(row) = rows.row_at_index(i as i32) {

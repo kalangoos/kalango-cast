@@ -1075,6 +1075,7 @@ fn idle(
                 let ask = btn(tr("Ask the Director for a summary"), "spark", false);
                 ask.set_widget_name("recovery-summary");
                 let open = btn(tr("Open in After recording"), "timeline", true);
+                open.set_widget_name("recovery-open");
                 {
                     let (win, first) = (win.clone(), found.first().map(|f| f.path.clone()));
                     show.connect_clicked(move |_| {
@@ -1083,16 +1084,25 @@ fn idle(
                         }
                     });
                 }
+                // both go to the After recording page with the recording finished here (the first one): shown there, never
+                // the folder's newest in its place
+                let recovered = found.iter().find(|f| f.finished()).map(|f| f.path.clone());
                 {
-                    let open_after = open_after.clone();
-                    open.connect_clicked(move |_| open_after());
+                    let (open_after, first) = (open_after.clone(), recovered.clone());
+                    open.connect_clicked(move |_| {
+                        if let Some(p) = &first {
+                            crate::after_recording::want_open(p);
+                        }
+                        open_after();
+                    });
                 }
                 {
-                    // on the After recording page, where the summary is made and shown (the first recording finished here)
-                    let (open_after, first) = (open_after.clone(), found.iter().find(|f| f.finished()).map(|f| f.path.clone()));
+                    // where the summary is made and shown
+                    let (open_after, first) = (open_after.clone(), recovered);
                     ask.connect_clicked(move |_| {
                         if let Some(p) = &first {
                             crate::after_director::want_summary(p);
+                            crate::after_recording::want_open(p);
                         }
                         open_after();
                     });
@@ -2109,6 +2119,92 @@ mod tests {
     fn seconds_of_day(t: &str) -> i64 {
         let p: Vec<i64> = t.split(':').map(|x| x.parse().unwrap()).collect();
         p[0] * 3600 + p[1] * 60 + p[2]
+    }
+
+    /// [`the_card_opens_the_recovered_recording`] on every run of the tests, on a private display.
+    #[test]
+    fn the_card_opens_the_recovered_recording_on_a_private_display() {
+        crate::on_private_display("recovery::tests::the_card_opens_the_recovered_recording");
+    }
+
+    /// The card's "Open in After recording" (and its summary button) shows the recording finished here on that page,
+    /// never the folder's newest one in its place; a fill after it keeps showing it.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_card_opens_the_recovered_recording() {
+        crate::on_gtk(|| {
+            use std::sync::Arc;
+            let dir = folder("open-after");
+            let (older, newer) = (dir.join("older.mp4"), dir.join("newer.mp4"));
+            std::fs::write(&older, b"recovered").unwrap();
+            std::fs::write(&newer, b"newest").unwrap();
+            let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+            std::fs::File::options().write(true).open(&older).unwrap().set_modified(hour_ago).unwrap();
+            let recovered = older.clone();
+            let scanner: Scanner = Arc::new(move |_dir: &Path| {
+                let f = Found {
+                    path: recovered.clone(),
+                    when: 0,
+                    result: Ok(cast_mux::recover::Recovered { duration_s: 12.0, cut_bytes: 0, kept: None, sound_only: false }),
+                    nothing: None,
+                };
+                (Scanned { found: vec![f], unjudged: Vec::new() }, recover::KeptFor::Week)
+            });
+            let window = gtk::ApplicationWindow::builder().default_width(1600).default_height(960).build();
+            let stack = gtk::Stack::new();
+            let folder_rc = Rc::new(RefCell::new(dir.clone()));
+            let after = crate::after_recording::page(&window, folder_rc.clone());
+            let st = stack.clone();
+            let (card, _scan) = idle(window.upcast_ref(), folder_rc, move || st.set_visible_child_name("after"), || {}, scanner);
+            stack.add_named(&card, Some("card"));
+            stack.add_named(&after, Some("after"));
+            stack.set_visible_child_name("card");
+            window.set_child(Some(&stack));
+            window.present();
+            let ctx = glib::MainContext::default();
+            let until = |what: &str, done: &dyn Fn() -> bool| {
+                let end = std::time::Instant::now() + Duration::from_secs(10);
+                while !done() {
+                    assert!(std::time::Instant::now() < end, "{what}");
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            fn named(w: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+                if w.widget_name() == name {
+                    return Some(w.clone());
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if let Some(f) = named(&x, name) {
+                        return Some(f);
+                    }
+                    c = x.next_sibling();
+                }
+                None
+            }
+            let rows = named(after.upcast_ref(), "after-recordings").unwrap().downcast::<gtk::ListBox>().unwrap();
+            let shown = || rows.selected_row().map(|r| r.index());
+            for button in ["recovery-open", "recovery-summary"] {
+                stack.set_visible_child_name("card");
+                until("the card offers to open it", &|| named(card.upcast_ref(), button).is_some());
+                named(card.upcast_ref(), button).unwrap().downcast::<gtk::Button>().unwrap().emit_clicked();
+                assert_eq!(stack.visible_child_name().as_deref(), Some("after"));
+                // the folder lists the newest first: the recovered one is the second
+                until("the After recording page shows the recovered recording", &|| rows.row_at_index(1).is_some() && shown() == Some(1));
+            }
+            // filled again (the list updated): it stays on it
+            stack.set_visible_child_name("card");
+            stack.set_visible_child_name("after");
+            let end = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < end {
+                ctx.iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(shown(), Some(1));
+            window.destroy();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     /// [`the_page_looks_again_once_at_the_time_it_says`] on every run of the tests, on a private display.
