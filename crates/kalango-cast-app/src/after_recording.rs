@@ -126,6 +126,17 @@ fn row_kind(path: &Path, all: &[Recording]) -> &'static str {
     tr("recording · MP4")
 }
 
+/// The recording made since the listing `before` (the newest new one that is a recording itself, not a highlight, a
+/// format's copy or a sound track of one): shown first once it ends, rather than the one shown before it. None on the
+/// first listing (the newest is shown anyway).
+fn just_made(before: &[Recording], now: &[Recording]) -> Option<PathBuf> {
+    if before.is_empty() {
+        return None;
+    }
+    let new = |r: &&Recording| !before.iter().any(|b| b.path == r.path);
+    now.iter().filter(new).find(|r| row_kind(&r.path, now) == tr("recording · MP4")).map(|r| r.path.clone())
+}
+
 fn file_name(p: &Path) -> String {
     cast_core::text::escape_unsafe(&p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
 }
@@ -809,14 +820,17 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 if !can.export {
                     export_note.set_visible(false);
                 }
+                // a recording that came since the last listing, the newest (one just made): shown before the one that was
+                let new_one = just_made(&current.borrow(), &recs);
                 *current.borrow_mut() = recs.clone();
                 // the one asked for (opened from another page, a summary asked elsewhere, a recording just renamed), else
-                // the one shown, else the newest
+                // one just made, else the one shown, else the newest
                 let asked = OPEN
                     .with(|o| o.borrow_mut().take())
                     .into_iter()
                     .chain(after_director::wanted())
                     .chain(next.borrow_mut().take())
+                    .chain(new_one)
                     .chain(selected.borrow().as_ref().map(|r| r.path.clone()));
                 let i = asked.into_iter().find_map(|p| recs.iter().position(|r| r.path == p)).unwrap_or(0);
                 pick(recs.get(i));
@@ -1031,6 +1045,21 @@ mod tests {
             kinds,
             [tr("recording · MP4"), tr("highlight in 9:16 · MP4"), tr("recording in 9:16 · MP4"), tr("ISO sound track · MP4"), tr("recording · MP4"),]
         );
+    }
+
+    /// A recording just made is the one shown once it ends (the page kept the one shown before); a highlight or a format's
+    /// copy made since is not taken for one.
+    #[test]
+    fn the_recording_just_made_is_shown() {
+        let d = Path::new("/v");
+        let rec = |n: &str, at: i64| Recording { path: d.join(n), bytes: 1, modified: at };
+        let before = vec![rec("Cast 2.mp4", 20), rec("Cast 1.mp4", 10)];
+        assert_eq!(just_made(&[], &before), None, "the first listing shows the newest anyway");
+        assert_eq!(just_made(&before, &before), None);
+        let now = vec![rec("Cast 3 · 9x16.mp4", 30), rec("Cast 3.mp4", 30), rec("Cast 2.mp4", 20), rec("Cast 1.mp4", 10)];
+        assert_eq!(just_made(&before, &now), Some(d.join("Cast 3.mp4")));
+        let cut = vec![rec("Cast 1 · destaque.mp4", 40), rec("Cast 2.mp4", 20), rec("Cast 1.mp4", 10)];
+        assert_eq!(just_made(&before, &cut), None, "a highlight is not a recording just made");
     }
 
     /// Saving says where it went, or why it did not (O08: in silence).
