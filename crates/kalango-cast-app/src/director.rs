@@ -1245,8 +1245,15 @@ pub fn page() -> gtk::Box {
                 glib::Propagation::Proceed
             });
         }
+        let autonomy = autonomy.clone();
         manual.connect_active_notify(move |m| {
             if syncing.get() {
+                return;
+            }
+            // the switch already says the level in use, and no look is running: nothing changed. (A level that could not
+            // be turned on puts the switch back from inside this handler; GTK runs the handler again for that change
+            // once `syncing` is down, and it said "turn Manual mode off" over why it stayed off: T41.)
+            if m.is_active() == (autonomy.get() == Autonomy::Manual) && !turning.pending.get() {
                 return;
             }
             let level = if m.is_active() { Autonomy::Manual } else { chosen.get() };
@@ -2845,6 +2852,47 @@ mod tests {
             spin(4.0);
             let after = std::fs::read_to_string(&newer_log).unwrap_or_default().lines().count();
             assert_eq!(after, asked, "a page that is gone asked again");
+        });
+    }
+
+    /// T41: without the kalango-agente, turning Manual mode off says why the Director stays off, as "Proposes" does (the
+    /// switch came back on and the page said "turn Manual mode off to turn it on").
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the page is built)"]
+    fn turning_manual_off_without_the_model_says_it_is_missing() {
+        on_gtk(move || {
+            let t = crate::gtk_thread::PageTest::new("director-no-model");
+            t.use_agente(&t.dir().join("kalango-agente-que-nao-existe"));
+            let ctx = glib::MainContext::default();
+            let spin = || {
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_millis(300) {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let page_text = |page: &gtk::Box| {
+                let mut all = Vec::new();
+                texts(page.upcast_ref(), &mut all);
+                all.join(" | ")
+            };
+            let missing = tr("The local model (kalango-agente) is not installed here: the Director needs it.");
+            let ways: [fn(&gtk::Box); 2] = [|p| manual_switch(p).set_active(false), |p| press(p, tr("Proposes"))];
+            for turn_on in ways {
+                let page = super::page();
+                spin();
+                turn_on(&page);
+                spin();
+                let text = page_text(&page);
+                assert!(text.contains(missing), "why it stays off: {text}");
+                assert!(!text.contains(off_note()), "never 'turn Manual mode off' over it: {text}");
+                assert!(manual_switch(&page).is_active(), "it stays off");
+                assert_eq!(picked(&page), [tr("Manual")]);
+                // turned off again: said again, still
+                manual_switch(&page).set_active(false);
+                spin();
+                assert!(page_text(&page).contains(missing) && manual_switch(&page).is_active());
+            }
         });
     }
 
