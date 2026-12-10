@@ -1389,6 +1389,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             tr("Isolate voice"),
             "mic",
             tr("voice isolation, volume and effects of this sound"),
+            if i == 0 { crate::audio::AudioPlace::Computer } else { crate::audio::AudioPlace::Mic },
             &["studio-btn", "mix-row"],
         );
         iso.set_valign(gtk::Align::Center);

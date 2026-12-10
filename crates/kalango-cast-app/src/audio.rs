@@ -125,52 +125,98 @@ pub fn without_audio_app_note(text: &str) -> gtk::Label {
     note
 }
 
+/// The sound a Kalango Audio button is about, and where it is there. Kalango Audio opens on no sound of its own: it takes
+/// no argument, D-Bus call or address that would pick a session or a block (its window opens on its sessions, and it
+/// runs one copy per start), so the button says which block to open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioPlace {
+    Mic,
+    Computer,
+    Both,
+}
+
+impl AudioPlace {
+    /// Where the sound is in Kalango Audio (its blocks' names as it shows them).
+    pub fn there(self) -> &'static str {
+        match self {
+            AudioPlace::Mic => tr(
+                "In Kalango Audio, the microphone is the “Microphone or input” block of your session: open the session and pick that block (Kalango Cast cannot open it there for you).",
+            ),
+            AudioPlace::Computer => tr(
+                "In Kalango Audio, the computer's sound is the “System sound” block of your session: open the session and pick that block (Kalango Cast cannot open it there for you).",
+            ),
+            AudioPlace::Both => tr(
+                "In Kalango Audio, the microphone is the “Microphone or input” block of your session and the computer's sound its “System sound” block: open the session and pick the block (Kalango Cast cannot open it there for you).",
+            ),
+        }
+    }
+}
+
 /// A button that opens Kalango Audio (`text` beside `icon_name`; `what`: what is done there, for the tooltip), shown
-/// only while it is installed (a page says why it is not with [`without_audio_app_note`]). Removed meanwhile, the
-/// click says how to get it, in a popover by the button; a failed start says why there too.
-pub fn audio_app_button(text: &str, icon_name: &'static str, what: &str, classes: &[&str]) -> gtk::Button {
-    audio_app_button_with(text, icon_name, what, classes, Rc::new(find_audio_app))
+/// only while it is installed (a page says why it is not with [`without_audio_app_note`]). It says where `place` is
+/// there: in its tooltip, and once Kalango Audio is opening, in a note by the button that stays until it is closed (the
+/// window that opens takes the focus). Removed meanwhile, the click says how to get it, in that note; a failed start
+/// says why there too.
+pub fn audio_app_button(text: &str, icon_name: &'static str, what: &str, place: AudioPlace, classes: &[&str]) -> gtk::Button {
+    audio_app_button_with(text, icon_name, what, place, classes, Rc::new(find_audio_app))
 }
 
 /// [`audio_app_button`], finding Kalango Audio with `find` (the tests' own).
-fn audio_app_button_with(text: &str, icon_name: &'static str, what: &str, classes: &[&str], find: FindAudioApp) -> gtk::Button {
+fn audio_app_button_with(text: &str, icon_name: &'static str, what: &str, place: AudioPlace, classes: &[&str], find: FindAudioApp) -> gtk::Button {
     let inner = hbox(6);
     inner.append(&icon(icon_name, 14, &["text2"]));
     let l = label(text, &["t12", "medium"]);
     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
     inner.append(&l);
     let b = gtk::Button::builder().child(&inner).css_classes(classes.iter().copied().chain(["audio-app"]).collect::<Vec<_>>()).build();
-    b.set_tooltip_text(Some(&trf("Opens Kalango Audio: {what}", &[("what", what.to_string())])));
+    b.set_tooltip_text(Some(&format!("{}\n{}", trf("Opens Kalango Audio: {what}", &[("what", what.to_string())]), place.there())));
     b.update_property(&[gtk::accessible::Property::Label(text)]);
     let pop = gtk::Popover::new();
     pop.set_parent(&b);
+    pop.set_widget_name("audio-app-said");
+    let row = hbox(4);
     let said = wrap("", &["t12"]);
     said.set_max_width_chars(48);
     said.set_margin_top(10);
     said.set_margin_bottom(10);
     said.set_margin_start(12);
-    said.set_margin_end(12);
-    pop.set_child(Some(&said));
+    row.append(&said);
+    let close = gtk::Button::builder().child(&icon("close", 12, &["text2"])).css_classes(["flat"]).valign(gtk::Align::Start).build();
+    close.set_tooltip_text(Some(tr("Close")));
+    close.set_margin_top(4);
+    close.set_margin_end(4);
+    {
+        let pop = pop.downgrade();
+        close.connect_clicked(move |_| {
+            if let Some(p) = pop.upgrade() {
+                p.popdown();
+            }
+        });
+    }
+    row.append(&close);
+    pop.set_child(Some(&row));
     show_with_audio_app_found(b.upcast_ref(), true, find.clone());
     b.connect_clicked(move |b| {
-        let shown = match find() {
+        let (text, stays) = match find() {
             Some(app) => match open_audio_app(&app, b.upcast_ref()) {
-                Ok(()) => None,
-                Err(why) => Some(trf("Kalango Audio did not start: {why}", &[("why", why)])),
+                Ok(()) => (place.there().to_string(), true),
+                Err(why) => (trf("Kalango Audio did not start: {why}", &[("why", why)]), false),
             },
-            None => Some(how_to_get_audio().to_string()),
+            None => (how_to_get_audio().to_string(), false),
         };
-        if let Some(text) = shown {
-            said.set_label(&text);
-            pop.popup();
-        }
+        said.set_label(&text);
+        // (where to go in Kalango Audio stays while its window comes up and takes the focus: closed by its ×)
+        pop.set_autohide(!stays);
+        close.set_visible(stays);
+        said.set_margin_end(if stays { 0 } else { 12 });
+        crate::ui::widgets::popup_inward(&pop, b);
     });
     b
 }
 
 /// One channel strip as the design draws it (176 × 574): (strip, device label, meter, dB label, mute button). The
 /// volume, solo, monitoring and effects are Kalango Audio's: the strip opens it.
-fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, Rc<Meter>, gtk::Label, gtk::ToggleButton) {
+fn strip(title: &str, ic: &'static str, place: AudioPlace) -> (gtk::Box, gtk::Label, Rc<Meter>, gtk::Label, gtk::ToggleButton) {
     let s = vbox(0);
     s.add_css_class("mix-strip");
     // the design's 176 × 574 (a size request counts the border, as the design does)
@@ -223,12 +269,25 @@ fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, Rc<Meter>, gtk
         .tooltip_text(tr("Mute: this sound is not recorded (the Studio's switch)"))
         .build();
     btns.append(&mute);
-    let more =
-        audio_app_button(tr("Kalango Audio"), "sliders", tr("this sound's volume, solo, headphones, voice isolation and effects"), &["mix-btn"]);
+    let more = audio_app_button(
+        tr("Kalango Audio"),
+        "sliders",
+        tr("this sound's volume, solo, headphones, voice isolation and effects"),
+        place,
+        &["mix-btn"],
+    );
     more.set_hexpand(true);
     btns.append(&more);
     s.append(&btns);
-    let what = wrap(tr("Volume, solo, headphones, voice isolation and effects are set in Kalango Audio."), &["t11", "muted"]);
+    // (and where: Kalango Audio opens on no sound of its own)
+    let what = wrap(
+        if place == AudioPlace::Mic {
+            tr("Volume, solo, headphones, voice isolation and effects are set in Kalango Audio, in its “Microphone or input” block.")
+        } else {
+            tr("Volume, solo, headphones, voice isolation and effects are set in Kalango Audio, in its “System sound” block.")
+        },
+        &["t11", "muted"],
+    );
     what.set_margin_top(10);
     s.append(&what);
     (s, dev, meter, db, mute)
@@ -261,6 +320,7 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
         tr("Open in Kalango Audio"),
         "sliders",
         tr("each sound's volume, solo, headphones, voice isolation and effects"),
+        AudioPlace::Both,
         &["after-btn"],
     );
     open.set_valign(gtk::Align::Center);
@@ -278,8 +338,8 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
     left.set_hexpand(true);
     let channels = hbox(12);
     channels.set_valign(gtk::Align::Start);
-    let (s_mic, mic_dev, mic_meter, mic_db, mic_mute) = strip(tr("Microphone"), "mic");
-    let (s_desk, desk_dev, desk_meter, desk_db, desk_mute) = strip(tr("Computer sound"), "volume");
+    let (s_mic, mic_dev, mic_meter, mic_db, mic_mute) = strip(tr("Microphone"), "mic", AudioPlace::Mic);
+    let (s_desk, desk_dev, desk_meter, desk_db, desk_mute) = strip(tr("Computer sound"), "volume", AudioPlace::Computer);
     s_mic.add_css_class("selected");
     channels.append(&s_mic);
     channels.append(&s_desk);
@@ -415,7 +475,7 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
         r.append(&wrap(t, &["t11", "text2"]));
         there.append(&r);
     }
-    let go = audio_app_button(tr("Open in Kalango Audio"), "sliders", tr("the microphone's chain"), &["after-btn", "primary"]);
+    let go = audio_app_button(tr("Open in Kalango Audio"), "sliders", tr("the microphone's chain"), AudioPlace::Mic, &["after-btn", "primary"]);
     go.set_halign(gtk::Align::Start);
     go.set_margin_top(6);
     there.append(&go);
@@ -613,9 +673,20 @@ mod tests {
         });
     }
 
+    /// Each place names its block as Kalango Audio shows it: the microphone, its “Microphone or input”; the computer's
+    /// sound, its “System sound”; both, both.
+    #[test]
+    fn each_button_says_which_block_is_its_sound_in_kalango_audio() {
+        let (mic, system) = (tr("“Microphone or input”"), tr("“System sound”"));
+        assert!(AudioPlace::Mic.there().contains(mic) && !AudioPlace::Mic.there().contains(system));
+        assert!(AudioPlace::Computer.there().contains(system) && !AudioPlace::Computer.there().contains(mic));
+        assert!(AudioPlace::Both.there().contains(mic) && AudioPlace::Both.there().contains(system));
+    }
+
     /// The button shows only with Kalango Audio there (a line says why it is not, in its place), and again as soon as
-    /// one of them comes on screen after it was installed; it opens Kalango Audio (its program runs); removed
-    /// meanwhile, the click says how to get it (nothing runs); a program that cannot start says why.
+    /// one of them comes on screen after it was installed; it opens Kalango Audio (its program runs) and says which
+    /// block is the sound there, in a note that stays (Kalango Audio's window takes the focus) until its × closes it;
+    /// removed meanwhile, the click says how to get it (nothing runs); a program that cannot start says why.
     #[test]
     #[ignore = "needs a display: DISPLAY (the button is built)"]
     fn the_button_opens_kalango_audio_or_says_how_to_get_it() {
@@ -630,7 +701,9 @@ mod tests {
             let row = hbox(0);
             let found: Rc<std::cell::RefCell<Option<AudioApp>>> = Rc::default();
             let f2 = found.clone();
-            let b = audio_app_button_with("Kalango Audio", "sliders", "x", &[], Rc::new(move || f2.borrow().clone()));
+            let b = audio_app_button_with("Kalango Audio", "sliders", "x", AudioPlace::Mic, &[], Rc::new(move || f2.borrow().clone()));
+            // said before the click too
+            assert!(b.tooltip_text().unwrap().ends_with(AudioPlace::Mic.there()), "{:?}", b.tooltip_text());
             let f3 = found.clone();
             let note = wrap("why", &[]);
             show_with_audio_app_found(note.upcast_ref(), false, Rc::new(move || f3.borrow().clone()));
@@ -667,14 +740,16 @@ mod tests {
                 }
                 panic!("the button's popover")
             };
-            let said = || pop().child().and_downcast::<gtk::Label>().unwrap().label().to_string();
+            let row_of = || pop().child().and_downcast::<gtk::Box>().unwrap();
+            let said = || row_of().first_child().and_downcast::<gtk::Label>().unwrap().label().to_string();
+            let close = || row_of().last_child().and_downcast::<gtk::Button>().unwrap();
             // not installed: how to get it, and nothing runs
             b.emit_clicked();
-            assert!(pop().is_visible());
+            assert!(pop().is_visible() && pop().is_autohide() && !close().is_visible());
             assert_eq!(said(), how_to_get_audio());
             assert!(!marker.exists());
             pop().popdown();
-            // installed: it runs (no popover)
+            // installed: it runs, and where the microphone is there is said, until it is closed
             *found.borrow_mut() = Some(AudioApp::Program(fake.clone()));
             b.emit_clicked();
             let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -682,12 +757,17 @@ mod tests {
                 assert!(std::time::Instant::now() < end, "Kalango Audio's program ran");
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            assert!(!pop().is_visible());
+            assert!(pop().is_visible() && !pop().is_autohide() && close().is_visible());
+            assert_eq!(said(), AudioPlace::Mic.there());
+            close().emit_clicked();
+            settle();
+            assert!(!pop().is_visible(), "closed by its ×");
             // a program that cannot start: why
             *found.borrow_mut() = Some(AudioApp::Program(dir.join("gone")));
             b.emit_clicked();
             assert!(pop().is_visible());
             assert!(said().starts_with(&trf("Kalango Audio did not start: {why}", &[("why", String::new())])), "{}", said());
+            assert!(pop().is_autohide() && !close().is_visible());
             window.destroy();
         });
     }

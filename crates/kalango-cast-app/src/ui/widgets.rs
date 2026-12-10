@@ -234,6 +234,21 @@ pub fn clear(b: &gtk::Box) {
     }
 }
 
+/// Opens `pop` (shown from `from`) toward the middle of the window: from `from`'s left edge to the right when it sits in
+/// the window's left half, from its right edge to the left in the right half. (Centred on a widget near an edge, a
+/// popover wider than it stood out past the page, over the rail, cut where the window or the screen ends.)
+pub fn popup_inward(pop: &gtk::Popover, from: &impl IsA<gtk::Widget>) {
+    let from: &gtk::Widget = from.upcast_ref();
+    if let Some(root) = from.root() {
+        let root: &gtk::Widget = root.upcast_ref();
+        let middle = gtk::graphene::Point::new(from.width() as f32 / 2.0, 0.0);
+        if let Some(p) = from.compute_point(root, &middle) {
+            pop.set_halign(if p.x() < root.width() as f32 / 2.0 { gtk::Align::Start } else { gtk::Align::End });
+        }
+    }
+    pop.popup();
+}
+
 /// A flow box whose children are at least `min` px wide, as many per line as fit (never a fixed column count).
 pub fn flow(min: i32, spacing: u32) -> gtk::FlowBox {
     let f = gtk::FlowBox::new();
