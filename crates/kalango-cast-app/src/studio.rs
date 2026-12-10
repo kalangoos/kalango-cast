@@ -2268,6 +2268,13 @@ mod tests {
                 ),
                 ("broadcast", crate::broadcast::page(tx).0.upcast()),
                 ("director", crate::director::page().upcast()),
+                // T19: as a recording fills it (who is speaking, the captions' languages, the last line translated): a
+                // text on one line held it at 1045 px in a 1000 px window
+                ("director while recording", {
+                    let page = crate::director::page();
+                    all_shown(page.upcast_ref());
+                    page.upcast()
+                }),
                 ("captions", crate::captions::page(&gtk::Switch::new()).upcast()),
                 ("after recording", crate::after_recording::page(&window, folder.clone()).upcast()),
             ];
@@ -2303,6 +2310,23 @@ mod tests {
             }
             assert!(over.is_empty(), "pages wider than the window beside the rail:\n{}", over.join("\n"));
         });
+    }
+
+    /// `w` with everything it may show shown, as a recording fills it: every hidden part shown, every empty text a long
+    /// one (a popover stays closed).
+    fn all_shown(w: &gtk::Widget) {
+        if w.is::<gtk::Popover>() {
+            return;
+        }
+        w.set_visible(true);
+        if let Some(l) = w.downcast_ref::<gtk::Label>().filter(|l| l.text().is_empty()) {
+            l.set_text("Português → English, Español, Français, Deutsch · LFM3-Audio · atraso 145 ms · 5 faixas de legenda · “Santo bem, isso é ótimo de fofo! O que o bichinho, você idiota?”");
+        }
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            all_shown(&x);
+            c = x.next_sibling();
+        }
     }
 
     /// A page wider than the window scrolls in it: what the window asks for is not the page's width (it would grow

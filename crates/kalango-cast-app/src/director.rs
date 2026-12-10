@@ -1309,7 +1309,8 @@ pub fn page() -> gtk::Box {
         &["t11", "muted"],
     );
     who.append(&who_note);
-    let who_foot = label(tr("last 2 min · told from the voices on this computer, without a model: an estimate"), &["t10", "dim"]);
+    // (every text of the middle column wraps: one on a single line held the page wider than a 1000 px window, T19)
+    let who_foot = wrap(tr("last 2 min · told from the voices on this computer, without a model: an estimate"), &["t10", "dim"]);
     who_foot.set_xalign(0.0);
     who_foot.set_margin_top(4);
     who_foot.set_visible(false);
@@ -1323,7 +1324,7 @@ pub fn page() -> gtk::Box {
     middle.append(&section(tr("Captions and translation"), 16));
     let cap_panel = boxed(90);
     // as drawn: the languages (spoken → translated), the model, its delay and the tracks, and the last translated line
-    let cap_title = label("", &["t12", "semibold"]);
+    let cap_title = wrap("", &["t12", "semibold"]);
     cap_title.set_xalign(0.0);
     cap_title.set_visible(false);
     cap_panel.append(&cap_title);
