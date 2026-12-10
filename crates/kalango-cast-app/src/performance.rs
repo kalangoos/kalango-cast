@@ -976,8 +976,9 @@ pub fn page(
     }
     bottom.append(&energy);
     body.append(&bottom);
-    crate::ui::widgets::reflow(&mid, 1100, vec![]);
-    crate::ui::widgets::reflow(&bottom, 1100, vec![]);
+    // (windows' widths: the rail and the paddings counted, the page fits; `no_page_asks_for_more_than_the_window`)
+    crate::ui::widgets::reflow(&mid, 1150, vec![]);
+    crate::ui::widgets::reflow(&bottom, 1150, vec![]);
     crate::ui::widgets::reflow(&graphs, 900, vec![]);
 
     // capacity results

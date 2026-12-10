@@ -556,8 +556,8 @@ fn mute_button(m: &gtk::ToggleButton, sw: &gtk::Switch, now: &gtk::ToggleButton)
 }
 
 /// From this window width the side panel stands beside the page (below, under it) and the routes keep the design's
-/// columns.
-const SIDE_BY_SIDE: i32 = 1300;
+/// columns (a window's width: the rail and the paddings counted, the page fits in it; the test `no_page_asks_for_more_than_the_window` holds it).
+const SIDE_BY_SIDE: i32 = 1540;
 
 /// The page's rules.
 pub const CSS: &str = r#"

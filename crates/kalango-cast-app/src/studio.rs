@@ -2186,6 +2186,118 @@ mod tests {
         crate::on_private_display("studio::tests::a_page_never_widens_the_window_now");
     }
 
+    /// [`no_page_asks_for_more_than_the_window_now`] on every run of the tests, on a private display.
+    #[test]
+    fn no_page_asks_for_more_than_the_window() {
+        crate::on_private_display("studio::tests::no_page_asks_for_more_than_the_window_now");
+    }
+
+    /// Every page fits beside the rail at every window width from 860 px to the design's (1920 px): its columns go
+    /// under one another where the window is narrow, it never scrolls sideways. (Narrower, the design's fixed sizes,
+    /// the scene editor's 760 px stage, which the snapping is measured on, the Audio page's 176 px strips or the 720 px
+    /// card of a recording to finish, may make it scroll.) Measured with the window's style sheet and Kalango Audio's
+    /// buttons shown, as on a computer that has it. (The Audio, Recording, Director and scene editor pages kept their
+    /// columns side by side down to 1300 px windows, counting the window's width as theirs, and scrolled sideways up to
+    /// about 1730 px; Performance between 1100 and 1150 px; Captions down to 1000 px.)
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn no_page_asks_for_more_than_the_window_now() {
+        crate::on_gtk(|| {
+            let t = crate::gtk_thread::PageTest::new("pages-width");
+            // Kalango Audio there, as on a computer that has it: its buttons take their room on the pages
+            let bin = t.dir().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("kalango-audio"), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(bin.join("kalango-audio"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+            // SAFETY: this test runs alone in its own process (`on_private_display`): no other thread reads the
+            // environment meanwhile
+            unsafe { std::env::set_var("PATH", path) };
+            let folder = std::rc::Rc::new(std::cell::RefCell::new(t.dir().join("videos")));
+            std::fs::create_dir_all(&*folder.borrow()).unwrap();
+            let window = gtk::ApplicationWindow::builder().build();
+            let loaded = crate::scenes::load(&t.dir().join("cenas.json"));
+            let scenes = std::rc::Rc::new(std::cell::RefCell::new(loaded.scenes));
+            let saver = crate::scenes::Saver::new(scenes.clone(), t.dir().join("cenas.json"), true);
+            let (tx, _rx) = async_channel::bounded(1);
+            let (iso_view, _) = crate::iso::view(
+                gtk::Button::new(),
+                gtk::Button::new(),
+                gtk::Switch::new(),
+                gtk::Switch::new(),
+                folder.clone(),
+                crate::iso::ReplayControls::new(),
+            );
+            let pages: Vec<(&str, gtk::Widget)> = vec![
+                (
+                    "audio",
+                    crate::audio::page(
+                        gtk::Switch::new(),
+                        gtk::Switch::new(),
+                        gtk::CheckButton::new(),
+                        gtk::Label::new(None),
+                        [gtk::ToggleButton::new(), gtk::ToggleButton::new()],
+                    )
+                    .upcast(),
+                ),
+                ("scene editor", crate::scene_editor::page(scenes.clone(), saver).0.upcast()),
+                ("recording", iso_view.upcast()),
+                (
+                    "recordings to finish",
+                    crate::recovery::page(
+                        &window,
+                        folder.clone(),
+                        || {},
+                        || {},
+                        gtk::Button::new(),
+                        gtk::Switch::new(),
+                        gtk::Switch::new(),
+                        gtk::Button::new(),
+                        crate::iso::ReplayControls::new(),
+                    )
+                    .upcast(),
+                ),
+                ("broadcast", crate::broadcast::page(tx).0.upcast()),
+                ("director", crate::director::page().upcast()),
+                ("captions", crate::captions::page(&gtk::Switch::new()).upcast()),
+                ("after recording", crate::after_recording::page(&window, folder.clone()).upcast()),
+                ("performance", crate::performance::page(gtk::CheckButton::new(), scenes.clone(), Vec::new()).upcast()),
+            ];
+            // with the window's own style sheet, in a window as the app's (its paddings and fonts take their room)
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(&crate::app::stylesheet(false));
+            gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+            let windows: Vec<gtk::Window> = pages
+                .iter()
+                .map(|(_, page)| {
+                    let w = gtk::Window::new();
+                    w.add_css_class("cast");
+                    w.set_child(Some(&page_scroll(page)));
+                    w
+                })
+                .collect();
+            let mut over = Vec::new();
+            // (every 10 px: each breakpoint's both sides)
+            for width in (860..=1920).step_by(10) {
+                crate::ui::widgets::set_window_width(width);
+                // (the rail beside the pages, and the window's border)
+                let room = width - 66;
+                for (name, page) in &pages {
+                    let (min_w, _, _, _) = page.measure(gtk::Orientation::Horizontal, -1);
+                    if min_w > room {
+                        over.push(format!("{name}: {min_w} px in a {width} px window"));
+                    }
+                }
+            }
+            window.destroy();
+            for w in windows {
+                w.destroy();
+            }
+            assert!(over.is_empty(), "pages wider than the window beside the rail:\n{}", over.join("\n"));
+        });
+    }
+
     /// A page wider than the window scrolls in it: what the window asks for is not the page's width (it would grow
     /// the window, and a window never shrinks back).
     #[test]

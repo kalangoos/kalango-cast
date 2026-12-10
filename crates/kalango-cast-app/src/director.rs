@@ -1289,8 +1289,9 @@ pub fn page() -> gtk::Box {
     local.set_margin_top(16);
     right.append(&local);
     main.append(&right);
-    // narrow windows: the permissions go under, then the middle under the proposals
-    crate::ui::widgets::reflow(&main, 1300, vec![(right.clone().upcast(), 400)]);
+    // narrow windows: the permissions go under, then the middle under the proposals (windows' widths: the rail and the
+    // paddings counted, the page fits; `no_page_asks_for_more_than_the_window`)
+    crate::ui::widgets::reflow(&main, 1330, vec![(right.clone().upcast(), 400)]);
     crate::ui::widgets::reflow(&body, 1000, vec![(left.clone().upcast(), 560)]);
     root.append(&main);
 

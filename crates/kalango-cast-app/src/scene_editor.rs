@@ -36,6 +36,13 @@ const SQUARE: i32 = 258;
 const HEAD_SIDE_BY_SIDE: i32 = 1120;
 /// From this window width the 9:16 panel stands beside the 16:9 stage (below, under it).
 const FORMATS_SIDE_BY_SIDE: i32 = 1140;
+/// From this window width the snapping notes stand beside the 1:1 panel (below, under it).
+const SQUARE_SIDE_BY_SIDE: i32 = 880;
+/// From this window width the layers and the inspector stand beside the stage (below, under it). These are windows'
+/// widths: the rail and the paddings counted, the page fits (the test `no_page_asks_for_more_than_the_window` holds
+/// them; the layers and the inspector used to stand beside the stage from 1300 px, and the page scrolled sideways up
+/// to 1730).
+const COLUMNS_SIDE_BY_SIDE: i32 = 1730;
 /// Snapping: within this many stage px of a guide; the safe margin, canvas px.
 const SNAP_PX: f64 = 8.0;
 const MARGIN: f64 = 24.0;
@@ -2616,6 +2623,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         spec.append(&l);
     }
     bottom.append(&spec);
+    crate::ui::widgets::reflow(&bottom, SQUARE_SIDE_BY_SIDE, vec![(spec.clone().upcast(), 480)]);
     body.append(&bottom);
     main.append(&body);
 
@@ -2773,7 +2781,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     filters_s.append(&add_filter);
     side.append(&inspector);
     main.append(&side);
-    crate::ui::widgets::reflow(&main, 1300, vec![(col.clone().upcast(), 268), (side.clone().upcast(), 340)]);
+    crate::ui::widgets::reflow(&main, COLUMNS_SIDE_BY_SIDE, vec![(col.clone().upcast(), 268), (side.clone().upcast(), 340)]);
     root.append(&main);
 
     let ed = Rc::new(Editor {

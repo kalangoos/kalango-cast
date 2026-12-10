@@ -463,8 +463,9 @@ pub fn view(
     right.append(&markers_note);
     body.append(&right);
     root.append(&body);
-    crate::ui::widgets::reflow(&body, 1300, vec![(right.clone().upcast(), 360)]);
-    crate::ui::widgets::reflow(&cards, 1100, vec![]);
+    // (windows' widths: the rail and the paddings counted, the page fits; `no_page_asks_for_more_than_the_window`)
+    crate::ui::widgets::reflow(&body, 1630, vec![(right.clone().upcast(), 360)]);
+    crate::ui::widgets::reflow(&cards, 1270, vec![]);
 
     let update: Update = Rc::new(move |r: &Reading| {
         let dir = folder.borrow().clone();

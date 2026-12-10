@@ -405,7 +405,7 @@ pub(crate) fn end_now(code: glib::ExitCode) -> ! {
 
 /// The window's style sheet: the sibling apps' sheet and the Studio's; of the first window's sheet only the consent
 /// dialog's rules stay.
-fn stylesheet(light: bool) -> String {
+pub(crate) fn stylesheet(light: bool) -> String {
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
     format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
