@@ -162,21 +162,47 @@ fn ask_at(dir: &Path, bin: &Path, input: &Value) -> Result<Value, String> {
     r
 }
 
-/// The command that runs `program` (an open file) shown as `bin`, with `args`. A program (ELF) runs by `fexecve` on its
-/// close-on-exec descriptor: nothing it starts (the model's server) gets a copy of it. A script cannot (its
-/// interpreter opens it by name, `/proc/self/fd/N`): its descriptor stays open for it, and so for what it starts.
+/// The command that runs `program` (an open file) shown as `bin`, with `args`: the app's kalango-agente (its model
+/// servers are the app's, and it dies with the app).
 fn program_command(program: &std::fs::File, bin: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(program)));
+    std::os::unix::process::CommandExt::arg0(&mut cmd, bin).args(args);
+    // (first: the steps below run after it, and the script's descriptor is kept)
+    crate::captions::closing_inherited(&mut cmd);
+    crate::model_servers::for_agent(&mut cmd);
+    // (last: it takes the command's environment as it is now)
+    by_descriptor(cmd, program, bin, args)
+}
+
+/// The environment `cmd`'s program gets: this process's, with the command's own changes.
+fn child_environment(cmd: &Command) -> Vec<std::ffi::CString> {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let mut all: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> = std::env::vars_os().collect();
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => all.insert(k.to_owned(), v.to_owned()),
+            None => all.remove(k),
+        };
+    }
+    all.into_iter()
+        .filter_map(|(k, v)| {
+            let mut kv = k.into_vec();
+            kv.push(b'=');
+            kv.extend_from_slice(v.as_bytes());
+            std::ffi::CString::new(kv).ok()
+        })
+        .collect()
+}
+
+/// `cmd` made to run `program` (an open file) by its descriptor. A program (ELF) runs by `fexecve` on its close-on-exec
+/// descriptor: nothing it starts (the model's server) gets a copy of it. A script cannot (its interpreter opens it by
+/// name, `/proc/self/fd/N`): its descriptor stays open for it, and so for what it starts.
+fn by_descriptor(mut cmd: Command, program: &std::fs::File, bin: &Path, args: &[&str]) -> Command {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::FileExt as _;
     use std::os::unix::process::CommandExt as _;
     let fd = program.as_raw_fd();
-    let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
-    cmd.arg0(bin).args(args);
-    // (first: the steps below run after it, and the script's descriptor is kept)
-    crate::captions::closing_inherited(&mut cmd);
-    // the model servers it starts are the app's, and it dies with the app
-    crate::model_servers::for_agent(&mut cmd);
     let mut head = [0u8; 4];
     let elf = program.read_at(&mut head, 0).is_ok_and(|n| n == 4) && head == *b"\x7fELF";
     if elf {
@@ -186,18 +212,22 @@ fn program_command(program: &std::fs::File, bin: &Path, args: &[&str]) -> Comman
             .filter_map(|a| std::ffi::CString::new(a).ok())
             .collect();
         let ptrs = std::sync::Arc::new(argv);
-        // SAFETY: between fork and exec only fexecve runs (async-signal-safe); the strings and the pointer array live
-        // in the closure (moved into the child with it); `environ` is the child's own environment, already set
+        // the environment too: std puts the command's changes in place only after the steps before exec have run, so
+        // `environ` there is still the app's own (F19: the Director's kalango-agente never got the app's model sockets,
+        // started its llama-server at the person's, and it outlived the app)
+        let env = std::sync::Arc::new(child_environment(&cmd));
+        let envp: Vec<usize> = env.iter().map(|e| e.as_ptr() as usize).chain([0]).collect();
+        // SAFETY: between fork and exec only fexecve runs (async-signal-safe); the strings and both pointer arrays
+        // live in the closure (moved into the child with it); `envp` holds the addresses of `env`'s strings, ending
+        // in a null one
         unsafe {
             cmd.pre_exec(move || {
-                extern "C" {
-                    static environ: *const *const libc::c_char;
-                }
+                let _strings = &env;
                 let mut av: [*const libc::c_char; 8] = [std::ptr::null(); 8];
                 for (slot, a) in av.iter_mut().zip(ptrs.iter().take(7)) {
                     *slot = a.as_ptr();
                 }
-                libc::fexecve(fd, av.as_ptr(), environ);
+                libc::fexecve(fd, av.as_ptr(), envp.as_ptr().cast::<*const libc::c_char>());
                 Err(std::io::Error::last_os_error())
             });
         }
@@ -2329,6 +2359,44 @@ mod tests {
 
     /// A program (ELF) runs without its copy's descriptor: what it starts (the model's server) never holds it. The mark
     /// is found across the 1 MB pieces the copy is read in.
+    /// F19: a program run by its descriptor gets the command's environment, as one run by name does — above all the
+    /// app's model sockets ([`crate::model_servers::for_agent`]): std sets the environment only after the steps before
+    /// exec, so the Director's and Ctrl+K's kalango-agente got the app's own, started its llama-server at the person's
+    /// socket, and the server outlived the app.
+    #[test]
+    fn a_program_run_by_its_descriptor_gets_the_commands_environment() {
+        let env = sealed_copy(&std::fs::read("/usr/bin/env").unwrap()).unwrap();
+        let printed = |cmd: Command| -> Vec<String> {
+            let mut cmd = by_descriptor(cmd, &env, Path::new("env"), &[]);
+            String::from_utf8_lossy(&cast_core::fork::output(&mut cmd).unwrap().stdout).lines().map(str::to_string).collect()
+        };
+        let mut cmd = Command::new("env");
+        cmd.env("KALANGO_TEST_ENV", "chegou").env_remove("HOME");
+        let got = printed(cmd);
+        assert!(got.iter().any(|l| l == "KALANGO_TEST_ENV=chegou"), "{got:?}");
+        assert!(!got.iter().any(|l| l.starts_with("HOME=")), "a variable taken out stays out");
+        assert!(got.iter().any(|l| l.starts_with("PATH=")), "the rest is this process's");
+        // what the app's agents are given, as the Director's gets it
+        let mut given = Command::new("env");
+        crate::model_servers::for_agent(&mut given);
+        let given: Vec<String> = given.get_envs().filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v?.to_str()?))).collect();
+        let mut env_of_program = program_command(&env, Path::new("env"), &[]);
+        let got: Vec<String> =
+            String::from_utf8_lossy(&cast_core::fork::output(&mut env_of_program).unwrap().stdout).lines().map(str::to_string).collect();
+        for kv in &given {
+            assert!(got.contains(kv), "{kv} did not reach the agent: {got:?}");
+        }
+        if crate::model_servers::folder().is_some() && std::env::var_os("KALANGO_MODELO_SOCKET").is_none() {
+            assert!(given.iter().any(|kv| kv.starts_with("KALANGO_MODELO_SOCKET=")) || shared_text_model_answers(), "{given:?}");
+        }
+    }
+
+    /// Whether a server answers at the person's text-model socket (then it is used, not one of the app's).
+    fn shared_text_model_answers() -> bool {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|r| std::os::unix::net::UnixStream::connect(Path::new(&r).join("kalango/modelo.sock")).is_ok())
+    }
+
     #[test]
     fn what_the_program_starts_never_holds_its_copy() {
         let dir = std::env::temp_dir().join(format!("kalango-cast-director-fd-{}", std::process::id()));
