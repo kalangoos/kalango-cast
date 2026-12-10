@@ -496,7 +496,8 @@ canvas de 1920 × 1080; uma **coleção** é o conjunto de cenas entre as quais 
   quadros com um décimo da taxa; no último degrau com a conexão ainda curta, a página avisa que a live perde quadros
   (e a gravação não). Quem decide olha os
   destinos 4 vezes por segundo: o que espera para sair (a mídia na fila do destino mais os bytes não enviados do
-  socket, que fica pequeno com `TCP_NOTSENT_LOWAT` de 128 KiB), quadros perdidos e o que saiu por segundo. Desce
+  socket, que fica pequeno com `TCP_NOTSENT_LOWAT` de um quarto de segundo da taxa, entre 16 e 128 KiB), quadros
+  perdidos e o que saiu por segundo. Desce
   quando a espera passa de 600 ms (ou de 300 ms crescendo), ou se perdeu quadro: direto para o degrau que cabe em
   85 % do que a conexão levou, e a mídia já na fila é descartada (o próximo quadro é chave: a latência volta na hora).
   Sobe um degrau por vez depois de 10 s de conexão boa; um degrau que não se segurou espera o dobro na próxima vez
@@ -693,8 +694,14 @@ disco; e, sem gravação, `last`: o que a última gravação parada cobriu), `re
 `record.resume`, `record.mark` (`label`: um marcador no arquivo de marcadores ao lado; opcional `at_s`, um momento já
 gravado) e `record.unmark` (`at_s`, `label`), os dois com `path` e `origin_ns` opcionais que recusam a marca feita para
 outra gravação, `record.replay` (salva os últimos `replay_s` segundos como um clipe), a transmissão: `live.start`
-(`destinations`: lista de `{name, url, key}`), `live.stop` e `live.status` (`live`: o estado de cada destino; `ended`:
-por que o serviço encerrou a última), `live.caption` (`text`, `top`, `spoken`: uma legenda na faixa de legendas da
+(`destinations`: lista de `{name, url, key}`), `live.stop` e `live.status` (`live`: o estado de cada destino — o que o
+servidor confirmou ter recebido, `sent_bytes` pelo `bytes_acked` do TCP e `kbps` dos últimos 2 s; `frames` escritos,
+`dropped` e `dropped_audio` deixados de fora; `queued_bytes` no socket, `delay_ms` de atraso e `slow` com um aviso em
+palavras quando a rede é mais lenta que a transmissão (2 s de atraso ou quadros perdidos nos últimos 10 s; com 4 s de
+atraso o que espera é descartado até o próximo quadro-chave e contado); um servidor que recusa a chave (resposta de
+erro, ou três fechamentos seguidos antes de aceitar a publicação) deixa o destino parado com "chave recusada…", e uma
+rede fora do ar continua reconectando com espera crescente até 30 s; `ended`: por que o serviço encerrou a última),
+`live.caption` (`text`, `top`, `spoken`: uma legenda na faixa de legendas da
 transmissão, CEA-608 no vídeo; só a janela, com o segredo, e só o que foi dito — `from_ns` a `to_ns` — com a gravação
 correndo sem pausa, o microfone captado e sem mudo e a transmissão já no ar), as cenas: `scene.switch` (`index`,
 `transition`) e `scene.relink` (só a janela registrada, sob `ask`), `audio.mute` (`desktop` e/ou `mic`: silêncio no lugar
