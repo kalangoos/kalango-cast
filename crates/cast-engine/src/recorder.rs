@@ -799,6 +799,16 @@ fn unfinished_at_its_name(why: &str, f: &std::fs::File, path: &std::path::Path) 
         )
     })
 }
+/// What a recording whose writer gave up (`why`) says when its file (`f`: the recorder's own hold on it, the recording
+/// lock with it) is still at its name `path`: finished in place ([`finished_in_place`]) when it can be, else how to
+/// finish it ([`unfinished_at_its_name`]); None when what is at the name is another file. The hold goes first: finishing
+/// takes the lock (held, it waited 2 s and left the file unfinished, F7 in the lab).
+fn finish_after_failure(why: &str, f: std::fs::File, path: &std::path::Path) -> Option<String> {
+    let said = unfinished_at_its_name(why, &f, path)?;
+    drop(f);
+    Some(finished_in_place(why, path).unwrap_or(said))
+}
+
 /// The recording at `path`, which its writer gave up on (`why`), finished in place as `kalango-cast recover` does (its
 /// torn end kept in `.recuperação` beside it): what is said then. None when it cannot be (no room even for that, or its
 /// writer's last write still holds it): then [`unfinished_at_its_name`] says how to finish it. F7: a file size limit
@@ -3803,17 +3813,17 @@ impl Recorder {
                     cast_mux::remove_if_ours_and_unrecorded(f, path);
                 }
             }
-            if let Some(f) = &self.output {
+            if let Some(f) = self.output.take() {
                 if let Some(tmp) = &self.replacement {
-                    cast_mux::remove_if_ours_and_unrecorded(f, tmp);
+                    cast_mux::remove_if_ours_and_unrecorded(&f, tmp);
                 }
-                cast_mux::remove_if_ours_and_unrecorded(f, &self.view.options.path);
+                cast_mux::remove_if_ours_and_unrecorded(&f, &self.view.options.path);
                 // what was recorded is at its name but not finished (a full disk after it took its place): said so
+                // finished here when it can be (a file size limit, a disk full with a little room left): it opens at once
+                // (F7); else said with what finishes it
                 if let Err(why) = &summary {
-                    if let Some(said) = unfinished_at_its_name(why, f, &self.view.options.path) {
-                        // finished here when it can be (a file size limit, a disk full with a little room left): it opens
-                        // at once (F7); else said with what finishes it
-                        return Err(finished_in_place(why, &self.view.options.path).unwrap_or(said));
+                    if let Some(said) = finish_after_failure(why, f, &self.view.options.path) {
+                        return Err(said);
                     }
                 }
             }
@@ -6971,6 +6981,8 @@ mod tests {
         }
         let path = dir.join("a.mp4");
         let file = cast_mux::open_output(&path, false).unwrap();
+        // (the recorder's own hold on the file, as `Recorder::output`: the recording lock stays with it)
+        let held = file.try_clone().unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(1024);
         let (rv, _) = mpsc::sync_channel(1);
         let (ra, _) = mpsc::sync_channel(1);
@@ -7008,8 +7020,9 @@ mod tests {
         assert!(mux.join().unwrap().is_err(), "the writer's end is the failure");
         assert!(std::fs::metadata(&path).unwrap().len() <= LIMIT, "what was written stays");
         println!("TOLD: {}", told[0]);
-        // finished in place, under the same limit (F7): it opens, its torn end kept apart
-        let said = finished_in_place(&told[0], &path).expect("finished where it stopped");
+        // finished in place, under the same limit, as the recorder's stop does with its hold on the file (F7): it opens,
+        // its torn end kept apart
+        let said = finish_after_failure(&told[0], held, &path).expect("at its name");
         assert!(said.contains(&told[0]) && said.contains(&path.display().to_string()), "{said}");
         assert!(cast_mux::recover::ends_finished(&std::fs::File::open(&path).unwrap()), "finished");
         assert!(std::fs::metadata(&path).unwrap().len() <= LIMIT);
