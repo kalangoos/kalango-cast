@@ -811,6 +811,28 @@ pub struct Model {
     pub done_text: Option<String>,
 }
 
+/// What the window asks the service's permission for: each kind goes through the same dialog, as the window's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Recording,
+    Preview,
+}
+
+impl Asked {
+    pub const ALL: [Asked; 2] = [Asked::Recording, Asked::Preview];
+}
+
+/// Where the window's ask of one kind is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waiting<'a> {
+    /// Not asked (or given up).
+    No,
+    /// Sent, its reply not in yet: a request of the window's that comes now may be it.
+    OnItsWay,
+    /// Held for the person under this id (none: the reply did not say which).
+    Held(Option<&'a str>),
+}
+
 /// The preview before a recording: `Off → Asking → AwaitingConsent → Asking → On`; a recording ends it (it shows
 /// its own picture), and so does the daemon when nobody looks at it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1023,15 +1045,43 @@ impl Model {
         if matches!(self.phase, Phase::Starting | Phase::Recording | Phase::Stopping) {
             return None;
         }
-        let own = self.own_request.as_deref().filter(|_| self.phase == Phase::AwaitingConsent).or_else(|| {
-            // our own preview's request is ours too
-            self.own_preview_request.as_deref().filter(|_| self.preview == PreviewPhase::AwaitingConsent)
-        });
-        // ours: the id our start was given, and (when the service says who asked) the service says it was this window
+        // ours: an id one of our asks was given (each kind's: the recording's, the preview's), and (when the service says
+        // who asked) the service says it was this window
         let ours = |r: &ConsentRequest| r.facts.as_ref().is_none_or(|f| f.window);
-        own.and_then(|id| self.requests.iter().find(|r| r.request_id == id && ours(r)))
+        Asked::ALL
+            .into_iter()
+            .find_map(|k| match self.waiting(k) {
+                Waiting::Held(Some(id)) => self.requests.iter().find(|r| r.request_id == id && ours(r)),
+                _ => None,
+            })
             .map(|r| (r, true))
             .or_else(|| self.requests.iter().find(|r| !self.held.contains(&r.request_id)).map(|r| (r, false)))
+    }
+
+    /// Where the window's ask of `kind` is.
+    fn waiting(&self, kind: Asked) -> Waiting<'_> {
+        match kind {
+            Asked::Recording => match self.phase {
+                Phase::Starting => Waiting::OnItsWay,
+                Phase::AwaitingConsent => Waiting::Held(self.own_request.as_deref()),
+                _ => Waiting::No,
+            },
+            Asked::Preview => match self.preview {
+                PreviewPhase::Asking => Waiting::OnItsWay,
+                PreviewPhase::AwaitingConsent => Waiting::Held(self.own_preview_request.as_deref()),
+                PreviewPhase::Off | PreviewPhase::On => Waiting::No,
+            },
+        }
+    }
+
+    /// Whether some ask of the window's waits for the request `id`: one on its way (its reply may name it), or one held
+    /// under that id (or under an id never said).
+    fn waits_for(&self, id: &str) -> bool {
+        Asked::ALL.into_iter().any(|k| match self.waiting(k) {
+            Waiting::No => false,
+            Waiting::OnItsWay | Waiting::Held(None) => true,
+            Waiting::Held(Some(own)) => own == id,
+        })
     }
 
     /// What comes from the microphone of the recording in progress, when it takes it now (not muted, not paused).
@@ -1548,16 +1598,11 @@ impl Model {
                 }
             }
             Msg::ConsentRequested(req) => {
-                // the service says this window asked, but the window no longer waits for that request (it gave up: the
-                // service answered too late, a frozen service let go): withdrawn, never shown (as another program's or
-                // at all)
+                // the service says this window asked, but no ask of the window's (of any kind: a recording, a preview)
+                // waits for that request (it gave up: the service answered too late, a frozen service let go): withdrawn,
+                // never shown (as another program's or at all)
                 let from_window = req.facts.as_ref().is_some_and(|f| f.window);
-                let waited = match self.phase {
-                    Phase::Starting => true,
-                    Phase::AwaitingConsent => self.own_request.as_deref().is_none_or(|id| id == req.request_id),
-                    _ => false,
-                };
-                if from_window && !waited {
+                if from_window && !self.waits_for(&req.request_id) {
                     return vec![Effect::Cancel(req.request_id)];
                 }
                 // a recording is running: the daemon refuses a second one before it asks anyone
@@ -2679,6 +2724,63 @@ mod tests {
         m.update(consent_failed(Some("x")));
         m.update(Msg::ConsentRequested(windows("x", false)));
         assert!(m.consent_dialog().is_some_and(|(_, own)| !own));
+    }
+
+    /// What asks for `kind`, what the service's "held for the person" reply to it is, and what is sent again once allowed.
+    fn ask_for(kind: Asked) -> (Msg, Effect) {
+        match kind {
+            Asked::Recording => (Msg::StartClicked, Effect::StartRecording),
+            Asked::Preview => (Msg::PreviewClicked, Effect::StartPreview),
+        }
+    }
+
+    fn held_for(kind: Asked, id: &str) -> Msg {
+        match kind {
+            Asked::Recording => consent_failed(Some(id)),
+            Asked::Preview => preview_held(id),
+        }
+    }
+
+    /// Every kind of request the window makes, whatever the recording's phase (critic r1: the preview's own request came
+    /// while nothing recorded and was withdrawn as "not waited for", so the preview never showed): the window's request is
+    /// its own while that kind waits — on its way (the reply that names it not in yet) or held under that very id —, its
+    /// push before or after that reply; one that no kind waits for is withdrawn, never shown.
+    #[test]
+    fn every_kind_of_the_windows_request_is_its_own_while_it_waits() {
+        let t0 = Instant::now();
+        let windows = |id: &str| {
+            let mut r = req(id, &format!("t-{id}"), t0);
+            r.facts = Some(RequestFacts { program: "Kalango Cast".into(), window: true, ..RequestFacts::default() });
+            r
+        };
+        for kind in Asked::ALL {
+            for before in [Phase::Idle, Phase::Error("o serviço não respondeu".into())] {
+                for push_first in [true, false] {
+                    let case = format!("{kind:?} after {before:?}, push first: {push_first}");
+                    let mut m = ready();
+                    m.phase = before.clone();
+                    let (ask, again) = ask_for(kind);
+                    assert_eq!(m.update(ask), vec![again.clone()], "{case}");
+                    if push_first {
+                        assert!(m.update(Msg::ConsentRequested(windows("mine"))).is_empty(), "{case}: on its way, it may be its own");
+                        m.update(held_for(kind, "mine"));
+                    } else {
+                        m.update(held_for(kind, "mine"));
+                        assert!(m.update(Msg::ConsentRequested(windows("mine"))).is_empty(), "{case}: held under this id");
+                    }
+                    assert!(m.consent_dialog().is_some_and(|(r, own)| own && r.request_id == "mine"), "{case}: {:?}", m.consent_dialog());
+                    // one of the window's that no kind waits for (a start given up earlier): withdrawn
+                    assert_eq!(m.update(Msg::ConsentRequested(windows("stale"))), vec![Effect::Cancel("stale".into())], "{case}");
+                    assert!(m.consent_dialog().is_some_and(|(r, _)| r.request_id == "mine"), "{case}");
+                    // allowed: the same ask is sent again
+                    assert_eq!(allow_shown(&mut m), vec![Effect::Approve("t-mine".into())], "{case}");
+                    assert_eq!(m.update(Msg::Approved), vec![again], "{case}");
+                }
+            }
+            // nothing asked: the window's request is withdrawn
+            let mut m = ready();
+            assert_eq!(m.update(Msg::ConsentRequested(windows("late"))), vec![Effect::Cancel("late".into())], "{kind:?}");
+        }
     }
 
     /// The status is the truth over a pushed event: a "recording_started" that the status asked afterwards does not
