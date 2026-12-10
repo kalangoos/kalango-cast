@@ -1049,7 +1049,31 @@ pub struct Cue {
 /// The WebVTT file of the cues (no owner).
 #[cfg(test)]
 pub fn vtt(cues: &[Cue]) -> String {
-    vtt_of(cues, None)
+    vtt_of(cues, None, &[])
+}
+
+/// Where each spoken language starts in a track: the place of its first cue, and the language.
+type LanguageStarts = Vec<(usize, String)>;
+
+/// The note that marks where a spoken language starts in a `.vtt` (a WebVTT comment: players show nothing of it, an
+/// editor and a person reading the file do): its code first, to read it back.
+fn language_note(code: &str) -> String {
+    let said = trf("Spoken language from here: {language}", &[("language", language_name(code).to_string())]);
+    format!("NOTE kalango-idioma {code} · {}\n\n", said.replace("-->", "→").replace('\n', " "))
+}
+
+/// The language starts marked in a `.vtt` of ours ([`language_note`]), each at the cue it comes before.
+fn language_starts(text: &str) -> LanguageStarts {
+    let mut cues = 0;
+    let mut out = Vec::new();
+    for block in text.split("\n\n") {
+        if let Some(code) = block.trim_start().strip_prefix("NOTE kalango-idioma ").and_then(|r| r.split_whitespace().next()) {
+            out.push((cues, code.to_string()));
+        } else if block.lines().any(|l| l.contains(" --> ")) {
+            cues += 1;
+        }
+    }
+    out
 }
 
 /// Who a recording is, for its captions: its file's inode and the engine's start of it (`origin_ns`, one per
@@ -1060,13 +1084,19 @@ fn identity(recording: &Path, origin_ns: u64) -> String {
     format!("{}-{origin_ns}", std::fs::metadata(recording).map(|m| m.ino()).unwrap_or(0))
 }
 
-/// The WebVTT file of the cues, with the recording's identity in a NOTE (who it belongs to, after the app restarts).
-fn vtt_of(cues: &[Cue], id: Option<&str>) -> String {
+/// The WebVTT file of the cues, with the recording's identity in a NOTE (who it belongs to, after the app restarts), and,
+/// once the spoken language changed in it (`starts`: more than one), a NOTE where each one starts (L08: Portuguese and
+/// English mixed with no mark).
+fn vtt_of(cues: &[Cue], id: Option<&str>, starts: &[(usize, String)]) -> String {
     let mut out = String::from("WEBVTT\n\n");
     if let Some(i) = id {
         out.push_str(&format!("NOTE kalango-id {i}\n\n"));
     }
+    let marked = if starts.len() > 1 { starts } else { &[] };
     for (i, c) in cues.iter().enumerate() {
+        for (_, code) in marked.iter().filter(|(at, _)| *at == i) {
+            out.push_str(&language_note(code));
+        }
         // a cue's text never ends it early (no blank lines, no "-->"), and is text, never markup: "&" and "<" (and ">")
         // escaped as WebVTT asks ("P&D" and "<3" would otherwise be broken tags and entities)
         let text = c.text.replace("-->", "→").lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
@@ -1143,11 +1173,11 @@ pub fn vtt_path_for(recording: &Path, language: Option<&str>) -> PathBuf {
 /// Writes the cues next to the recording: a new private file, then renamed over (never half-written, never by link).
 #[cfg(test)]
 pub fn write_vtt(recording: &Path, id: &str, cues: &[Cue]) -> std::io::Result<()> {
-    write_vtt_at(&vtt_path(recording), id, cues)
+    write_vtt_at(&vtt_path(recording), id, cues, &[])
 }
 
-/// [`write_vtt`] to the track at `target` ([`vtt_path_for`]).
-fn write_vtt_at(target: &Path, id: &str, cues: &[Cue]) -> std::io::Result<()> {
+/// [`write_vtt`] to the track at `target` ([`vtt_path_for`]), with where each spoken language starts in it.
+fn write_vtt_at(target: &Path, id: &str, cues: &[Cue], starts: &[(usize, String)]) -> std::io::Result<()> {
     let target = target.to_path_buf();
     // a .vtt already there that Kalango Cast did not write (the person's, or another program's) is never replaced; one of
     // ours (an earlier recording at this name) is, and a link there is replaced itself, never followed
@@ -1157,7 +1187,7 @@ fn write_vtt_at(target: &Path, id: &str, cues: &[Cue]) -> std::io::Result<()> {
     let tmp = target.with_extension(format!("vtt.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
-    f.write_all(vtt_of(cues, Some(id)).as_bytes())?;
+    f.write_all(vtt_of(cues, Some(id), starts).as_bytes())?;
     f.sync_all()?;
     std::fs::rename(tmp, target)
 }
@@ -1310,17 +1340,22 @@ fn translate_in(dir: &Path, bin: &Path, text: &str, from: &str, to: &[String]) -
 /// hundred milliseconds a caption, a piece comes every 4 s); a caption that finds them full gets no translation.
 const TRANSLATIONS_WAITING: usize = 2;
 
-/// A piece's caption to translate: its text, the languages, and where it is kept in a recording.
+/// A piece's caption to translate: its text, the language it was said in, the languages, and where it is kept in a
+/// recording.
 struct TranslateJob {
     text: String,
+    from: String,
     to: Vec<String>,
     kept: Option<Kept>,
 }
 
-/// The caption `h` to be translated into `to` (None: no caption, or no language): kept where it is.
-fn to_translate(h: &Heard, to: Vec<String>) -> Option<TranslateJob> {
+/// The caption `h`, said in `from`, to be translated into `to` (None: no caption, or no language other than `from`):
+/// kept where it is. A track in the language it was said in gets nothing of it (L08: the first caption after a change to
+/// English went, in Portuguese, to the English track).
+fn to_translate(h: &Heard, mut to: Vec<String>, from: &str) -> Option<TranslateJob> {
+    to.retain(|l| l != from);
     let text = h.text.clone().filter(|_| !h.early && !to.is_empty())?;
-    Some(TranslateJob { text, to, kept: h.kept.clone() })
+    Some(TranslateJob { text, from: from.to_string(), to, kept: h.kept.clone() })
 }
 
 /// What the translator tells the page about a caption.
@@ -1333,10 +1368,11 @@ struct TranslationDone {
     unsaved: Option<String>,
 }
 
-/// Translates a caption spoken in `language` and, when it is kept in a recording and the tracks are written
-/// (`write_vtt_on`), adds each translation to its language's track at the caption's moment ([`vtt_path_for`]).
-fn translate_job(bin: &Path, language: &str, job: TranslateJob, write_vtt_on: bool) -> TranslationDone {
-    translate_job_with(job, write_vtt_on, |text, to| translate(bin, text, language, to))
+/// Translates a caption from the language it was said in and, when it is kept in a recording and the tracks are
+/// written (`write_vtt_on`), adds each translation to its language's track at the caption's moment ([`vtt_path_for`]).
+fn translate_job(bin: &Path, job: TranslateJob, write_vtt_on: bool) -> TranslationDone {
+    let from = job.from.clone();
+    translate_job_with(job, write_vtt_on, |text, to| translate(bin, text, &from, to))
 }
 
 /// [`translate_job`] with the translation in `translate`.
@@ -2155,9 +2191,10 @@ fn scene_edit() -> Option<std::rc::Rc<SceneEdit>> {
 /// The cues written so far, per track of a recording (the track's file and the recording's identity): turning the
 /// captions off and on again (a new language) goes on with the same files, and a new recording at the same name (a new
 /// file) starts new ones.
-static CUES: std::sync::Mutex<Vec<(PathBuf, String, Vec<Cue>)>> = std::sync::Mutex::new(Vec::new());
+static CUES: std::sync::Mutex<Vec<(PathBuf, String, Vec<Cue>, LanguageStarts)>> = std::sync::Mutex::new(Vec::new());
 
 /// Adds `cue` to the captions of the recording `id` ([`identity`]) and writes its `.vtt` again.
+#[cfg(test)]
 fn add_cue(recording: &Path, id: &str, cue: Cue) -> std::io::Result<()> {
     add_cue_to(recording, None, id, cue)
 }
@@ -2165,21 +2202,38 @@ fn add_cue(recording: &Path, id: &str, cue: Cue) -> std::io::Result<()> {
 /// Adds `cue` to the track of the recording `id` in `language` (None: the language spoken; [`vtt_path_for`]) and
 /// writes that `.vtt` again.
 fn add_cue_to(recording: &Path, language: Option<&str>, id: &str, cue: Cue) -> std::io::Result<()> {
+    add_cue_in(recording, language, id, cue, None)
+}
+
+/// [`add_cue_to`], the cue said in `spoken` (the spoken track's: a change of the language spoken is marked there).
+fn add_cue_in(recording: &Path, language: Option<&str>, id: &str, cue: Cue, spoken: Option<&str>) -> std::io::Result<()> {
     let target = vtt_path_for(recording, language);
     let mut all = CUES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // another recording's tracks are done with
-    all.retain(|(_, i, _)| i == id);
-    let k = match all.iter().position(|(p, _, _)| *p == target) {
+    all.retain(|(_, i, _, _)| i == id);
+    let k = match all.iter().position(|(p, _, _, _)| *p == target) {
         Some(k) => k,
         None => {
-            // the app may have restarted while the recording went on: its .vtt (ours, for this very recording) goes on
-            let earlier = read_vtt_file(&target).and_then(|t| read_vtt(&t)).filter(|(i, _)| i == id).map(|(_, c)| c);
-            all.push((target.clone(), id.to_string(), earlier.unwrap_or_default()));
+            // the app may have restarted while the recording went on: its .vtt (ours, for this very recording) goes on,
+            // with the language changes marked in it
+            let text = read_vtt_file(&target);
+            let earlier = text.as_deref().and_then(read_vtt).filter(|(i, _)| i == id);
+            let starts = earlier.as_ref().map(|_| language_starts(text.as_deref().unwrap_or(""))).unwrap_or_default();
+            all.push((target.clone(), id.to_string(), earlier.map(|(_, c)| c).unwrap_or_default(), starts));
             all.len() - 1
         }
     };
-    all[k].2.push(cue);
-    write_vtt_at(&target, id, &all[k].2)
+    let (_, _, cues, starts) = &mut all[k];
+    if let Some(l) = spoken.filter(|l| starts.last().is_none_or(|(_, last)| last != l)) {
+        starts.push((cues.len(), l.to_string()));
+    }
+    cues.push(cue);
+    write_vtt_at(&target, id, cues, starts)
+}
+
+/// Whether a caption says anything (L15: a line of the transcription with only its time).
+fn says_something(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
 }
 
 /// One piece of the microphone (or the part of it inside a recording, [`to_hear`]), in which the gate `heard` what it
@@ -2206,6 +2260,7 @@ fn process_piece(
     });
     Some(match r {
         Ok((text, took, _)) => {
+            let text = text.filter(|t| says_something(t));
             // the language its first answer is in (when clear): another than the one picked means the model
             // transcribed what was spoken instead of writing in the language picked
             let answered_in = first.flatten().as_deref().and_then(answer_language);
@@ -2213,7 +2268,8 @@ fn process_piece(
             if let (Some(t), Some(k), true) = (&text, &kept, write_vtt_on) {
                 // the person is told when the captions are not being kept (another program's .vtt there, a folder that
                 // cannot be written): never a recording that ends without the captions they counted on
-                if let Err(e) = add_cue(&k.path, &k.id, Cue { start: k.at_s, end: k.at_s + k.len_s, text: t.clone() }) {
+                let cue = Cue { start: k.at_s, end: k.at_s + k.len_s, text: t.clone() };
+                if let Err(e) = add_cue_in(&k.path, None, &k.id, cue, Some(language)) {
                     unsaved = Some(trf(
                         "The captions are not being saved in {file}: {why}",
                         &[("file", vtt_path(&k.path).display().to_string()), ("why", e.to_string())],
@@ -2230,6 +2286,7 @@ fn process_piece(
                 answered_in,
                 switching: false,
                 speech_ms: heard.voice_ms,
+                language: language.to_string(),
                 ..Heard::default()
             }
         }
@@ -2264,6 +2321,8 @@ struct Heard {
     voices: [u32; crate::speakers::MAX_SPEAKERS],
     /// When it was said, if it may go out to others ([`airable`]): on the recording's picture, and on the live.
     air: Option<Spoken>,
+    /// The language it was transcribed in (the one spoken then).
+    language: String,
 }
 
 /// Sends a caption where it goes besides the page's own lines (on the GTK thread), each only as far as it may be there (what
@@ -3568,7 +3627,9 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
     seg.add_css_class("seg30");
     seg.set_halign(gtk::Align::Start);
     seg.set_margin_top(7);
-    let language = Rc::new(RefCell::new(String::from("pt")));
+    // the language spoken: the worker reads it at each piece (a change counts from the next one, marked: L08)
+    let language: std::sync::Arc<std::sync::Mutex<String>> = std::sync::Arc::new(std::sync::Mutex::new(String::from("pt")));
+    let lock = |l: &std::sync::Mutex<String>| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let mut lang_btns: Vec<gtk::Button> = Vec::new();
     for (code, name) in [("pt", "Português"), ("en", "English"), ("es", "Español")] {
         let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).build();
@@ -3591,7 +3652,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
     for b in &lang_btns {
         let (language, all, track_name) = (language.clone(), lang_btns.clone(), track_name.clone());
         b.connect_clicked(move |me| {
-            *language.borrow_mut() = me.widget_name().to_string();
+            *language.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = me.widget_name().to_string();
             track_name.set_label(&speech_name(me.widget_name().as_str()));
             for x in &all {
                 x.remove_css_class("on");
@@ -3610,7 +3671,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
         es_note.set_visible(false);
         right.append(&es_note);
         let (es, note) = (es.downgrade(), es_note.downgrade());
-        let (picked, buttons) = (Rc::downgrade(&language), lang_btns.iter().map(|b| b.downgrade()).collect::<Vec<_>>());
+        let (picked, buttons) = (std::sync::Arc::downgrade(&language), lang_btns.iter().map(|b| b.downgrade()).collect::<Vec<_>>());
         glib::spawn_future_local(async move {
             // looked at again every 20 s, on or off: a kalango-agente installed, updated or swapped meanwhile (asked again
             // only when its file changed: [`agent_captions`] keeps what a file said), or one whose `capacidades` did not
@@ -3626,9 +3687,9 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                 es.set_tooltip_text((!yes).then_some(tr("This kalango-agente does not transcribe in Spanish: update it.")));
                 note.set_visible(!yes);
                 // Spanish picked and gone: back to Portuguese (never captions asked in a language it does not write)
-                if let Some(picked) = picked.upgrade().filter(|p| !yes && *p.borrow() == "es") {
-                    *picked.borrow_mut() = String::from("pt");
-                    let now = picked.borrow().clone();
+                if let Some(picked) = picked.upgrade().filter(|p| !yes && lock(p) == "es") {
+                    *picked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = String::from("pt");
+                    let now = lock(&picked);
                     for b in buttons.iter().filter_map(|b| b.upgrade()) {
                         if b.widget_name() == now.as_str() {
                             b.add_css_class("on");
@@ -3831,6 +3892,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
     history.add_css_class("cap-history");
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&history).css_classes(["cap-history-box"]).build();
     scroll.set_size_request(-1, 170);
+    scroll.set_vexpand(true);
     scroll.set_margin_top(7);
     right.append(&scroll);
     let note = label(if transcriber().is_some() { tr("Off: the microphone is not read.") } else { unavailable() }, &["t11", "dim"]);
@@ -3913,16 +3975,16 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
             }
             note.set_label(tr("Listening: each 4 s of speech becomes a caption (on screen and in the video sooner, as the model keeps up)."));
             let (heard_tx, heard_rx) = async_channel::unbounded::<Heard>();
-            let (lang, write_vtt_on) = (language.borrow().clone(), vtt_check.is_active());
+            let (spoken, write_vtt_on) = (language.clone(), vtt_check.is_active());
             // the translator: each piece's caption into the languages picked, on a thread of its own (a translation
             // never delays the next caption); at most TRANSLATIONS_WAITING wait, and a caption behind them gets none
             let (job_tx, job_rx) = async_channel::bounded::<TranslateJob>(TRANSLATIONS_WAITING);
             let (done_tx, done_rx) = async_channel::unbounded::<TranslationDone>();
             {
-                let (bin, lang) = (bin.clone(), lang.clone());
+                let bin = bin.clone();
                 std::thread::spawn(move || {
                     while let Ok(job) = job_rx.recv_blocking() {
-                        if done_tx.send_blocking(translate_job(&bin, &lang, job, write_vtt_on)).is_err() {
+                        if done_tx.send_blocking(translate_job(&bin, job, write_vtt_on)).is_err() {
                             return;
                         }
                     }
@@ -3934,7 +3996,14 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                 // the voices of this session, told apart from what the gate heard (never from an early look: the pieces
                 // follow each other, the looks overlap them)
                 let mut speakers = crate::speakers::Speakers::new();
+                let mut last_lang = String::new();
                 while let Ok(mut window) = piece_rx.recv_blocking() {
+                    // the language spoken now (a change: the switching seen so far was of the other one)
+                    let lang = spoken.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                    if lang != last_lang {
+                        switching = Switching::default();
+                        last_lang = lang.clone();
+                    }
                     // an early look with something behind it (a piece, or a newer look) gives way: a piece never waits
                     // for a look, and the newest look wins
                     while matches!(window, Window::Early(..)) {
@@ -3955,7 +4024,8 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                                 if let Some((part, kept)) = cut {
                                     let hearing = gate.hear(part);
                                     if hearing.is_speech() {
-                                        if let Ok((Some(text), took, _)) = caption_of(part, hearing, &lang, |p| transcribe(&bin, p, &lang)) {
+                                        let said = caption_of(part, hearing, &lang, |p| transcribe(&bin, p, &lang));
+                                        if let Ok((Some(text), took, _)) = said.map(|(t, took, x)| (t.filter(|t| says_something(t)), took, x)) {
                                             let air = kept.as_ref().and_then(|k| airable(recording_now().as_ref(), k));
                                             let h = Heard { early: true, text: Some(text), took, speech_ms: hearing.voice_ms, air, ..Heard::default() };
                                             if heard_tx.send_blocking(h).is_err() {
@@ -4008,7 +4078,7 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                     rest.heard(&heard);
                     // its translations, when languages are picked (never an early look's: only a piece's caption)
                     let to = targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-                    if let Some(job) = to_translate(&heard, to) {
+                    if let Some(job) = to_translate(&heard, to, &lang) {
                         heard.translation_skipped = job_tx.try_send(job).is_err();
                     }
                     if heard_tx.send_blocking(heard).is_err() {
@@ -4047,6 +4117,8 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
             let (delay, note, history, live_check) = (delay.clone(), note.clone(), history.clone(), live_check.clone());
             let (delay_big, marker, scale, track_last, dnote) = (delay_big.clone(), marker.clone(), scale.clone(), track_last.clone(), dnote.clone());
             glib::spawn_future_local(async move {
+                // the language of the last line shown (a change: a line says so)
+                let mut shown_in = String::new();
                 while let Ok(h) = heard_rx.recv().await {
                     if generation.get() != gen_now {
                         return;
@@ -4087,7 +4159,14 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
                     if h.early {
                         continue;
                     }
-                    if let Some(t) = h.text {
+                    if let Some(t) = h.text.filter(|t| says_something(t)) {
+                        if !shown_in.is_empty() && h.language != shown_in {
+                            let said = trf("Spoken language from here: {language}", &[("language", language_name(&h.language).to_string())]);
+                            let mark = label(&said, &["t11", "dim"]);
+                            mark.set_xalign(0.0);
+                            history.prepend(&mark);
+                        }
+                        shown_in = h.language.clone();
                         track_last.set_label(&t);
                         // as drawn: "01:12:31 · Pessoa 1" over the line (the voice that spoke most of it)
                         let who = heard_voices(&h.turns, &h.voices);
@@ -5127,7 +5206,7 @@ mod tests {
         let rec = dir.join("aula.mp4");
         std::fs::write(&rec, b"").unwrap();
         let kept = Kept { id: "7-42".into(), path: rec.clone(), at_s: 12.0, len_s: 4.0, spoken: THEN };
-        let job = |text: &str| TranslateJob { text: text.into(), to: vec!["en".into(), "fr".into()], kept: Some(kept.clone()) };
+        let job = |text: &str| TranslateJob { text: text.into(), from: "pt".into(), to: vec!["en".into(), "fr".into()], kept: Some(kept.clone()) };
         let answer = |t: &str, to: &[String]| -> Result<Translated, String> {
             Ok((to.iter().map(|l| (l.clone(), format!("{l}: {t}"))).collect(), Duration::from_millis(300)))
         };
@@ -5147,7 +5226,7 @@ mod tests {
         assert_eq!(vtt_path_for(&rec, Some("en")), dir.join("aula.en.vtt"));
         // another program's German track stays, and the page hears why
         std::fs::write(vtt_path_for(&rec, Some("de")), b"WEBVTT\n\n1\n00:00:00.000 --> 00:00:02.000\nnicht unseres\n").unwrap();
-        let theirs = TranslateJob { text: "x".into(), to: vec!["de".into()], kept: Some(kept.clone()) };
+        let theirs = TranslateJob { text: "x".into(), from: "pt".into(), to: vec!["de".into()], kept: Some(kept.clone()) };
         let done = translate_job_with(theirs, true, answer);
         assert!(done.unsaved.is_some_and(|w| w.contains("aula.de.vtt")));
         assert!(std::fs::read_to_string(vtt_path_for(&rec, Some("de"))).unwrap().contains("nicht unseres"));
@@ -6963,6 +7042,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The spoken language changed in the middle of a recording: its track marks where each starts (L08: Portuguese
+    /// and English mixed with no mark), also after the app restarts; with no change, nothing is marked.
+    #[test]
+    fn a_change_of_the_spoken_language_is_marked_in_its_track() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-vtt-lang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("r.mp4");
+        std::fs::write(&rec, b"rec").unwrap();
+        let id = identity(&rec, 78);
+        CUES.lock().unwrap().clear();
+        let cue = |at: f64, t: &str| Cue { start: at, end: at + 4.0, text: t.into() };
+        add_cue_in(&rec, None, &id, cue(0.0, "bom dia"), Some("pt")).unwrap();
+        add_cue_in(&rec, None, &id, cue(4.0, "tudo bem"), Some("pt")).unwrap();
+        let one = std::fs::read_to_string(vtt_path(&rec)).unwrap();
+        assert!(!one.contains("kalango-idioma"), "one language: nothing marked\n{one}");
+        add_cue_in(&rec, None, &id, cue(8.0, "good morning"), Some("en")).unwrap();
+        let text = std::fs::read_to_string(vtt_path(&rec)).unwrap();
+        assert_eq!(language_starts(&text), vec![(0, "pt".to_string()), (2, "en".to_string())], "{text}");
+        let (pt, en) = (text.find("kalango-idioma pt").unwrap(), text.find("kalango-idioma en").unwrap());
+        assert!(pt < text.find("bom dia").unwrap() && text.find("tudo bem").unwrap() < en && en < text.find("good morning").unwrap(), "{text}");
+        assert!(text.contains(&trf("Spoken language from here: {language}", &[("language", "English".into())])), "{text}");
+        assert_eq!(read_vtt(&text).unwrap().1.len(), 3, "the notes are no cues");
+        // the app restarts: what was marked stays, and English goes on unmarked
+        CUES.lock().unwrap().clear();
+        add_cue_in(&rec, None, &id, cue(12.0, "thank you"), Some("en")).unwrap();
+        let after = std::fs::read_to_string(vtt_path(&rec)).unwrap();
+        assert_eq!(language_starts(&after), vec![(0, "pt".to_string()), (2, "en".to_string())], "{after}");
+        assert_eq!(read_vtt(&after).unwrap().1.len(), 4);
+        CUES.lock().unwrap().clear();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A caption is translated from the language it was said in, never into it (L08: the first one after a change to
+    /// English went, in Portuguese, to the English track); a caption that says nothing is none (L15).
+    #[test]
+    fn a_caption_is_translated_from_its_own_language() {
+        let h = Heard { text: Some("good morning".into()), ..Heard::default() };
+        let job = to_translate(&h, vec!["en".into(), "fr".into()], "en").unwrap();
+        assert_eq!((job.from.as_str(), job.to.clone()), ("en", vec!["fr".to_string()]));
+        assert!(to_translate(&h, vec!["en".into()], "en").is_none(), "nothing but its own language: nothing to translate");
+        let job = to_translate(&h, vec!["en".into()], "pt").unwrap();
+        assert_eq!(job.from, "pt");
+        assert!(!says_something("") && !says_something(" … ") && !says_something("..."));
+        assert!(says_something("ok") && says_something("42"));
+        assert_eq!(language_name("en"), "English");
+    }
+
     /// The app restarted while the recording went on: its .vtt goes on (it says which file it belongs to).
     #[test]
     fn the_captions_go_on_after_the_app_restarts() {
@@ -7025,7 +7152,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let outside = dir.join("outside.vtt");
-        std::fs::write(&outside, vtt_of(&[Cue { start: 0.0, end: 4.0, text: "de fora".into() }], Some("1-2"))).unwrap();
+        std::fs::write(&outside, vtt_of(&[Cue { start: 0.0, end: 4.0, text: "de fora".into() }], Some("1-2"), &[])).unwrap();
         let link = dir.join("link.vtt");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         assert!(read_vtt_file(&outside).is_some());
@@ -7148,13 +7275,13 @@ mod tests {
     #[test]
     fn a_caption_with_ampersands_and_angle_brackets_is_valid_webvtt() {
         let said = "P&D <3 e a>b; em HTML, &lt; é < e &amp; é &";
-        let v = vtt_of(&[Cue { start: 0.0, end: 4.0, text: said.into() }], Some("1-2"));
+        let v = vtt_of(&[Cue { start: 0.0, end: 4.0, text: said.into() }], Some("1-2"), &[]);
         assert!(v.contains("\nP&amp;D &lt;3 e a&gt;b; em HTML, &amp;lt; é &lt; e &amp;amp; é &amp;\n"), "{v}");
         let body = v.split("\n\n").filter(|b| b.contains(" --> ")).collect::<String>();
         assert!(!body.contains('<') && !body.replace("&amp;", "").replace("&lt;", "").replace("&gt;", "").contains('&'), "{body}");
         let (_, cues) = read_vtt(&v).unwrap();
         assert_eq!(cues[0].text, said, "read back as said (going on after a restart never escapes twice)");
-        assert_eq!(read_vtt(&vtt_of(&cues, Some("1-2"))).unwrap().1, cues);
+        assert_eq!(read_vtt(&vtt_of(&cues, Some("1-2"), &[])).unwrap().1, cues);
     }
 
     /// Once two pieces went round, the capture thread allocates nothing per piece: the worker gives each piece back
@@ -7490,7 +7617,7 @@ mod tests {
                 got.borrow_mut().clear();
                 if let Some(mut h) = heard {
                     h.air = h.kept.as_ref().and_then(|k| airable(ready_at.as_ref(), k));
-                    if let Some(job) = to_translate(&h, vec!["en".into()]) {
+                    if let Some(job) = to_translate(&h, vec!["en".into()], "pt") {
                         translate_job_with(job, true, |_, _| Ok((vec![("en".into(), "the meeting".into())], Duration::ZERO)));
                     }
                     publish(&h, true);

@@ -244,7 +244,11 @@ pub fn answered(r: Result<Value, String>) {
     let old = with(|s| std::mem::replace(&mut s.status, new.clone()));
     for (screen, window) in new.screens.iter().filter(|(s, _)| !old.screens.iter().any(|(o, _)| o == s)) {
         let window = window.chars().take(60).collect();
-        crate::director::add_to_history(trf("Hid the screen {screen}: “{window}” is open on it", &[("screen", screen.clone()), ("window", window)]));
+        // done alone: said where what was done alone is (and in the history)
+        crate::director::done_alone(trf(
+            "Hid the screen {screen}: “{window}” is open on it (shown again when it closes)",
+            &[("screen", screen.clone()), ("window", window)],
+        ));
     }
     // (what was asked and is not done stays said until it is)
     let undone = (choice().on && !new.on) || (with(|s| s.now) && !new.now);

@@ -551,6 +551,16 @@ pub fn allowed() -> Allowed {
     ALLOWED.with(Cell::get)
 }
 
+/// Something done alone that has no undo of its own (a screen hidden while a private window is open on it: shown
+/// again when the window closes), in "Done alone" and the history (D07: only the history said it).
+pub fn done_alone(text: String) {
+    let f = DONE_ALONE.with(|h| h.borrow().clone());
+    match f {
+        Some(f) => f(text),
+        None => add_to_history(text),
+    }
+}
+
 /// A line in the Director's session history (what was asked of it in the search box).
 pub fn add_to_history(text: String) {
     let f = HISTORY.with(|h| h.borrow().clone());
@@ -571,6 +581,7 @@ thread_local! {
     static WATCHERS: RefCell<Vec<StateWatcher>> = const { RefCell::new(Vec::new()) };
     static ALLOWED: Cell<Allowed> = const { Cell::new(Allowed { scenes: false, mutes: false }) };
     static HISTORY: RefCell<Option<History>> = const { RefCell::new(None) };
+    static DONE_ALONE: RefCell<Option<History>> = const { RefCell::new(None) };
     /// The recording of scenes that runs, as the app last said ([`recording_is`]), and who wants to know of another.
     static RECORDING: Cell<Option<u64>> = const { Cell::new(None) };
     static RECORDING_WATCHERS: RefCell<Vec<Rc<dyn Fn()>>> = const { RefCell::new(Vec::new()) };
@@ -1320,6 +1331,21 @@ pub fn page() -> gtk::Box {
             if !sw.is_active() {
                 drop_scenes();
             }
+        });
+    }
+    // a screen hidden alone (a private window open on it): in "Done alone" with its time, and in the history
+    {
+        let (done, no_done, add_history) = (done.clone(), no_done.clone(), add_history.clone());
+        DONE_ALONE.with(|h| {
+            *h.borrow_mut() = Some(Rc::new(move |text: String| {
+                no_done.set_visible(false);
+                let row = hbox(8);
+                row.add_css_class("perf-panel");
+                let t = glib::DateTime::now_local().ok().and_then(|d| d.format("%H:%M").ok()).map(|s| s.to_string()).unwrap_or_default();
+                row.append(&wrap(&format!("{t} · {text}"), &["t12", "text2"]));
+                done.prepend(&row);
+                add_history(text);
+            }))
         });
     }
     // a chapter the Director did alone: with its undo
