@@ -1349,11 +1349,10 @@ struct TranslateJob {
     kept: Option<Kept>,
 }
 
-/// The caption `h`, said in `from`, to be translated into `to` (None: no caption, or no language other than `from`):
-/// kept where it is. A track in the language it was said in gets nothing of it (L08: the first caption after a change to
-/// English went, in Portuguese, to the English track).
-fn to_translate(h: &Heard, mut to: Vec<String>, from: &str) -> Option<TranslateJob> {
-    to.retain(|l| l != from);
+/// The caption `h`, said in `from`, to be translated into `to` (None: no caption, or no language): kept where it is. A
+/// track in the language it was said in gets the caption itself, never a translation of it ([`translate_job_with`]; L08:
+/// the first caption after a change to English went, in Portuguese, to the English track).
+fn to_translate(h: &Heard, to: Vec<String>, from: &str) -> Option<TranslateJob> {
     let text = h.text.clone().filter(|_| !h.early && !to.is_empty())?;
     Some(TranslateJob { text, from: from.to_string(), to, kept: h.kept.clone() })
 }
@@ -1381,10 +1380,19 @@ fn translate_job_with(
     write_vtt_on: bool,
     translate: impl FnOnce(&str, &[String]) -> Result<Translated, String>,
 ) -> TranslationDone {
-    let (texts, took) = match translate(&job.text, &job.to) {
-        Ok(t) => t,
-        Err(e) => return TranslationDone { error: Some(trf("The translation failed: {why}", &[("why", e)])), ..TranslationDone::default() },
+    // a track in the language spoken gets the caption as said: only the others go to the model
+    let others: Vec<String> = job.to.iter().filter(|l| **l != job.from).cloned().collect();
+    let (mut texts, took) = if others.is_empty() {
+        (Vec::new(), Duration::ZERO)
+    } else {
+        match translate(&job.text, &others) {
+            Ok(t) => t,
+            Err(e) => return TranslationDone { error: Some(trf("The translation failed: {why}", &[("why", e)])), ..TranslationDone::default() },
+        }
     };
+    if job.to.contains(&job.from) {
+        texts.insert(0, (job.from.clone(), job.text.clone()));
+    }
     let mut unsaved = None;
     if let (Some(k), true) = (&job.kept, write_vtt_on) {
         for (l, t) in &texts {
@@ -3769,9 +3777,16 @@ pub fn page(mic: &gtk::Switch) -> gtk::Box {
     // a chip turned on or off: the languages the translator reads, and a track for each
     let set_targets: Rc<dyn Fn()> = {
         let (chips, targets, tracks, translated, tnote) = (chips.clone(), targets.clone(), tracks.clone(), translated.clone(), tnote.clone());
+        let spoken = language.clone();
         Rc::new(move || {
-            let now: Vec<String> =
-                chips.iter().filter(|b| b.is_active() && b.is_visible() && b.is_sensitive()).map(|b| b.widget_name().to_string()).collect();
+            // a language picked and then spoken keeps its track (its chip is hidden while it is the one spoken): from then
+            // on it gets the captions as said (L08)
+            let spoken = spoken.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let now: Vec<String> = chips
+                .iter()
+                .filter(|b| b.is_active() && b.is_sensitive() && (b.is_visible() || b.widget_name() == spoken.as_str()))
+                .map(|b| b.widget_name().to_string())
+                .collect();
             let mut rows = translated.borrow_mut();
             rows.retain(|(l, row, _)| {
                 let keep = now.contains(l);
@@ -7081,8 +7096,20 @@ mod tests {
     fn a_caption_is_translated_from_its_own_language() {
         let h = Heard { text: Some("good morning".into()), ..Heard::default() };
         let job = to_translate(&h, vec!["en".into(), "fr".into()], "en").unwrap();
-        assert_eq!((job.from.as_str(), job.to.clone()), ("en", vec!["fr".to_string()]));
-        assert!(to_translate(&h, vec!["en".into()], "en").is_none(), "nothing but its own language: nothing to translate");
+        assert_eq!(job.from, "en");
+        // the model is asked only for French; the English track gets the caption as said
+        let asked = std::cell::RefCell::new(Vec::new());
+        let done = translate_job_with(job, false, |text, to| {
+            asked.borrow_mut().push((text.to_string(), to.to_vec()));
+            Ok((to.iter().map(|l| (l.clone(), format!("[{l}] {text}"))).collect(), Duration::from_millis(5)))
+        });
+        assert_eq!(*asked.borrow(), vec![("good morning".to_string(), vec!["fr".to_string()])]);
+        assert_eq!(done.texts, vec![("en".to_string(), "good morning".to_string()), ("fr".to_string(), "[fr] good morning".to_string())]);
+        // only its own language: no model at all
+        let job = to_translate(&h, vec!["en".into()], "en").unwrap();
+        let done = translate_job_with(job, false, |_, _| panic!("no translation of a caption into its own language"));
+        assert_eq!(done.texts, vec![("en".to_string(), "good morning".to_string())]);
+        assert!(to_translate(&h, vec![], "en").is_none());
         let job = to_translate(&h, vec!["en".into()], "pt").unwrap();
         assert_eq!(job.from, "pt");
         assert!(!says_something("") && !says_something(" … ") && !says_something("..."));
