@@ -923,6 +923,7 @@ fn opening_allowed(req: &tungstenite::handshake::server::Request) -> bool {
 }
 
 /// [`opening_allowed`], or 403.
+#[allow(clippy::result_large_err, reason = "the shape of tungstenite's callback for the opening request")]
 fn refuse_pages(
     req: &tungstenite::handshake::server::Request,
     res: tungstenite::handshake::server::Response,

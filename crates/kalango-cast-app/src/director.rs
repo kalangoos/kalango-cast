@@ -3138,7 +3138,9 @@ mod tests {
     #[ignore = "a measure with the real model (KALANGO_AGENTE)"]
     fn the_director_marks_the_changes_of_subject_with_the_real_model() {
         let bin = crate::captions::transcriber().expect("KALANGO_AGENTE");
-        let mut texts: Vec<(String, Vec<(f64, String)>, Vec<f64>)> = Vec::new();
+        // (name, its lines, its changes of subject)
+        type Text = (String, Vec<(f64, String)>, Vec<f64>);
+        let mut texts: Vec<Text> = Vec::new();
         for row in include_str!("../tests-data/assuntos-diretor.tsv").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
             let f: Vec<&str> = row.splitn(3, '\t').collect();
             if texts.last().is_none_or(|(n, _, _)| n != f[0]) {
