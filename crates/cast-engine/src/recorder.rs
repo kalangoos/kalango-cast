@@ -1111,6 +1111,50 @@ fn watch_lost(capture: std::sync::Weak<Capture>, lost: crate::scene::LostSources
     }
 }
 
+/// While the recording runs, once a second: a source on the air that stopped sending pictures (or never sent one) is
+/// said in the service's log when it starts and when it ends ([`View::stalled`]; the status says it all along, F11: a
+/// 30 min recording kept 4 s of picture and the log said nothing). The thread holds the recording only while it looks,
+/// and ends with it.
+fn watch_stalls(view: Arc<std::sync::OnceLock<std::sync::Weak<View>>>) {
+    let spawned = std::thread::Builder::new().name("cast-stalls".into()).spawn(move || {
+        let mut said: Vec<Source> = Vec::new();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            // (not published yet: the start is still under way)
+            let Some(weak) = view.get() else { continue };
+            let Some(v) = weak.upgrade() else { return };
+            if v.capture.halted.load(Ordering::Acquire) {
+                return;
+            }
+            let now = v.stalled();
+            drop(v);
+            for s in now.iter().filter(|s| !said.contains(&s.source)) {
+                eprintln!("{}", cast_core::text::humane(&stalled_line(s)));
+            }
+            for s in said.iter().filter(|s| !now.iter().any(|n| n.source == **s)) {
+                eprintln!("{} {s:?}", tr("A source of the recording sends pictures again:"));
+            }
+            said = now.into_iter().map(|s| s.source).collect();
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("{}: {e}", tr("A source that stops sending pictures is said only in the status"));
+    }
+}
+
+/// The service log's line for a source that sends nothing.
+fn stalled_line(s: &stats::StalledSource) -> String {
+    let what = format!("{:?}", s.source);
+    if s.never {
+        trf("A source of the recording has sent no picture since its capture started: {source}", &[("source", what)])
+    } else {
+        trf(
+            "A source of the recording has sent nothing for {seconds} s (the recording keeps its last picture): {source}",
+            &[("seconds", s.still_s.to_string()), ("source", what)],
+        )
+    }
+}
+
 /// Captures again the lost sources of a scene recording's capture that are back (`now`: the person asked, whatever
 /// the wait after failed tries); the wait for their first picture holds nothing (switches go on meanwhile). None: no
 /// scene is captured (any more).
@@ -1574,6 +1618,9 @@ struct VideoState {
 /// How often a still screen's cover is looked at (it sends no frame, and the file would go on showing its last one).
 const COVER_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Media time with no picture at all from the one source recorded after which a black one goes in ([`VideoState::tick`]).
+const NO_PICTURE_BLACK_NS: i64 = 1_000_000_000;
+
 impl Drop for VideoState {
     fn drop(&mut self) {
         // the live's own encoder first: its context shares this thread's (the main encoder's), which must outlive it
@@ -1974,6 +2021,9 @@ impl VideoSink for VideoState {
     }
 
     fn frame(&mut self, frame: &VideoFrame, received_ns: u64) -> Option<u64> {
+        // the source gives (said while it does not: StalledSource)
+        self.counters.source_seen_ns.fetch_max(received_ns, Ordering::Relaxed);
+        self.counters.source_pictures.fetch_add(1, Ordering::Relaxed);
         // the recording's rate (one source: a scene's compositor draws at it): a source sending more frames (a 30 fps
         // one for a 10 fps recording) has the extra ones left out by their times, so the file has the rate it says
         // (round 30: 299 frames in 10.5 s at "10 fps"); an early one is held back (its buffer kept) and handed again at
@@ -2004,15 +2054,27 @@ impl VideoSink for VideoState {
         self.source.as_ref().map(|_| COVER_EVERY)
     }
 
-    /// Covered with no frame coming: the cover goes in all the same, once.
+    /// Covered with no frame coming: the cover goes in all the same, once. And nothing at all from the source a moment
+    /// into the recording: a black picture goes in, once, so the file has a picture that opens (F1: a video track without
+    /// any frame made a file no player opens, "0 frames" and "Done"); the source's own first picture follows it.
     fn tick(&mut self, now_ns: u64) {
-        if self.encoder.is_some() && !self.covered && self.is_covered() {
+        if self.encoder.is_none() || self.counters.failed.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.covered && self.is_covered() {
+            self.encode_cover(now_ns);
+        } else if !self.covered
+            && self.counters.frames.load(Ordering::Relaxed) == 0
+            && self.pauses.media_ns(&self.clock, now_ns).is_some_and(|m| m >= NO_PICTURE_BLACK_NS)
+        {
             self.encode_cover(now_ns);
         }
     }
 
     fn skipped(&mut self) {
         self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        // an empty buffer (a cursor that moved over a still screen): the source is there
+        self.counters.source_seen_ns.fetch_max(monotonic_ns(), Ordering::Relaxed);
     }
 
     fn failed(&mut self, why: &str) {
@@ -3603,6 +3665,8 @@ impl Recorder {
         if options.scene.is_some() {
             watch_lost(Arc::downgrade(&capture), lost.clone());
         }
+        let watch_view: Arc<std::sync::OnceLock<std::sync::Weak<View>>> = Arc::default();
+        watch_stalls(watch_view.clone());
         let iso_video_error = options.video_isos().1;
         let view = Arc::new(View {
             speech,
@@ -3633,6 +3697,7 @@ impl Recorder {
             iso_video_error,
             live_mux: mux_tx.clone(),
         });
+        let _ = watch_view.set(Arc::downgrade(&view));
         // muted (the panic key too; also while this was still starting): what was said goes off the air
         {
             let muted = Arc::downgrade(&view);
@@ -3930,6 +3995,20 @@ impl View {
         }
     }
 
+    /// The sources on the air that send nothing now ([`stats::StalledSource`]): the one recorded, or a scene's.
+    pub fn stalled(&self) -> Vec<stats::StalledSource> {
+        let (c, now) = (&self.counters, monotonic_ns());
+        if self.options.scene.is_none() {
+            let (since, seen, pictures) =
+                (c.started_ns.load(Ordering::Relaxed), c.source_seen_ns.load(Ordering::Relaxed), c.source_pictures.load(Ordering::Relaxed));
+            return stats::StalledSource::at(&self.options.source, now, since, seen, pictures).into_iter().collect();
+        }
+        match lock(&self.capture.video).as_ref() {
+            Some(VideoInput::Scene(s)) => s.stalled(now),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn status(&self) -> Status {
         let c = &self.counters;
         let frames = c.frames.load(Ordering::Relaxed);
@@ -3994,6 +4073,7 @@ impl View {
             iso_error: lock(&self.counters.iso_error).clone(),
             warning: lock(&self.counters.replace_warning).clone(),
             lost_sources: self.lost.now(),
+            stalled_sources: self.stalled(),
             background_blur: match lock(&self.capture.video).as_ref() {
                 Some(VideoInput::Scene(s)) => s.blur_status(),
                 _ => Vec::new(),

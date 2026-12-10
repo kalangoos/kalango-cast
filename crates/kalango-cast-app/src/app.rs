@@ -2906,6 +2906,8 @@ impl App {
         let silence = m.silence_text(now);
         let offer = m.offers_kill(now);
         let lost = m.lost_text();
+        // (a picture that stopped: found out now, not afterwards)
+        let stalled = m.stalled_text();
         // (a recording without the person's voice is an error, found out now, not afterwards)
         let mic = m.mic_text();
         // every banner there now, the first one first (the others under it: one never hides another)
@@ -2916,6 +2918,9 @@ impl App {
             all.push(Banner { text: why.clone(), error: true, done: false, close: None });
         }
         if let Some(t) = &lost {
+            all.push(Banner { text: t.clone(), error: false, done: false, close: None });
+        }
+        if let Some(t) = &stalled {
             all.push(Banner { text: t.clone(), error: false, done: false, close: None });
         }
         if let Some(t) = &mic {

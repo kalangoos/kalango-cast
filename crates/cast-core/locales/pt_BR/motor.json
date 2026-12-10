@@ -387,6 +387,10 @@
   "its layers cut it to different shapes, or to a shape in a part of it another layer shows differently: drawn alone, no one shape hides what each hides": "as camadas a recortam em formas diferentes, ou numa forma sobre uma parte que outra camada mostra de outro jeito: sozinha, nenhuma forma única esconde o que cada uma esconde",
   "The scenes have {n} video sources: at this size, rate and formats at most {max} are recorded each in a file of its own without losing frames of the recording, so none is (the sound's ISO files are)": "As cenas têm {n} fontes de vídeo: com este tamanho, esta taxa de quadros e estes formatos, no máximo {max} são gravadas cada uma num arquivo próprio sem a gravação perder quadros, então nenhuma é (os arquivos ISO do som são)",
   "At this size, rate and formats the GPU's encoder has no room for a source alone without losing frames of the recording: none is recorded in a file of its own (the sound's ISO files are)": "Com este tamanho, esta taxa de quadros e estes formatos, o codificador da GPU não tem folga para uma fonte sozinha sem a gravação perder quadros: nenhuma é gravada num arquivo próprio (os arquivos ISO do som são)",
+  "A source of the recording has sent no picture since its capture started: {source}": "Uma fonte da gravação não mandou nenhuma imagem desde que a captura dela começou: {source}",
+  "A source of the recording has sent nothing for {seconds} s (the recording keeps its last picture): {source}": "Uma fonte da gravação não manda nada há {seconds} s (a gravação mantém a última imagem dela): {source}",
+  "A source of the recording sends pictures again:": "Uma fonte da gravação voltou a mandar imagens:",
+  "A source that stops sending pictures is said only in the status": "Uma fonte que parar de mandar imagens só aparece no estado da gravação",
   "{why}: the recording stopped there; what was recorded ({seconds} s) is finished and opens: {path}": "{why}: a gravação parou aí; o que foi gravado ({seconds} s) está finalizado e abre: {path}",
   "The recording could not be finished in place": "Não deu para finalizar a gravação no lugar"
 }

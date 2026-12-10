@@ -32,5 +32,9 @@
   "The recording service (kalango-castd) is not running at {socket}: open Kalango Cast, or start kalango-castd. Every recording goes through it, and it asks you first.": "O serviço de gravação (kalango-castd) não está rodando em {socket}: abra o Kalango Cast ou inicie o kalango-castd. Toda gravação passa por ele, e ele pergunta a você antes.",
   "The recording service did not answer in time": "O serviço de gravação não respondeu a tempo",
   "The recording was stopped elsewhere (in Kalango Cast): {path}": "A gravação foi parada em outro lugar (no Kalango Cast): {path}",
-  "Stopped: the service is still finishing {path} on the disk": "Parada: o serviço ainda está terminando {path} no disco"
+  "Stopped: the service is still finishing {path} on the disk": "Parada: o serviço ainda está terminando {path} no disco",
+  "a source": "uma fonte",
+  "WARNING: {source} has sent no picture since the recording started: it is not in the video": "AVISO: {source} não mandou nenhuma imagem desde o início da gravação: não aparece no vídeo",
+  "WARNING: {source} has sent nothing for {seconds} s: the recording keeps its last picture (a screen off or locked, a window minimised, a capture that stopped)": "AVISO: {source} não manda nada há {seconds} s: a gravação mantém a última imagem (tela desligada ou bloqueada, janela minimizada, captura que parou)",
+  "The source sent no picture during the whole recording: the video is black (only the sound, if any, is in it)": "A fonte não mandou nenhuma imagem durante toda a gravação: o vídeo ficou preto (só o som, se houver, está nele)"
 }

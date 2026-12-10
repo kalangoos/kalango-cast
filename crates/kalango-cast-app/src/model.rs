@@ -875,6 +875,10 @@ pub struct Model {
     pub lost_why: Vec<(Value, String)>,
     /// What the last "Relink" found (said under the lost sources until the list changes).
     pub relink_said: Option<String>,
+    /// The sources on the air that send no picture now, as the engine says (F11: the picture stopped and nothing said
+    /// it): the engine's source, what the person reads for it, the seconds without anything, and whether none came at
+    /// all. Emptied as the engine's list empties.
+    pub stalled: Vec<Stalled>,
     /// The notice when it says something went well ("Saved…", a source back): shown as done, not as a warning (any
     /// other notice put in its place is not this text any more).
     pub done_text: Option<String>,
@@ -962,6 +966,7 @@ impl Default for Model {
             lost: Vec::new(),
             lost_why: Vec::new(),
             relink_said: None,
+            stalled: Vec::new(),
             done_text: None,
             scope_choice: None,
             grants: Vec::new(),
@@ -992,6 +997,15 @@ impl Default for Model {
 }
 
 /// What the Studio says of sources the recording had lost that are back in it.
+/// A source on the air that sends no picture ([`Model::stalled`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stalled {
+    pub source: Value,
+    pub name: String,
+    pub still_s: u64,
+    pub never: bool,
+}
+
 fn back_text(names: &[String]) -> String {
     sentence(match names {
         [one] => trf("{source} is back in the recording", &[("source", one.clone())]),
@@ -1312,6 +1326,40 @@ impl Model {
         }
         text.push('.');
         Some(text)
+    }
+
+    /// What the Studio says of the sources on the air that send no picture, while it records (None: all send): said at
+    /// once, never found out after the recording (F1, F11).
+    pub fn stalled_text(&self) -> Option<String> {
+        if self.phase != Phase::Recording || self.stalled.is_empty() {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let never: Vec<&str> = self.stalled.iter().filter(|s| s.never).map(|s| s.name.as_str()).collect();
+        let stopped: Vec<&Stalled> = self.stalled.iter().filter(|s| !s.never).collect();
+        match never.as_slice() {
+            [] => {}
+            [one] => parts.push(sentence(trf(
+                "{source} has sent no picture since the recording started, so it is not in the video. Check that it is still there: a screen on and unlocked, a window not minimised, a camera connected",
+                &[("source", one.to_string())],
+            ))),
+            _ => parts.push(sentence(trf(
+                "{sources} have sent no picture since the recording started, so they are not in the video. Check that they are still there: a screen on and unlocked, a window not minimised, a camera connected",
+                &[("sources", never.join(", "))],
+            ))),
+        }
+        match stopped.as_slice() {
+            [] => {}
+            [one] => parts.push(sentence(trf(
+                "{source} has sent no new picture for {seconds} s: the recording keeps showing its last one. If something on it should be moving, its capture stopped (a screen turned off or locked, a window minimised): stop and record again",
+                &[("source", one.name.clone()), ("seconds", one.still_s.to_string())],
+            ))),
+            _ => parts.push(sentence(trf(
+                "{sources} have sent no new picture for a while: the recording keeps showing their last ones. If something on them should be moving, their capture stopped (a screen turned off or locked, a window minimised): stop and record again",
+                &[("sources", stopped.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))],
+            ))),
+        }
+        Some(parts.join(". ") + ".")
     }
 
     /// Whether the notice shown says something went well (a check, not a warning).
@@ -1799,6 +1847,7 @@ impl Model {
                     self.lost.clear();
                     self.lost_why.clear();
                     self.relink_said = None;
+                    self.stalled.clear();
                     self.stats = Stats::from_json(&status);
                     // the sound was asked for and could not start: say so while the video records
                     // (what the service said of this start meanwhile, "allowed without asking", stays said; the answer says it
@@ -2310,6 +2359,26 @@ impl Model {
                                 .iter()
                                 .filter(|l| l["needs_approval"].as_bool() == Some(true))
                                 .map(|l| (l["source"].clone(), cast_core::text::escape_unsafe(l["error"].as_str().unwrap_or("").trim())))
+                                .collect();
+                        }
+                        // the sources that send no picture: one the engine no longer lists sends again (said)
+                        if let Some(list) = v["stalled_sources"].as_array() {
+                            let back: Vec<String> =
+                                self.stalled.iter().filter(|s| !list.iter().any(|l| l["source"] == s.source)).map(|s| s.name.clone()).collect();
+                            if !back.is_empty() {
+                                self.done(sentence(match back.as_slice() {
+                                    [one] => trf("{source} sends pictures again", &[("source", one.clone())]),
+                                    _ => trf("{sources} send pictures again", &[("sources", back.join(", "))]),
+                                }));
+                            }
+                            self.stalled = list
+                                .iter()
+                                .map(|l| Stalled {
+                                    name: self.lost_name(&l["source"]),
+                                    source: l["source"].clone(),
+                                    still_s: l["still_s"].as_u64().unwrap_or(0),
+                                    never: l["never"].as_bool() == Some(true),
+                                })
                                 .collect();
                         }
                     }
@@ -3910,6 +3979,50 @@ mod tests {
         assert!(m.requests.len() <= MAX_REQUESTS, "{}", m.requests.len());
         assert!(m.requests.iter().any(|r| r.request_id == "mine"));
         assert_eq!(m.consent_dialog().map(|(r, own)| (r.request_id.clone(), own)), Some(("mine".into(), true)));
+    }
+
+    /// A source whose picture stopped (or never came) is said while the recording goes, as a warning with what to do,
+    /// and said back when pictures come again (F1, F11: the picture stopped and the app showed REC as if all went well).
+    #[test]
+    fn a_source_that_sends_no_picture_is_said_at_once_and_said_back() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        let screen = json!({"kind": "monitor", "connector": "Virtual-1"});
+        let name = trf("Screen {name}", &[("name", "Virtual-1".into())]);
+        m.update(Msg::StartClicked);
+        m.update(Msg::Started { at: t0, status: json!({}) });
+        m.update(Msg::Status(json!({"recording": true, "stalled_sources": []})));
+        assert_eq!(m.stalled_text(), None);
+        m.update(Msg::Status(json!({"recording": true, "stalled_sources": [{"source": screen, "still_s": 12}]})));
+        let text = m.stalled_text().expect("said");
+        assert!(text.starts_with(&sentence(name.clone())) && text.contains("12") && text.ends_with('.'), "{text}");
+        assert_eq!(
+            text,
+            format!("{}.", sentence(trf(
+                "{source} has sent no new picture for {seconds} s: the recording keeps showing its last one. If something on it should be moving, its capture stopped (a screen turned off or locked, a window minimised): stop and record again",
+                &[("source", name.clone()), ("seconds", "12".into())],
+            )))
+        );
+        // a status without the field (an older engine) changes nothing
+        m.update(Msg::Status(json!({"recording": true})));
+        assert!(m.stalled_text().is_some());
+        // a camera that never sent anything joins it: both said, each as it is
+        let cam = json!({"kind": "camera", "node": "lab-cam"});
+        m.update(Msg::Status(
+            json!({"recording": true, "stalled_sources": [{"source": screen, "still_s": 13}, {"source": cam, "still_s": 4, "never": true}]}),
+        ));
+        let both = m.stalled_text().unwrap();
+        assert!(both.contains(&trf("Camera {name}", &[("name", "lab-cam".into())])) && both.contains("13"), "{both}");
+        // pictures again: said back (a check), and no warning any more
+        m.update(Msg::Status(json!({"recording": true, "stalled_sources": [{"source": cam, "still_s": 5, "never": true}]})));
+        assert_eq!(m.notice, Some(sentence(trf("{source} sends pictures again", &[("source", name)]))));
+        assert!(m.notice_is_done());
+        m.update(Msg::Status(json!({"recording": true, "stalled_sources": []})));
+        assert_eq!(m.stalled_text(), None);
+        // only while it records
+        m.update(Msg::Status(json!({"recording": true, "stalled_sources": [{"source": cam, "still_s": 9, "never": true}]})));
+        m.update(Msg::StopClicked);
+        assert_eq!(m.stalled_text(), None);
     }
 
     #[test]
