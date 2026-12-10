@@ -557,7 +557,11 @@ pub fn view(
         }
         markers_note.set_visible(list.is_empty());
         let corrections = f(st, "audio_corrections") as u64;
-        clock_l.set_label(&trf("Single clock · {n} sound corrections", &[("n", corrections.to_string())]));
+        clock_l.set_label(&if corrections == 1 {
+            tr("Single clock · 1 sound correction").to_string()
+        } else {
+            trf("Single clock · {n} sound corrections", &[("n", corrections.to_string())])
+        });
         fmt2.set_label(&trf("Encoder: {encoder} · {rate} Mb/s", &[("encoder", encoder.clone()), ("rate", format!("{:.0}", kbps / 1000.0))]));
         enc_ok.set_label(&trf("Encoder: {encoder}", &[("encoder", encoder)]));
         m2.set_visible(true);

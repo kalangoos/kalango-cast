@@ -1348,7 +1348,12 @@ pub fn page(
                     lat_v.set_label(&format!("{} ms", decimal(f(&st, "latency_ms_avg"), 0)));
                     lat_s.set_label(&trf("frame → file · at most {max} ms", &[("max", decimal(f(&st, "latency_ms_max"), 0))]));
                     fps_v.set_label(&format!("{} fps", decimal(f(&st, "fps"), 1)));
-                    fps_s.set_label(&trf("{n} frames recorded", &[("n", (f(&st, "frames") as u64).to_string())]));
+                    let frames = f(&st, "frames") as u64;
+                    fps_s.set_label(&if frames == 1 {
+                        tr("1 frame recorded").to_string()
+                    } else {
+                        trf("{n} frames recorded", &[("n", frames.to_string())])
+                    });
                     let (dv, da) = (f(&st, "dropped") as u64, f(&st, "audio_dropped") as u64);
                     drop_v.set_label(&(dv + da).to_string());
                     drop_s.set_label(&trf("video {v} · sound {a}", &[("v", dv.to_string()), ("a", da.to_string())]));
@@ -1356,7 +1361,12 @@ pub fn page(
                     cap_val.set_label(&format!("{}×{}", f(&st, "width") as u32, f(&st, "height") as u32));
                     enc_sub.set_label(&trf("{encoder} · 1 session", &[("encoder", encoder)]));
                     enc_val.set_label(&format!("{} ms", decimal(f(&st, "encode_ms_avg"), 1)));
-                    rec_sub.set_label(&trf("fMP4 · {n} pieces", &[("n", (f(&st, "fragments") as u64).to_string())]));
+                    let pieces = f(&st, "fragments") as u64;
+                    rec_sub.set_label(&if pieces == 1 {
+                        tr("fMP4 · 1 piece").to_string()
+                    } else {
+                        trf("fMP4 · {n} pieces", &[("n", pieces.to_string())])
+                    });
                     rec_val.set_label(&format!("{} Mbit/s", decimal(f(&st, "bitrate_kbps") / 1000.0, 1)));
                     for (stg, z) in [(&st_cap, dmabuf), (&st_enc, zero)] {
                         if z {

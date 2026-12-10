@@ -202,16 +202,29 @@ fn unjudged_line(u: &Unjudged, dir: &str, at: &str) -> String {
             "{n} recordings in {dir} changed a moment ago (they may still be being written): they are looked at from {at} on, once each has been still for {q} s.",
             &[("n", files.to_string()), ("dir", dir.to_string()), ("at", at), ("q", QUIET_FOR.as_secs().to_string())],
         ),
+        // one and many said each in its own words (never "recording(s)")
+        Unjudged::Watching { files: 1, .. } => trf(
+            "A recording in {dir} is dated after now (the clock may be behind): it is looked at at {at}, if it stays the same until then.",
+            &[("dir", dir.to_string()), ("at", at)],
+        ),
         Unjudged::Watching { files, .. } => trf(
-            "{n} recording(s) in {dir} dated after now (the clock may be behind): they are looked at at {at}, if they stay the same until then.",
+            "{n} recordings in {dir} are dated after now (the clock may be behind): they are looked at at {at}, if they stay the same until then.",
             &[("n", files.to_string()), ("dir", dir.to_string()), ("at", at)],
+        ),
+        Unjudged::Changing { files: 1 } => trf(
+            "A recording in {dir} dated after now changed while it was watched: it is looked at again at {at}.",
+            &[("dir", dir.to_string()), ("at", at)],
         ),
         Unjudged::Changing { files } => trf(
-            "{n} recording(s) in {dir} dated after now changed while they were watched: they are looked at again at {at}.",
+            "{n} recordings in {dir} dated after now changed while they were watched: they are looked at again at {at}.",
             &[("n", files.to_string()), ("dir", dir.to_string()), ("at", at)],
         ),
+        Unjudged::Unlooked { files: 1, why } => trf(
+            "A file in {dir} could not be looked at ({why}): it is looked at again at {at}.",
+            &[("dir", dir.to_string()), ("why", why.clone()), ("at", at)],
+        ),
         Unjudged::Unlooked { files, why } => trf(
-            "{n} file(s) in {dir} could not be looked at ({why}): they are looked at again at {at}.",
+            "{n} files in {dir} could not be looked at ({why}): they are looked at again at {at}.",
             &[("n", files.to_string()), ("dir", dir.to_string()), ("why", why.clone()), ("at", at)],
         ),
     }
@@ -1215,6 +1228,26 @@ pub const CSS: &str = r#"
 
 #[cfg(test)]
 mod tests {
+    /// What the card says of files not judged yet: one and many each in their own words, the count only with many
+    /// (never "recording(s)", "file(s)", nor "1 recordings").
+    #[test]
+    fn one_file_and_many_are_said_in_their_own_words() {
+        let (dir, at) = ("/v", "12:00:00");
+        let z = Duration::ZERO;
+        let cases = [
+            (Unjudged::Recent { files: 1, soonest: z }, Unjudged::Recent { files: 3, soonest: z }),
+            (Unjudged::Watching { files: 1, soonest: z }, Unjudged::Watching { files: 3, soonest: z }),
+            (Unjudged::Changing { files: 1 }, Unjudged::Changing { files: 3 }),
+            (Unjudged::Unlooked { files: 1, why: "EIO".into() }, Unjudged::Unlooked { files: 3, why: "EIO".into() }),
+        ];
+        for (one, many) in cases {
+            let (o, m) = (unjudged_line(&one, dir, at), unjudged_line(&many, dir, at));
+            assert!(!o.starts_with(|c: char| c.is_ascii_digit()) && !o.contains("(s)") && !o.contains("(ões)"), "{one:?}: {o}");
+            assert!(m.starts_with("3 ") && !m.contains("(s)") && !m.contains("(ões)"), "{many:?}: {m}");
+            assert!(o.contains(dir) && o.contains(at) && m.contains(dir) && m.contains(at));
+        }
+    }
+
     /// A recording starting, being stopped or being finished is still writing: its files are not touched.
     #[test]
     fn the_engine_is_writing_while_it_starts_stops_or_finishes() {

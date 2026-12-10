@@ -3094,7 +3094,11 @@ fn burned_in(
                     trf("Burned into {with} of the {n} scenes.", &[("with", s.with.to_string()), ("n", s.scenes.to_string())])
                 };
                 if p.full.get() > 0 {
-                    let full = trf("{n} full scenes (8 layers) have no room for the captions.", &[("n", p.full.get().to_string())]);
+                    let full = if p.full.get() == 1 {
+                        tr("1 full scene (8 layers) has no room for the captions.").to_string()
+                    } else {
+                        trf("{n} full scenes (8 layers) have no room for the captions.", &[("n", p.full.get().to_string())])
+                    };
                     t = if t.is_empty() { full } else { format!("{t} {full}") };
                 }
                 t

@@ -353,7 +353,11 @@ fn recover_file(path: &Path) -> Result<String, String> {
         said.push_str(tr(" · sound only: no picture reached the disk"));
     }
     if let Some(k) = &r.kept {
-        said.push_str(&trf(" · its torn end ({bytes} bytes) kept in {kept}", &[("bytes", r.cut_bytes.to_string()), ("kept", shown(k))]));
+        said.push_str(&if r.cut_bytes == 1 {
+            trf(" · its torn end (1 byte) kept in {kept}", &[("kept", shown(k))])
+        } else {
+            trf(" · its torn end ({bytes} bytes) kept in {kept}", &[("bytes", r.cut_bytes.to_string()), ("kept", shown(k))])
+        });
     }
     Ok(said)
 }
@@ -739,12 +743,12 @@ fn record<S: Service>(args: &[String], service: impl FnOnce(Option<PathBuf>) -> 
         }
         if !a.json {
             con.say(trf(
-                "{t} s · {fps} fps · {frames} frames · {dropped} dropped · encode {enc} ms · latency {lat} ms · {kbps} kbit/s · CPU {cpu} %",
+                "{t} s · {fps} fps · {frames} · {dropped} · encode {enc} ms · latency {lat} ms · {kbps} kbit/s · CPU {cpu} %",
                 &[
                     ("t", format!("{:.0}", num(&s["duration_s"]))),
                     ("fps", format!("{:.1}", num(&s["fps"]))),
-                    ("frames", num(&s["frames"]).to_string()),
-                    ("dropped", num(&s["dropped"]).to_string()),
+                    ("frames", frames_text(num(&s["frames"]))),
+                    ("dropped", dropped_text(num(&s["dropped"]))),
                     ("enc", format!("{:.2}", num(&s["encode_ms_avg"]))),
                     ("lat", format!("{:.1}", num(&s["latency_ms_avg"]))),
                     ("kbps", format!("{:.0}", num(&s["bitrate_kbps"]))),
@@ -755,6 +759,33 @@ fn record<S: Service>(args: &[String], service: impl FnOnce(Option<PathBuf>) -> 
     }
     let reply = bounded(&svc, "record.stop", json!({}), STOP_WAIT);
     finish(con, &svc, &a, &out, reply)
+}
+
+/// A count of frames, said in the words of one or of many (never "1 frames").
+fn frames_text(n: f64) -> String {
+    if n == 1.0 {
+        tr("1 frame").to_string()
+    } else {
+        trf("{n} frames", &[("n", n.to_string())])
+    }
+}
+
+/// A count of frames dropped, said in the words of one or of many.
+fn dropped_text(n: f64) -> String {
+    if n == 1.0 {
+        tr("1 dropped").to_string()
+    } else {
+        trf("{n} dropped", &[("n", n.to_string())])
+    }
+}
+
+/// A count of the file's fragments, said in the words of one or of many.
+fn fragments_text(n: f64) -> String {
+    if n == 1.0 {
+        tr("1 fragment").to_string()
+    } else {
+        trf("{n} fragments", &[("n", n.to_string())])
+    }
 }
 
 /// The recording ended under this process (`s`, the service's status): a failure is said with where what was
@@ -825,14 +856,14 @@ fn finish<S: Service>(con: &mut Console, svc: &Arc<S>, a: &RecordArgs, out: &Pat
         return 0;
     }
     con.say(trf(
-        "Done: {path} · {dur} s · {frames} frames · {dropped} dropped · {mb} MB · {frags} fragments · encode {enc} ms (max {encmax}) · latency {lat} ms (max {latmax}) · CPU {cpu} % · RSS {rss} MB",
+        "Done: {path} · {dur} s · {frames} · {dropped} · {mb} MB · {frags} · encode {enc} ms (max {encmax}) · latency {lat} ms (max {latmax}) · CPU {cpu} % · RSS {rss} MB",
         &[
             ("path", out.display().to_string()),
             ("dur", format!("{:.2}", num(&r["duration_s"]))),
-            ("frames", num(&r["video_frames"]).to_string()),
-            ("dropped", num(&st["dropped"]).to_string()),
+            ("frames", frames_text(num(&r["video_frames"]))),
+            ("dropped", dropped_text(num(&st["dropped"]))),
             ("mb", format!("{:.1}", num(&r["bytes"]) / 1e6)),
-            ("frags", num(&r["fragments"]).to_string()),
+            ("frags", fragments_text(num(&r["fragments"]))),
             ("enc", format!("{:.2}", num(&st["encode_ms_avg"]))),
             ("encmax", format!("{:.2}", num(&st["encode_ms_max"]))),
             ("lat", format!("{:.1}", num(&st["latency_ms_avg"]))),

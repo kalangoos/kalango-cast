@@ -3603,10 +3603,14 @@ fn output_row(o: &crate::model::OutputStat) -> (String, String, bool) {
     if let Some(e) = &o.error {
         return (o.format.clone(), e.clone(), true);
     }
-    let text = trf(
-        "{w}×{h} · {dropped} dropped · {kbps} kbit/s",
-        &[("w", o.width.to_string()), ("h", o.height.to_string()), ("dropped", o.dropped.to_string()), ("kbps", format!("{:.0}", o.bitrate_kbps))],
-    );
+    let args =
+        [("w", o.width.to_string()), ("h", o.height.to_string()), ("dropped", o.dropped.to_string()), ("kbps", format!("{:.0}", o.bitrate_kbps))];
+    // (one dropped and many each in their own words: in Portuguese the word agrees with the number)
+    let text = if o.dropped == 1 {
+        trf("{w}×{h} · 1 dropped · {kbps} kbit/s", &args)
+    } else {
+        trf("{w}×{h} · {dropped} dropped · {kbps} kbit/s", &args)
+    };
     match &o.warning {
         Some(w) => (o.format.clone(), format!("{text} · {w}"), false),
         None => (o.format.clone(), text, false),

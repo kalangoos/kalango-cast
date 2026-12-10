@@ -101,7 +101,9 @@ pub fn status_line(v: &Value) -> String {
                 &[("rate", rate_text(v["kbps"].as_u64().unwrap_or(0))), ("time", time_text(v["live_s"].as_f64().unwrap_or(0.0)))],
             );
             let lost = v["dropped"].as_u64().unwrap_or(0);
-            if lost > 0 {
+            if lost == 1 {
+                t.push_str(tr(" · 1 frame lost"));
+            } else if lost > 0 {
                 t.push_str(&trf(" · {n} frames lost", &[("n", lost.to_string())]));
             }
             t
@@ -1166,7 +1168,10 @@ mod tests {
         let lossy = json!({"state": "live", "kbps": 800, "live_s": 3725.0, "dropped": 4});
         assert!(status_line(&lossy).contains("1:02:05"));
         assert!(status_line(&lossy).contains("800 kbit/s"));
-        assert!(status_line(&lossy).contains('4'));
+        assert!(status_line(&lossy).ends_with(&trf(" · {n} frames lost", &[("n", "4".into())])));
+        // one frame lost in the words of one
+        let one = json!({"state": "live", "kbps": 800, "live_s": 5.0, "dropped": 1});
+        assert!(status_line(&one).ends_with(tr(" · 1 frame lost")), "{}", status_line(&one));
         assert!(status_line(&json!({"state": "reconnecting", "error": "Connection refused"})).contains("Connection refused"));
         assert_eq!(status_line(&json!({"state": "stopped"})), tr("Off"));
         assert!(

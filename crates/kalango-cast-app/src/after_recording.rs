@@ -751,14 +751,13 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                     rows.remove(&r);
                 }
                 let total: u64 = recs.iter().map(|r| r.bytes).sum();
-                summary.set_label(&trf(
-                    "{n} recordings · {size} · {dir}",
-                    &[
-                        ("n", recs.len().to_string()),
-                        ("size", human_size(total)),
-                        ("dir", cast_core::text::escape_unsafe(&dir.display().to_string())),
-                    ],
-                ));
+                let args =
+                    [("n", recs.len().to_string()), ("size", human_size(total)), ("dir", cast_core::text::escape_unsafe(&dir.display().to_string()))];
+                summary.set_label(&if recs.len() == 1 {
+                    trf("1 recording · {size} · {dir}", &args)
+                } else {
+                    trf("{n} recordings · {size} · {dir}", &args)
+                });
                 chip_l.set_label(&trf("0 s of re-encoding · {size} opened where it is", &[("size", human_size(total))]));
                 empty.set_label(if recs.is_empty() { tr("No recording in this folder yet: press Record in the Studio.") } else { "" });
                 for r in &recs {

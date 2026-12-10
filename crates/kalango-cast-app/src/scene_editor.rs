@@ -1363,7 +1363,12 @@ impl Editor {
                 Some(g) => {
                     w.name.set_label(&g.name);
                     let n = crate::groups::members(&scene, g.id).len();
-                    w.details.set_label(&trf("Group · {n} layers · moves and scales them together", &[("n", n.to_string())]));
+                    // (a group keeps a layer alone once the others leave it)
+                    w.details.set_label(&if n == 1 {
+                        tr("Group · 1 layer · moves and scales it").to_string()
+                    } else {
+                        trf("Group · {n} layers · moves and scales them together", &[("n", n.to_string())])
+                    });
                     let b = crate::groups::bounds(&scene, g.id, f).unwrap_or(Place { x: 0, y: 0, width: 1, height: 1 });
                     let p = Placement::ALL.iter().position(|p| p.rect_in(canvas_of(f)) == b).unwrap_or(Placement::ALL.len());
                     w.anchor.set_selected(p as u32);

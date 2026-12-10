@@ -200,6 +200,22 @@ mod tests {
         used
     }
 
+    /// No text hedges its number with an ending in brackets ("recording(s)", "gravação(ões)", "arquivo(s)"): one and many
+    /// are each said in their own words, the count picking the text (`if n == 1 { tr("1 layer…") } else {
+    /// trf("{n} layers…") }`). A unit in brackets after a space ("Delay (s)") is no hedge.
+    #[test]
+    fn no_text_hedges_its_plural() {
+        let hedged = |t: &str| {
+            ["(s)", "(es)", "(ões)", "(ns)", "(is)", "(a)", "(as)", "(o)", "(os)"]
+                .iter()
+                .any(|h| t.match_indices(h).any(|(i, _)| t[..i].chars().last().is_some_and(char::is_alphabetic)))
+        };
+        assert!(hedged("1 recording(s)") && hedged("gravação(ões)") && hedged("arquivo(s)") && !hedged("Delay (s)"));
+        let pt = catalog(Some("pt_BR"));
+        let bad: Vec<_> = used_ids().into_iter().filter(|k| hedged(k)).chain(pt.values().filter(|v| hedged(v)).cloned()).collect();
+        assert!(bad.is_empty(), "say one and many in their own words: {bad:#?}");
+    }
+
     /// Every string marked for translation has a pt_BR entry, no entry is left unused, no key is in two files, and
     /// placeholders survive translation.
     #[test]

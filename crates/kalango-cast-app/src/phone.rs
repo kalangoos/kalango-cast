@@ -1193,6 +1193,7 @@ pub fn device_line(d: &Device, now: i64) -> String {
         s if s < 60 => tr("just now").to_string(),
         s if s < 3600 => trf("{n} min ago", &[("n", (s / 60).to_string())]),
         s if s < 86_400 => trf("{n} h ago", &[("n", (s / 3600).to_string())]),
+        s if s < 2 * 86_400 => tr("1 day ago").to_string(),
         s => trf("{n} days ago", &[("n", (s / 86_400).to_string())]),
     });
     match (ago, &d.last_ip) {
@@ -1206,6 +1207,28 @@ pub fn device_line(d: &Device, now: i64) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// When a phone was last used: one day in the words of one, more in the words of many.
+    #[test]
+    fn a_day_ago_is_said_as_one() {
+        let line = |ago: i64| {
+            let d = Device {
+                id: "a".into(),
+                name: "Celular".into(),
+                token_sha256: String::new(),
+                paired: 0,
+                last_used: Some(1_000_000 - ago),
+                last_ip: None,
+            };
+            device_line(&d, 1_000_000)
+        };
+        let said = |ago: &str| trf("last used {ago}", &[("ago", ago.to_string())]);
+        let days = |n: &str| trf("{n} days ago", &[("n", n.to_string())]);
+        assert_eq!(line(86_400), said(tr("1 day ago")));
+        assert_eq!(line(2 * 86_400 - 1), said(tr("1 day ago")), "still one day");
+        assert_eq!(line(2 * 86_400), said(&days("2")));
+        assert_eq!(line(9 * 86_400 + 5), said(&days("9")));
+    }
 
     /// "482 913" (as a person may type it).
     fn code_text(code: &str) -> String {
