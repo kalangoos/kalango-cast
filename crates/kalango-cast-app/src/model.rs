@@ -1146,10 +1146,11 @@ impl Model {
     }
 
     /// The sounds the sound meters may read now (the microphone, the computer's): those a grant lets them read (their
-    /// own, or one to record them), those the person allowed with "Show levels", and, while a recording or a preview the
-    /// person allowed runs, both (it captures them already). Nothing else: a meter never opens a sound before.
+    /// own, or one to record them), those the person allowed with "Show levels", and, while a recording the person allowed
+    /// runs, both (it captures them already). Nothing else: a meter never opens a sound before, and a preview is no
+    /// permission for them (it shows the picture without sound, as its dialog says).
     pub fn levels_allowed(&self) -> (bool, bool) {
-        if matches!(self.phase, Phase::Recording | Phase::Stopping) || self.preview == PreviewPhase::On {
+        if matches!(self.phase, Phase::Recording | Phase::Stopping) {
             return (true, true);
         }
         let (mut mic, mut sound) = self.levels_granted;
@@ -2938,8 +2939,8 @@ mod tests {
     /// The sound meters read nothing before the person allowed it (critic r1: they opened the microphone and the
     /// computer's sound as soon as their page showed): only a grant the service has (looked for, nobody asked), the
     /// person's yes to "Show levels" (only now: while their page shows; this session or always: by themselves), or a
-    /// recording or a preview the person allowed lets them; a no, a request replaced or expired leaves them off and says
-    /// why; the service going takes what it allowed with it.
+    /// recording the person allowed lets them (a preview does not: it has no sound); a no, a request replaced or expired
+    /// leaves them off and says why; the service going takes what it allowed with it.
     #[test]
     fn the_meters_read_nothing_before_the_person_allowed_it() {
         let t0 = Instant::now();
@@ -2992,11 +2993,14 @@ mod tests {
         // the service went: what it allowed went with it
         m.update(Msg::DaemonUnavailable("gone".into()));
         assert_eq!(m.levels_allowed(), (false, false));
-        // a preview the person allowed: while it shows
+        // a preview the person allowed shows the picture without sound (its dialog says so): no permission for the meters,
+        // which still ask
         let mut m = ready();
         m.update(Msg::PreviewClicked);
         m.update(Msg::PreviewStarted { recording: false });
-        assert_eq!(m.levels_allowed(), (true, true));
+        assert_eq!(m.preview, PreviewPhase::On);
+        assert_eq!(m.levels_allowed(), (false, false), "a preview is no permission for the sounds");
+        assert_eq!(m.update(Msg::LevelsWanted { mic: true, sound: true }), vec![Effect::AskLevels { mic: true, sound: true, ask: false }]);
     }
 
     /// Every kind of request the window makes, whatever the recording's phase (critic r1: the preview's own request came

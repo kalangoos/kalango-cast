@@ -212,8 +212,8 @@ pub(crate) fn db_text(db: f64) -> String {
 }
 
 /// What lets the meters read the sounds: the window's word (the model's [`crate::model::Model::levels_allowed`]: a
-/// grant, the person's yes to "Show levels", or a recording or preview they allowed), and where the meters' asks go (the
-/// window's messages). A meter never opens a sound it does not allow.
+/// grant, the person's yes to "Show levels", or a recording they allowed; never a preview, which has no sound), and where
+/// the meters' asks go (the window's messages). A meter never opens a sound it does not allow.
 #[derive(Default)]
 struct Gate {
     /// The sounds the meters may read now: the microphone, the computer's.
