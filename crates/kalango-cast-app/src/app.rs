@@ -683,8 +683,31 @@ impl App {
         let (acts, run) = (Rc::downgrade(self), Rc::downgrade(self));
         crate::ask::set_hooks(crate::ask::Hooks {
             acts: Box::new(move || acts.upgrade().map(|app| app.can_ask()).unwrap_or_default()),
+            why_not: {
+                let me = Rc::downgrade(self);
+                Box::new(move |act| me.upgrade().and_then(|app| app.why_not(act)))
+            },
             run: Box::new(move |act| run.upgrade().ok_or_else(|| tr("The Studio is not there.").to_string())?.do_asked(act)),
         });
+    }
+
+    /// Why an act of the search box is not there now (None: nothing to say of it).
+    fn why_not(&self, act: &crate::ask::Act) -> Option<String> {
+        use crate::ask::Act;
+        let m = self.model.borrow();
+        let paused = self.w.pause_btn.has_css_class("paused");
+        let said = match act {
+            Act::Mark | Act::Clip | Act::Pause | Act::Resume if !m.is_recording() => {
+                tr("Nothing is being recorded now: this is done during a recording.")
+            }
+            Act::Clip if m.stats.width > 0 && !m.has_replay() => {
+                tr("This recording has no replay buffer: turn it on in Performance before recording.")
+            }
+            Act::Resume if !paused => tr("The recording is not paused."),
+            Act::Pause if paused => tr("The recording is already paused."),
+            _ => return None,
+        };
+        Some(said.to_string())
     }
 
     /// What can be asked now in the search box.

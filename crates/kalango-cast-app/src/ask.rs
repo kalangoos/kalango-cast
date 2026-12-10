@@ -127,6 +127,8 @@ pub type RunAct = dyn Fn(&Act) -> Result<String, String>;
 pub struct Hooks {
     /// What can be done now.
     pub acts: Box<dyn Fn() -> Vec<Act>>,
+    /// Why an act that is not among [`Hooks::acts`] cannot be done now (None: nothing to say of it).
+    pub why_not: Box<dyn Fn(&Act) -> Option<String>>,
     /// Does it, if it still is what it was; what to say of it, or why not.
     pub run: Box<RunAct>,
 }
@@ -350,6 +352,16 @@ fn understood_at_all(text: &str, acts: &[Act]) -> bool {
     acts.iter().any(|a| plausible(&w, a))
 }
 
+/// The acts a request may name whatever the moment: they come and go with a recording, its pause and its replay buffer.
+const MOMENTARY: [Act; 4] = [Act::Mark, Act::Clip, Act::Pause, Act::Resume];
+
+/// One of [`MOMENTARY`] the words name that is not there now (B08: "salvar replay" with no buffer, or "marca isso" with
+/// nothing recording, was "not understood"): its reason is said instead.
+fn named_but_absent(text: &str, acts: &[Act]) -> Option<Act> {
+    let w = words(text);
+    MOMENTARY.into_iter().filter(|a| !acts.contains(a)).find(|a| plausible(&w, a))
+}
+
 /// What is said of something not understood: nothing is offered.
 fn not_understood() -> &'static str {
     tr("Not understood: nothing is done. Try other words, such as “mark this moment” or a scene's name.")
@@ -564,7 +576,11 @@ impl Asking {
         match understand(&text, &acts) {
             Found::Never => self.say(never()),
             Found::Not => self.say(tr("Nothing is done.")),
-            Found::Acts(found) if found.is_empty() && !understood_at_all(&text, &acts) => self.say(not_understood()),
+            Found::Acts(found) if found.is_empty() && !understood_at_all(&text, &acts) => {
+                // named, but not there now: why (never a "not understood" for words that were)
+                let why = named_but_absent(&text, &acts).and_then(|a| hooks().and_then(|h| (h.why_not)(&a)));
+                self.say(why.as_deref().unwrap_or(not_understood()));
+            }
             Found::Acts(found) if found.is_empty() => self.say(tr("Press Enter to ask the local model what this means.")),
             Found::Acts(found) => {
                 // what the Director may not do now is not offered (T54: it was, and refused only once pressed): said,
@@ -784,6 +800,20 @@ mod tests {
     }
 
     /// What there is while recording three scenes.
+    /// Words of an act that is not there now are not "not understood": the act is named, for its reason to be said.
+    #[test]
+    fn an_act_named_but_not_there_now_is_known() {
+        let mut no_clip = recording();
+        no_clip.retain(|a| *a != Act::Clip);
+        assert_eq!(named_but_absent("salvar replay", &no_clip), Some(Act::Clip));
+        assert_eq!(named_but_absent("salva os últimos 2 minutos", &no_clip), Some(Act::Clip));
+        assert_eq!(named_but_absent("salvar replay", &recording()), None, "there: offered as usual");
+        assert_eq!(named_but_absent("marca isso", &[Act::Folder]), Some(Act::Mark));
+        assert_eq!(named_but_absent("pausa", &[Act::Folder]), Some(Act::Pause));
+        assert_eq!(named_but_absent("asdf qwer", &[Act::Folder]), None);
+        assert!(!understood_at_all("salvar replay", &no_clip), "what made it «not understood» before");
+    }
+
     fn recording() -> Vec<Act> {
         let mut v: Vec<Act> = Section::RAIL.into_iter().chain([Section::Settings]).map(Act::Page).collect();
         v.extend([scene(0, "Só tela"), scene(1, "Câmera + tela"), scene(2, "Intervalo")]);
