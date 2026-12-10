@@ -9,7 +9,7 @@
 //! no record of scene switches (no file beside the recording says when a scene changed), so a recording is one clip.
 //!
 //! The generators are pure (a [`Project`] in, text out); [`gather`] reads the files (off the GTK thread). The `.otio` is
-//! [`crate::otio_export`]'s: each sound in a file of its own, only the mix playing ([`Kind::export`]).
+//! [`crate::otio_export`]'s: each sound in a file of its own, only the mix playing ([`Kind::export_made`]).
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -97,13 +97,16 @@ impl Kind {
     }
 
     /// Its file's text for the recording at `path` (the files read off the GTK thread): the OTIO's from its own files
-    /// ([`crate::otio_export`]), the others' from [`gather`].
-    pub fn export(self, path: &Path) -> Result<String, String> {
+    /// ([`crate::otio_export`]), the others' from [`gather`]; and the files it made beside the recording (the OTIO's
+    /// sound tracks): they go when the [`crate::otio_export::Made`] is dropped (the person cancelled, the file could not
+    /// be written), unless kept.
+    pub fn export_made(self, path: &Path) -> Result<(String, crate::otio_export::Made), String> {
+        let none = crate::otio_export::Made::default;
         match self {
-            Kind::Resolve => gather(path).map(|p| fcpxml(&p, false)),
-            Kind::FinalCut => gather(path).map(|p| fcpxml(&p, true)),
-            Kind::Premiere => gather(path).map(|p| xmeml(&p)),
-            Kind::Otio => crate::otio_export::gather(path).map(|t| crate::otio_export::otio(&t)),
+            Kind::Resolve => gather(path).map(|p| (fcpxml(&p, false), none())),
+            Kind::FinalCut => gather(path).map(|p| (fcpxml(&p, true), none())),
+            Kind::Premiere => gather(path).map(|p| (xmeml(&p), none())),
+            Kind::Otio => crate::otio_export::gather_made(path).map(|(t, made)| (crate::otio_export::otio(&t), made)),
         }
     }
 }
@@ -770,12 +773,16 @@ pub fn run_auto(auto: &Auto, recording: &Path) -> Option<AutoDone> {
     let file = recording.file_name().map(|n| cast_core::text::escape_unsafe(&n.to_string_lossy())).unwrap_or_default();
     let mut written: Vec<(Kind, PathBuf)> = Vec::new();
     for k in &auto.kinds {
-        let text = match k.export(recording) {
+        // (what it made beside the recording goes if its project file cannot be written)
+        let (text, made) = match k.export_made(recording) {
             Ok(t) => t,
             Err(why) => return Some(AutoDone { said: why, open: None }),
         };
         match write_beside(recording, *k, &text) {
-            Ok(p) => written.push((*k, p)),
+            Ok(p) => {
+                made.keep();
+                written.push((*k, p));
+            }
             Err(e) => {
                 let said = trf("Could not write the project file next to {file}: {why}", &[("file", file), ("why", e.to_string())]);
                 return Some(AutoDone { said, open: None });

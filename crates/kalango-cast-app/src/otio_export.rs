@@ -75,7 +75,7 @@ pub fn track_file(path: &Path, k: usize, name: &str) -> PathBuf {
 /// that copy already (a file of ours, not a link, with that one sound, as many packets, to the same end), else copied
 /// anew, written whole beside it and renamed over it. It has the recording's time (a list of recordings, newest first,
 /// shows it with its recording, not above it).
-fn copied(path: &Path, info: &cast_mux::inspect::Inspection, k: usize, to: &Path, fps: u32) -> Result<Media, String> {
+fn copied(path: &Path, info: &cast_mux::inspect::Inspection, k: usize, to: &Path, fps: u32, made: &mut Made) -> Result<Media, String> {
     let Some(t) = info.audio().nth(k) else { return Err(trf("{file} has no such sound track.", &[("file", shown(path))])) };
     let same = |i: &cast_mux::inspect::Inspection| {
         let mut sounds = i.audio();
@@ -98,6 +98,7 @@ fn copied(path: &Path, info: &cast_mux::inspect::Inspection, k: usize, to: &Path
         let _ = std::fs::remove_file(&tmp);
         return Err(failed(e.to_string()));
     }
+    made.0.push(to.to_path_buf());
     if let Ok(when) = std::fs::metadata(path).and_then(|m| m.modified()) {
         let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(to).and_then(|f| f.set_modified(when));
     }
@@ -117,13 +118,55 @@ fn is_sound_of(name: &str) -> bool {
     [prefix(tr("Sound of {app}")), prefix("Sound of {app}")].iter().any(|p| !p.is_empty() && name.starts_with(p.as_str()))
 }
 
+/// [`gather_made`], keeping what it made (the tests' reading of a project).
+#[cfg(test)]
+pub fn gather(path: &Path) -> Result<Timeline, String> {
+    gather_made(path).map(|(t, made)| {
+        made.keep();
+        t
+    })
+}
+
+/// The files a project's [`gather_made`] made beside its recording (the sound tracks it copied this time; never one that was
+/// there already): removed when this is dropped, unless [`Made::keep`] — the person cancelled, or the project file could
+/// not be written, and nothing they did not ask for stays.
+#[derive(Debug, Default)]
+pub struct Made(Vec<PathBuf>);
+
+impl Made {
+    /// They stay (the project that points at them was written).
+    pub fn keep(mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    pub fn files(&self) -> &[PathBuf] {
+        &self.0
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        for f in self.0.drain(..) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
 /// Reads a recording (and the files beside it) as a project: its picture, markers and sound, each sound track in a file
 /// of its own ([`Track`]): the mix copied from it ([`track_file`]), each source from its ISO file (`<name> · ISO
 /// <sound>.mp4`, the recorder's names) when there is one for each, else copied from it too; and each source of the scene
 /// recorded alone ([`pictures_beside`]). A file of one sound (an ISO file) is that sound; a source's picture alone (a
 /// video ISO file) is its recording's project. A format's file (`<name> · 9x16.mp4`) or an ISO file without markers of
 /// its own takes its recording's.
-pub fn gather(path: &Path) -> Result<Timeline, String> {
+/// Also the files it made ([`Made`]; removed if it fails halfway, as when the [`Made`] is dropped).
+pub fn gather_made(path: &Path) -> Result<(Timeline, Made), String> {
+    let mut made = Made::default();
+    let t = gather_into(path, &mut made)?;
+    Ok((t, made))
+}
+
+fn gather_into(path: &Path, made: &mut Made) -> Result<Timeline, String> {
     let read =
         |p: &Path| cast_mux::inspect::inspect_file(p).map_err(|e| trf("Could not read {file}: {why}", &[("file", shown(p)), ("why", e.to_string())]));
     let info = read(path)?;
@@ -133,7 +176,7 @@ pub fn gather(path: &Path) -> Result<Timeline, String> {
     // a source's picture alone: the recording it is part of (with it, and every other source, beside its picture)
     if info.video().is_some() && info.audio().next().is_none() && path.file_stem().is_some_and(|s| s.to_string_lossy().contains(" · ISO ")) {
         if let Some(owner) = main_recording(path) {
-            return gather(&owner);
+            return gather_into(&owner, made);
         }
     }
     let fps = info.video().filter(|v| v.samples > 0).map_or(FALLBACK_RATE, |v| nominal_fps(v.usual_frame_ms(), v.samples, v.duration_s()));
@@ -178,7 +221,7 @@ pub fn gather(path: &Path) -> Result<Timeline, String> {
         } else if let Some(m) = k.checked_sub(usize::from(main.mix)).and_then(|j| iso.get(j)) {
             m.clone()
         } else {
-            copied(path, &info, k, &track_file(path, k, &s.name), fps)?
+            copied(path, &info, k, &track_file(path, k, &s.name), fps, made)?
         };
         sounds.push(Track { name: s.name.clone(), media, on });
     }
@@ -672,6 +715,39 @@ mod tests {
         record(&alone, Some(30), &["Microfone", program.as_str()], 3);
         every_track_enabled(&alone);
         assert!(gather(&alone).unwrap().sounds.iter().all(|s| s.on));
+    }
+
+    /// F16: the sound tracks copied for a project go when it is not written (the person cancelled the dialog, or the
+    /// file could not be saved): only those made this time; ones there already (a project saved before) stay.
+    #[test]
+    fn what_a_project_made_goes_unless_it_is_written() {
+        let d = folder("otio-made");
+        let sounds = ["Mistura", "Área de trabalho", "Microfone"];
+        let main = d.join("Gravação feita.mp4");
+        record(&main, Some(30), &sounds, 3);
+        let tracks: Vec<PathBuf> = (0..3).map(|k| track_file(&main, k, sounds[k])).collect();
+        // cancelled: what was made goes
+        let (_, made) = gather_made(&main).unwrap();
+        assert_eq!(made.files(), tracks.as_slice());
+        assert!(tracks.iter().all(|t| t.exists()));
+        drop(made);
+        assert!(tracks.iter().all(|t| !t.exists()), "nothing the person did not ask for stays");
+        // written: they stay; asked again, nothing is made (they are there), and a cancel then removes none of them
+        let (_, made) = gather_made(&main).unwrap();
+        made.keep();
+        assert!(tracks.iter().all(|t| t.exists()));
+        let (_, again) = gather_made(&main).unwrap();
+        assert!(again.files().is_empty());
+        drop(again);
+        assert!(tracks.iter().all(|t| t.exists()), "a project saved before keeps its tracks");
+        // the project file through Kind::export_made: the same
+        tracks.iter().for_each(|t| std::fs::remove_file(t).unwrap());
+        let (_, made) = crate::project_export::Kind::Otio.export_made(&main).unwrap();
+        assert_eq!(made.files().len(), 3);
+        drop(made);
+        assert!(tracks.iter().all(|t| !t.exists()));
+        let (_, none) = crate::project_export::Kind::Resolve.export_made(&main).unwrap();
+        assert!(none.files().is_empty(), "the other editors' files copy nothing");
     }
 
     /// What is not a recording of ours, or holds nothing, is said, never exported as an empty project.
