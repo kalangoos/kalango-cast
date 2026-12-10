@@ -1041,27 +1041,62 @@ portão já ouviu (o pedaço a 16 kHz e as probabilidades do Silero), sem modelo
 (cepstros c2 a c12 de 26 filtros mel, cada um dividido pelo quanto varia na fala; c0 é o volume, que o portão muda, e c1 a
 inclinação, que segue mais o som que a voz) e a altura (autocorrelação, de 70 a 400 Hz). A fala é cortada nas pausas de
 mais de 160 ms; cada trecho — timbre médio e altura mediana, distância = timbre mais 2 por oitava — é a voz mais próxima
-até 1,4, ou uma voz nova se está longe de todas e tem 1,28 s ou mais (no máximo 4); trechos de menos de 0,32 s ficam com a
-voz de antes; vozes a menos de 1,0 uma da outra são uma. Só as vozes com 5 s de fala viram "Pessoa 1, 2…" (na ordem em
-que ficaram certas), na transcrição da página e no "Quem está falando" do Diretor (os turnos dos últimos 2 minutos);
-tudo diz que é uma estimativa.
+até 1,1, ou uma voz nova se está longe de todas e tem 1,28 s ou mais (no máximo 4 ao mesmo tempo); trechos de menos de
+0,32 s ficam com a voz de antes; vozes a menos de 1,0 uma da outra são uma. O centro de cada voz pesa os seus últimos
+12,8 s de fala (umas frases: uma frase sozinha não o leva longe).
 
-Medido em 2026-12-06 com o Silero de verdade (teste à mão `speakers_on_a_corpus`), em diálogos feitos com vozes do Kokoro
-alternando (62 a 75 s cada, turnos de uma frase com pausas de 0,15 a 0,8 s, 15% respostas curtas; os parâmetros só
-ajustados nos de ajuste): a parte dos passos de fala com a voz certa (a melhor troca de nomes), em pt, en e es.
+Uma voz nova é só um palpite: as frases de uma mesma voz diferem quase tanto quanto duas vozes do mesmo tipo (o que se
+diz muda o timbre). A primeira voz vira "Pessoa 1" com 5 s de fala; uma voz depois dela só vira pessoa com 6,5 s, e só
+se ainda está a 1,1 ou mais de toda pessoa — senão era essa pessoa, e a fala dela vai para ela (e o lugar fica livre
+para outra voz). As pessoas aparecem na ordem em que ficaram certas, na transcrição da página e no "Quem está falando"
+do Diretor (os turnos dos últimos 2 minutos); tudo diz que é uma estimativa.
 
-| Conjunto | Homem e mulher | Vozes do mesmo tipo | Três vozes | Todos | Número de vozes certo |
+**Por que mudou (2026-12-10).** Na varredura, o mesmo clipe de uma voz tocado duas vezes mostrou "Pessoa 1" e
+"Pessoa 2". O centro de uma voz pesava só 1,3 s de fala (a última frase): na primeira vez, cada frase longe da anterior
+(1,2 a 1,6) virava uma voz nova com menos de 5 s; na segunda, cada frase voltava à "sua" voz (a 0,3–0,5), que passava
+de 5 s. Com frases variadas, sem repetir, os dois centros também iam atrás do que era dito e dividiam a mesma voz.
+
+Medido em 2026-12-10 com o Silero de verdade (teste à mão `speakers_on_a_corpus`) num corpus refeito (o de 2026-12-06 não
+existe mais), antes (o código de 2026-12-06) e agora. Diálogos de vozes do Kokoro alternando em pt, en e es (63 a 78 s
+cada, turnos de uma frase com pausas de 0,15 a 0,8 s, 15% respostas curtas; vozes de outra língua falando pt e es para
+ter mais de três): 18 de ajuste e 18 separados (os parâmetros só ajustados nos de ajuste), e 9 dos separados de novo
+numa sala com eco e ruído (uns 25 dB abaixo da fala). A parte dos passos de fala com a voz certa (a melhor troca de nomes),
+e as pessoas que a página mostraria (toda voz que um dia virou pessoa: mostrada, uma pessoa não some).
+
+| Conjunto | Homem e mulher | Vozes do mesmo tipo | Três vozes | Todos | Pessoas certas |
 |---|---|---|---|---|---|
-| Ajuste (9) | 88,5% | 88,9% | 82,6% | 86,7% | 8 de 9 |
-| Separado (18) | 90,3% | 81,0% | 85,4% | **85,5%** | 15 de 18 |
-| Sala com eco e ruído (9 dos separados) | 91,3% | 77,2% | 89,5% | 85,9% | 8 de 9 |
+| Ajuste (18), antes | 78,7% | 82,3% | 85,5% | 82,3% | 13 de 18 (4 a mais, 1 a menos) |
+| Ajuste (18), agora | 90,0% | 91,2% | 94,9% | 92,1% | 18 de 18 |
+| Separado (18), antes | 92,1% | 71,9% | 88,3% | 84,3% | 11 de 18 (3 a mais, 4 a menos) |
+| Separado (18), agora | 93,7% | 91,3% | 91,8% | **92,3%** | 17 de 18 (1 a mais) |
+| Sala com eco e ruído (9 dos separados), antes | 92,3% | 75,7% | 89,3% | 85,8% | 7 de 9 (1 a mais, 1 a menos) |
+| Sala com eco e ruído (9 dos separados), agora | 94,2% | 93,6% | 93,1% | 93,6% | 9 de 9 |
 
-(Todos como uma voz só: 54 a 56% com duas vozes, 40% com três.) Custa 6 ms por pedaço no perfil `dev` com a máquina
-ocupada (2,6 ms com `rustc -O`). O que falha:
+Uma voz só, que tem de dar uma pessoa: 12 gravações de ~60 s com frases variadas (6 de ajuste) e 88 de um trecho tocado
+duas vezes, com 2 s de silêncio entre e sem, começando em 4 pontos diferentes dos pedaços de 4 s (24 de ajuste, feitas
+com o Kokoro; 64 separadas, 48 delas com os 6 clipes da varredura).
+
+| Uma voz só | Duas pessoas, antes | Duas pessoas, agora |
+|---|---|---|
+| ~60 s de frases variadas (12) | 2 | 0 |
+| O mesmo trecho duas vezes, de ajuste (24) | 2 | 0 |
+| O mesmo trecho duas vezes, separados (64) | 5 | 1 |
+
+(Os passos de fala com a voz da pessoa: 93,9% e 99,1% antes, 95,2% e 97,7% agora; nos trechos curtos, de menos de 5 s
+de fala, ninguém aparece, antes e agora.) Todos como uma voz só: 50 a 67% com duas vozes, 40% com três. Custa o mesmo:
+mediana de 2,9 ms por pedaço no perfil `release` com a máquina ocupada, antes e agora. Os testes
+`one_voice_saying_the_same_twice_or_other_things_is_one_person` (vozes sintéticas, sem arquivos: um trecho tocado duas
+vezes e um minuto de frases diferentes) falha no código de antes e passa no de agora; `two_talkers_taking_turns_are_two_people`
+guarda o outro lado. O que falha:
 
 - **Troca sem pausa** nunca é cortada (o trecho fica com uma das vozes); neste conjunto toda troca tem pausa, a conversa
   de verdade não.
-- **Vozes parecidas** podem virar uma (`held-same2-es-1`: uma voz só, 51,6%) ou três (`held-mixed2-es-2`, 63,7%); as
-  espanholas do Kokoro são parecidas em altura. Os piores: 51,6%, 62,0%, 63,7%.
+- **Vozes parecidas** ainda podem virar uma ou três: os piores agora são `held-same2-en-2` (73,4%), `held-three-en-2`
+  (77,3%, a terceira voz entrou na segunda) e `held-mixed2-pt-2` (84,8%, uma voz inglesa falando português virou duas
+  pessoas); antes, 53,0%, 56,8% e 56,9%.
+- **A segunda pessoa aparece mais tarde**: com 6,5 s de fala, não 5 s.
+- **Um clipe de frases muito diferentes entre si** ainda pode virar duas pessoas: o `topic_pt` da varredura, tocado duas
+  vezes sem pausa num dos 4 pontos de corte (antes, 2 dos 8 desse clipe). A voz que sobra fica tão longe da primeira
+  quanto duas vozes reais parecidas; nenhum limiar separa as duas coisas.
 - **Uma resposta curta antes de a segunda voz ser conhecida** vai para a primeira.
 - **Só vozes sintéticas**: gente de verdade, com sobreposição, deve ficar abaixo disto.

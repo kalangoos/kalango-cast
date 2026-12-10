@@ -8,7 +8,12 @@
 //! [`NEW_VOICE`]; a new voice when it is farther from every one and long enough to say so ([`NEW_SEGMENT`]); the voice
 //! before when it is too short to judge ([`MIN_SEGMENT`]). Voices that come within [`SAME_VOICE`] of each other are one
 //! (the later one's steps go to the earlier). Labels are given as the live goes (no look past the piece being heard), so
-//! the first voice heard is 0; a voice with less than [`ESTABLISHED_MS`] of speech may still be a stray segment.
+//! the first voice heard is 0.
+//!
+//! One voice's sentences differ about as much as two voices of the same kind do (what is said moves the timbre), so a new
+//! voice is only a guess until it has said more: the first voice is a person at [`ESTABLISHED_MS`] of speech; a later
+//! one at [`SURE_MS`], and only when it is still [`SURE_VOICE`] or more from every person (else it was that person, and
+//! its steps go to them). Played again, a clip would otherwise give each of its sentences the speech to be a person.
 //!
 //! Measured on dialogues of Kokoro voices (docs/MODELO-VAD.md, "Quem está falando"). Known limits: a change of speaker
 //! without a pause is not cut (the segment goes to one of them); short replies before a second voice is known go to the
@@ -23,19 +28,25 @@ const SPEECH: f32 = 0.5;
 /// A pause of more than this many steps (160 ms) between two speech steps starts a new segment.
 const PAUSE: usize = 5;
 /// The farthest (timbre distance plus [`PITCH_WEIGHT`] per octave) a segment may be from a voice and still be it.
-const NEW_VOICE: f32 = 1.4;
+const NEW_VOICE: f32 = 1.1;
 const PITCH_WEIGHT: f32 = 2.0;
 /// Two voices this near are one.
 const SAME_VOICE: f32 = 1.0;
+/// A voice after the first is a person only this far or more from every person, once it has [`SURE_MS`] of speech.
+const SURE_VOICE: f32 = 1.1;
 /// Speech steps a segment needs to be a new voice (1.28 s), and to be judged at all (0.32 s).
 const NEW_SEGMENT: usize = 40;
 const MIN_SEGMENT: usize = 10;
-/// A voice follows what it says (its centre moves), weighing its last this many steps.
-const MEMORY: u32 = 40;
+/// A voice follows what it says (its centre moves), weighing its last this many steps (12.8 s: a few sentences, so
+/// that one sentence does not take it far).
+const MEMORY: u32 = 400;
 /// Voices told apart at most.
 pub const MAX_SPEAKERS: usize = 4;
-/// A voice with this much speech is surely one (less may be a stray segment): what [`Speakers::count`] counts.
+/// The first voice with this much speech is surely one, a person (less may be a stray segment): what
+/// [`Speakers::count`] counts.
 pub const ESTABLISHED_MS: u32 = 5000;
+/// The speech a later voice needs to be judged a person or one already known.
+const SURE_MS: u32 = 6500;
 /// Pauses up to this many steps (1 s) inside one voice's speech are one turn.
 const GAP_BRIDGE: usize = 31;
 /// Mel filters (from [`FMIN`] to [`FMAX`] Hz), cepstral coefficients kept (c2 to c12), and the autocorrelation peak a
@@ -69,12 +80,14 @@ struct Step {
     pitch: f32,
 }
 
-/// What a voice (or a segment) sounds like, and how many speech steps it has (0: merged into another).
+/// What a voice (or a segment) sounds like, how many speech steps it has (0: merged into another), and whether it is
+/// surely a person (see the module's doc).
 #[derive(Clone, Copy, Debug)]
 struct Voice {
     ceps: [f32; CEPS],
     pitch: f32,
     steps: u32,
+    sure: bool,
 }
 
 impl Voice {
@@ -216,9 +229,10 @@ impl Speakers {
         (0..self.voices.len()).filter(|k| self.heard_ms(*k) >= ESTABLISHED_MS).count()
     }
 
-    /// How much speech voice `speaker` has had in the session (0 once it was found to be another voice).
+    /// How much speech voice `speaker` has had in the session once it is surely a person (0 before, and once it was
+    /// found to be another voice).
     pub fn heard_ms(&self, speaker: usize) -> u32 {
-        self.voices.get(speaker).map_or(0, |v| v.steps * STEP_MS)
+        self.voices.get(speaker).filter(|v| v.sure).map_or(0, |v| v.steps * STEP_MS)
     }
 
     /// The turns in a piece: `mono16k` at 16 kHz (brought up or not: loudness is not looked at), `probabilities` the
@@ -253,20 +267,12 @@ impl Speakers {
             prev = label.or(prev);
             a = b;
         }
-        // voices that came near each other are one: the later one's steps go to the earlier
+        // voices that came near each other are one: the later one's steps go to the earlier (to a person, if only the
+        // later is one)
         while let Some((i, j)) = self.near_pair() {
-            let (n1, n2) = (self.voices[i].steps.min(MEMORY) as f32, self.voices[j].steps.min(MEMORY) as f32);
-            let other = self.voices[j];
-            let v = &mut self.voices[i];
-            for (c, x) in v.ceps.iter_mut().zip(&other.ceps) {
-                *c = (*c * n1 + x * n2) / (n1 + n2);
-            }
-            v.steps += other.steps;
-            self.voices[j].steps = 0;
-            for l in self.labels.iter_mut().filter(|l| **l == Some(j)) {
-                *l = Some(i);
-            }
+            self.merge(i, j);
         }
+        self.settle();
         // steps before the first voice: the next label
         let mut next = None;
         for s in self.steps.iter().rev() {
@@ -312,7 +318,7 @@ impl Speakers {
         } else {
             f32::NAN
         };
-        Voice { ceps, pitch, steps: seg.len() as u32 }
+        Voice { ceps, pitch, steps: seg.len() as u32, sure: false }
     }
 
     /// Which voice a segment is (see the module's doc); None before any voice is known.
@@ -320,17 +326,11 @@ impl Speakers {
         let len = seg.steps as usize;
         let nearest =
             self.voices.iter().enumerate().filter(|(_, v)| v.steps > 0).map(|(k, v)| (k, v.distance(seg))).min_by(|a, b| a.1.total_cmp(&b.1));
-        let room = self.voices.len() < MAX_SPEAKERS;
+        let room = self.voices.len() < MAX_SPEAKERS || self.voices.iter().any(|v| v.steps == 0 && !v.sure);
         match nearest {
-            None if len >= NEW_SEGMENT => {
-                self.voices.push(*seg);
-                Some(self.voices.len() - 1)
-            }
+            None if len >= NEW_SEGMENT => self.add(seg),
             None => None,
-            Some((_, d)) if d >= NEW_VOICE && len >= NEW_SEGMENT && room => {
-                self.voices.push(*seg);
-                Some(self.voices.len() - 1)
-            }
+            Some((_, d)) if d >= NEW_VOICE && len >= NEW_SEGMENT && room => self.add(seg),
             Some(_) if len < MIN_SEGMENT && prev.is_some() => prev,
             Some((k, _)) => {
                 if len >= MIN_SEGMENT {
@@ -341,17 +341,66 @@ impl Speakers {
         }
     }
 
-    /// Two voices (the earlier first) within [`SAME_VOICE`] of each other.
+    /// A new voice: in a place never used, or in that of a voice found to be another before it was a person (its number
+    /// never shown); None when there is no such place.
+    fn add(&mut self, seg: &Voice) -> Option<usize> {
+        if self.voices.len() < MAX_SPEAKERS {
+            self.voices.push(*seg);
+            return Some(self.voices.len() - 1);
+        }
+        let k = self.voices.iter().position(|v| v.steps == 0 && !v.sure)?;
+        self.voices[k] = *seg;
+        Some(k)
+    }
+
+    /// Two voices within [`SAME_VOICE`] of each other: the one that stays (the earlier, or the person) first.
     fn near_pair(&self) -> Option<(usize, usize)> {
         let live = |k: &usize| self.voices[*k].steps > 0;
         for i in (0..self.voices.len()).filter(live) {
             for j in (i + 1..self.voices.len()).filter(live) {
                 if self.voices[j].distance(&self.voices[i]) < SAME_VOICE {
-                    return Some((i, j));
+                    return Some(if self.voices[j].sure && !self.voices[i].sure { (j, i) } else { (i, j) });
                 }
             }
         }
         None
+    }
+
+    /// Voice `j` is voice `i`: its steps (and this piece's labels) go to `i`.
+    fn merge(&mut self, i: usize, j: usize) {
+        let (n1, n2) = (self.voices[i].steps.min(MEMORY) as f32, self.voices[j].steps.min(MEMORY) as f32);
+        let other = self.voices[j];
+        let v = &mut self.voices[i];
+        for (c, x) in v.ceps.iter_mut().zip(&other.ceps) {
+            *c = (*c * n1 + x * n2) / (n1 + n2);
+        }
+        v.steps += other.steps;
+        v.sure |= other.sure;
+        self.voices[j].steps = 0;
+        for l in self.labels.iter_mut().filter(|l| **l == Some(j)) {
+            *l = Some(i);
+        }
+    }
+
+    /// Voices with enough speech become persons (see the module's doc): the first at [`ESTABLISHED_MS`]; a later one at
+    /// [`SURE_MS`] when [`SURE_VOICE`] or more from every person, else it is the nearest.
+    fn settle(&mut self) {
+        for j in 0..self.voices.len() {
+            let v = self.voices[j];
+            if v.steps == 0 || v.sure {
+                continue;
+            }
+            let person = (0..self.voices.len())
+                .filter(|k| self.voices[*k].sure && self.voices[*k].steps > 0)
+                .map(|k| (k, self.voices[k].distance(&v)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            match person {
+                None if v.steps * STEP_MS >= ESTABLISHED_MS => self.voices[j].sure = true,
+                Some((k, d)) if v.steps * STEP_MS >= SURE_MS && d < SURE_VOICE => self.merge(k, j),
+                Some(_) if v.steps * STEP_MS >= SURE_MS => self.voices[j].sure = true,
+                _ => {}
+            }
+        }
     }
 
     /// The timbre and pitch of one step.
@@ -500,6 +549,83 @@ mod tests {
         assert_eq!(s.count(), 2);
     }
 
+    /// A talker saying one phrase: syllables of [`voice`] (4 a second) with formants `scale` times a man's, each
+    /// syllable's moved up to 10% by what it says (and its pitch up to 5%), as `phrase` and the syllable pick; `seconds`
+    /// long. A sentence's mean timbre then differs from another's about as much as one voice's do in speech.
+    fn talker(f0: f32, scale: f32, phrase: u32, seconds: f32) -> Vec<f32> {
+        let mut out = Vec::new();
+        for syllable in 0..(seconds * 4.0) as u32 {
+            let seed = phrase.wrapping_mul(7919).wrapping_add(syllable).wrapping_add(1).wrapping_mul(2_654_435_761);
+            let u = |k: u32| (seed.wrapping_add(k.wrapping_mul(40_503)).wrapping_mul(2_246_822_519).rotate_right(13) % 2001) as f32 / 1000.0 - 1.0;
+            let formants: Vec<(f32, f32)> =
+                [(650.0, 90.0), (1100.0, 110.0), (2500.0, 160.0)].iter().zip(1..).map(|((c, bw), k)| (c * scale * (1.0 + 0.1 * u(k)), *bw)).collect();
+            out.extend(voice(f0 * (1.0 + 0.05 * u(9)), &formants, 0.25, syllable));
+        }
+        out
+    }
+
+    /// Phrases `phrases` of one talker (1.5 to 3 s each, 0.4 s apart).
+    fn talk(f0: f32, scale: f32, phrases: std::ops::Range<u32>) -> Vec<f32> {
+        let mut out = Vec::new();
+        for p in phrases {
+            out.extend(talker(f0, scale, p, 1.5 + (p * 7 % 4) as f32 * 0.5));
+            out.extend(std::iter::repeat_n(0.0, 6400));
+        }
+        out
+    }
+
+    /// `stream` heard in 4 s pieces: the turns of each, and the voices the page would show (each once it is a person,
+    /// as `captions::heard_voices`).
+    fn hear_all(stream: &[f32]) -> (Vec<Turn>, Vec<usize>) {
+        let mut s = Speakers::new();
+        let (mut all, mut people) = (Vec::new(), Vec::new());
+        for piece in stream.chunks(64_000) {
+            let mut x = piece.to_vec();
+            x.resize(64_000, 0.0);
+            all.extend(s.hear(&x, &probabilities(&x)));
+            for k in (0..MAX_SPEAKERS).filter(|k| s.heard_ms(*k) >= ESTABLISHED_MS) {
+                if !people.contains(&k) {
+                    people.push(k);
+                }
+            }
+        }
+        (all, people)
+    }
+
+    #[test]
+    fn one_voice_saying_the_same_twice_or_other_things_is_one_person() {
+        // a passage of 14 sentences, then the same passage again after a second (a clip played twice): each sentence
+        // that once was taken for another voice came back to it, and that voice became a second person
+        for (f0, scale) in [(115.0, 1.0), (210.0, 0.85)] {
+            let passage = talk(f0, scale, 200..214);
+            let mut stream = passage.clone();
+            stream.extend(std::iter::repeat_n(0.0, 16_000));
+            stream.extend_from_slice(&passage);
+            let (turns, people) = hear_all(&stream);
+            assert_eq!(people, [0], "{f0} Hz, twice: {turns:?}");
+        }
+        // other sentences, a minute of them: a second voice grew from one that was unlike the others
+        for first in [250, 350] {
+            let (turns, people) = hear_all(&talk(115.0, 1.0, first..first + 20));
+            assert_eq!(people, [0], "from {first}: {turns:?}");
+        }
+    }
+
+    #[test]
+    fn two_talkers_taking_turns_are_two_people() {
+        // as sure a voice is before it is a person, two talkers of the same kind (a little apart in pitch and timbre)
+        // still are two
+        for first in [0, 200] {
+            let mut stream = Vec::new();
+            for p in first..first + 16 {
+                let (f0, scale) = if p % 2 == 0 { (115.0, 1.0) } else { (140.0, 0.92) };
+                stream.extend(talk(f0, scale, p..p + 1));
+            }
+            let (turns, people) = hear_all(&stream);
+            assert_eq!(people.len(), 2, "from {first}: {turns:?}");
+        }
+    }
+
     #[test]
     fn silence_has_no_turns() {
         let mut s = Speakers::new();
@@ -542,9 +668,10 @@ mod tests {
     /// The turns over a corpus of dialogues (`$KALANGO_CAST_SPEAKERS_CORPUS`: `<name>.wav`, 48 kHz stereo float, and
     /// `<name>.json`, the true turns `[{voice, start_s, end_s}]`), heard as the captions hear them: 4 s pieces through the
     /// real speech detector (the captions' gate: Silero VAD). Over the steps the detector heard as speech inside a true
-    /// turn, the share with the right voice (the best one-to-one mapping of labels to voices), the voices found with 5 s of
-    /// speech or more, and the time per piece. `$KALANGO_CAST_SPEAKERS_ONLY` keeps the names that start with it.
-    /// `cargo test --release -p kalango-cast-app -- --ignored --nocapture speakers_on_a_corpus`
+    /// turn, the share with the right voice (the best one-to-one mapping of labels to voices), the persons at the end, the
+    /// people the page would have shown (every voice that once was a person), and the time per piece.
+    /// `$KALANGO_CAST_SPEAKERS_ONLY` keeps the names that start with it.
+    /// `cargo test --release -p kalango-cast-app --bin kalango-cast-app -- --ignored --nocapture speakers_on_a_corpus`
     #[test]
     #[ignore = "a measure on a corpus, not a check"]
     fn speakers_on_a_corpus() {
@@ -558,8 +685,9 @@ mod tests {
             .collect();
         names.sort();
         let mut gate = crate::captions::Gate::new().unwrap();
-        // per group: steps right, steps, dialogues with the voices counted right, dialogues
-        let mut sums = std::collections::BTreeMap::<String, (usize, usize, usize, usize)>::new();
+        // per group: steps right, steps, dialogues with the voices counted right (at the end; as people shown: too many,
+        // too few), dialogues
+        let mut sums = std::collections::BTreeMap::<String, (usize, usize, usize, [usize; 3], usize)>::new();
         let mut times: Vec<f64> = Vec::new();
         for name in &names {
             let b = std::fs::read(dir.join(format!("{name}.wav"))).unwrap();
@@ -578,6 +706,8 @@ mod tests {
             voices.sort();
             voices.dedup();
             let mut s = Speakers::new();
+            // the people the page would show: every voice that once had ESTABLISHED_MS (as captions::heard_voices)
+            let mut people: Vec<usize> = Vec::new();
             let (mut pred, mut speech): (Vec<i32>, Vec<bool>) = (Vec::new(), Vec::new());
             for piece in pcm.chunks(4 * 48_000 * 2) {
                 if piece.len() < 48_000 {
@@ -596,6 +726,11 @@ mod tests {
                 let t0 = std::time::Instant::now();
                 let turns = s.hear(mono, p);
                 times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                for k in (0..MAX_SPEAKERS).filter(|k| s.heard_ms(*k) >= ESTABLISHED_MS) {
+                    if !people.contains(&k) {
+                        people.push(k);
+                    }
+                }
                 for t in turns {
                     for k in (t.start_ms / STEP_MS) as usize..((t.end_ms / STEP_MS) as usize).min(steps) {
                         if speech[base + k] {
@@ -637,13 +772,22 @@ mod tests {
             }
             search(0, &labels, &mut assign, n, &conf, &mut best);
             let found5 = (0..MAX_SPEAKERS).filter(|k| s.heard_ms(*k) >= ESTABLISHED_MS).count();
-            eprintln!("{name}: {:.1}% of {total} steps, voices {} found {found5}", 100.0 * best as f64 / total.max(1) as f64, voices.len());
+            let shown = people.len();
+            eprintln!(
+                "{name}: {:.1}% of {total} steps, voices {} found {found5} shown {shown}",
+                100.0 * best as f64 / total.max(1) as f64,
+                voices.len()
+            );
             let group = name.rsplit_once('-').map_or(name.as_str(), |x| x.0).split('-').take(2).collect::<Vec<_>>().join("-");
             let e = sums.entry(group).or_default();
-            *e = (e.0 + best, e.1 + total, e.2 + usize::from(found5 == voices.len()), e.3 + 1);
+            let people = [usize::from(shown == voices.len()), usize::from(shown > voices.len()), usize::from(shown < voices.len())];
+            *e = (e.0 + best, e.1 + total, e.2 + usize::from(found5 == voices.len()), std::array::from_fn(|k| e.3[k] + people[k]), e.4 + 1);
         }
-        for (g, (right, total, counted, n)) in &sums {
-            eprintln!("{g}: {:.1}% right, voices counted right in {counted} of {n}", 100.0 * *right as f64 / (*total).max(1) as f64);
+        for (g, (right, total, counted, [shown, more, fewer], n)) in &sums {
+            eprintln!(
+                "{g}: {:.1}% right, voices counted right in {counted} of {n}, people shown right in {shown} of {n} ({more} too many, {fewer} too few)",
+                100.0 * *right as f64 / (*total).max(1) as f64
+            );
         }
         times.sort_by(f64::total_cmp);
         if !times.is_empty() {
