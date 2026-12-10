@@ -3846,6 +3846,29 @@ struct DialogParts {
 /// whole description in a box of its own that scrolls (its scroll bar always shown); for how long; and the buttons.
 /// `new`: it comes where another request was just taken away (withdrawn, replaced, expired): marked so, at the top.
 /// `kind`: which of the window's own asks it is (None: another program's, always a recording).
+/// The lines of what a request may capture, each (name, value, cut in the middle): who asks first (the person tells
+/// their own terminal from another program), then what is captured, the whole destination (folder and file), and anything
+/// more that is captured (the sounds in files of their own, the last seconds in memory) on lines of their own too. A line
+/// the service says nothing for is not one of this request (the preview's asks for no sound and writes no file: its
+/// "Microphone", "Desktop sound" and "File" were shown empty).
+fn fact_rows(f: &RequestFacts) -> Vec<(&'static str, &str, bool)> {
+    let mut rows = vec![
+        (tr("Program"), f.program.as_str(), true),
+        // the state first and what may be said of the device last (a virtual output): both stay in view
+        (tr("Microphone"), f.mic.as_str(), true),
+        (tr("Desktop sound"), f.desktop_audio.as_str(), true),
+        // the programs whose sound is taken, right under the other sounds
+        (tr("Programs' sound"), f.app_audio.as_str(), false),
+        (tr("Source"), f.source.as_str(), false),
+        (tr("File"), f.file.as_str(), true),
+        (tr("ISO sound files"), f.iso_audio.as_str(), false),
+        (tr("Replay buffer"), f.replay.as_str(), false),
+    ];
+    // (who asks and what is captured are always said, even when the service names nothing: never hidden)
+    rows.retain(|(key, value, _)| !value.trim().is_empty() || [tr("Program"), tr("Source")].contains(key));
+    rows
+}
+
 fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool, kind: Option<Asked>) -> DialogParts {
     use crate::ui::widgets::{icon, line_height, spacer};
     // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
@@ -3913,34 +3936,13 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool, 
     match facts {
         Some(f) => {
             let grid = gtk::Grid::builder().row_spacing(4).column_spacing(10).css_classes(["approve-facts"]).build();
-            // who asks first (the person tells their own terminal from another program), then what is captured
-            // the whole destination (folder and file), and anything more that is captured (the sounds in files of their
-            // own, the last seconds in memory) on lines of their own too
-            let mut rows = vec![
-                (tr("Program"), &f.program, true),
-                // the state first and what may be said of the device last (a virtual output): both stay in view
-                (tr("Microphone"), &f.mic, true),
-                (tr("Desktop sound"), &f.desktop_audio, true),
-                (tr("Source"), &f.source, false),
-                (tr("File"), &f.file, true),
-            ];
-            // the programs whose sound is taken, right under the other sounds
-            if !f.app_audio.is_empty() {
-                rows.insert(3, (tr("Programs' sound"), &f.app_audio, false));
-            }
-            if !f.iso_audio.is_empty() {
-                rows.push((tr("ISO sound files"), &f.iso_audio, false));
-            }
-            if !f.replay.is_empty() {
-                rows.push((tr("Replay buffer"), &f.replay, false));
-            }
-            for (row, (key, value, middle)) in rows.into_iter().enumerate() {
+            for (row, (key, value, middle)) in fact_rows(f).into_iter().enumerate() {
                 let k = gtk::Label::builder().label(key).xalign(0.0).css_classes(["t12", "semibold"]).build();
                 // a long program path or destination is cut in the middle: where it lives (the start) and its name (the
                 // end) stay; the whole is in the description below
                 let cut = if middle { gtk::pango::EllipsizeMode::Middle } else { gtk::pango::EllipsizeMode::End };
                 let v = gtk::Label::builder()
-                    .label(value.as_str())
+                    .label(value)
                     .use_markup(false)
                     .selectable(false)
                     .single_line_mode(true)
@@ -4562,6 +4564,31 @@ mod tests {
         assert_eq!(panel.shown(), (Vec::new(), true));
         panel.show(&rows, Some("not the handler"), |_| {});
         assert!(panel.shown().1, "why it is missing is said");
+    }
+
+    /// The question asks only about what the request captures: the preview's says no microphone, sound or file (they were
+    /// shown with nothing beside them); a recording's says each, with what is set.
+    #[test]
+    fn the_question_shows_only_what_the_request_captures() {
+        let keys = |f: &RequestFacts| fact_rows(f).into_iter().map(|(k, _, _)| k).collect::<Vec<_>>();
+        let preview = RequestFacts {
+            program: "pid 7 · /usr/bin/kalango-cast-app".into(),
+            source: "tela Virtual-1 (prévia)".into(),
+            window: true,
+            ..RequestFacts::default()
+        };
+        assert_eq!(keys(&preview), [tr("Program"), tr("Source")]);
+        assert!(fact_rows(&preview).iter().all(|(_, v, _)| !v.is_empty()));
+        let recording = RequestFacts {
+            mic: "desligado".into(),
+            desktop_audio: "ligado — Saída".into(),
+            app_audio: "Firefox".into(),
+            file: "/v/Cast 1.mp4".into(),
+            ..preview.clone()
+        };
+        assert_eq!(keys(&recording), [tr("Program"), tr("Microphone"), tr("Desktop sound"), tr("Programs' sound"), tr("Source"), tr("File")]);
+        // who asks and what is captured are said even when the service names nothing
+        assert_eq!(keys(&RequestFacts::default()), [tr("Program"), tr("Source")]);
     }
 
     /// The real consent dialog, laid out and drawn, with the longest request a program can make (the round-4 critic's:
