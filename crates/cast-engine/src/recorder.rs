@@ -4298,6 +4298,41 @@ mod tests {
         fn force_keyframe(&mut self) {}
     }
 
+    /// A source recorded alone that sends no picture at all: a black one goes in a second into the recording, once, a
+    /// keyframe, so the file has a picture and opens (F1: "0 frames", a file no player opened); its own pictures follow
+    /// it. One that sent pictures gets none (its last picture lasts); the status says both ([`View::stalled`]).
+    #[test]
+    fn a_source_with_no_picture_gets_a_black_one() {
+        const S: u64 = 1_000_000_000;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let info = EncoderInfo { kind: EncoderKind::Openh264, codec: VideoCodec::H264, device: String::new(), hardware: false, zero_copy: false };
+        let (mut st, _rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(|_| {}));
+        st.encoder = Some(Box::new(Looking(info.clone(), seen.clone())));
+        st.source = Some(Source::Monitor { connector: "Virtual-1".into() });
+        st.tick(S + 900_000_000);
+        assert!(lock(&seen).is_empty(), "its first picture may still come");
+        st.tick(S + 1_000_000_000);
+        st.tick(S + 1_050_000_000);
+        st.tick(S + 5_000_000_000);
+        assert_eq!(*lock(&seen), [(64, 0, None)], "one black picture, as big as the recording");
+        assert_eq!(st.counters.frames.load(Ordering::Relaxed), 1);
+        assert_eq!(st.counters.source_pictures.load(Ordering::Relaxed), 0, "not the source's");
+        // its own picture comes: it follows
+        let px = vec![200u8; 64 * 32 * 4];
+        let frame = VideoFrame::Shm(cast_core::ShmFrame { data: &px, width: 64, height: 32, stride: 256, fourcc: fourcc::XRGB8888 });
+        st.frame(&frame, S + 5_100_000_000);
+        assert_eq!(lock(&seen).last(), Some(&(64, 200, None)));
+        assert_eq!(st.counters.source_pictures.load(Ordering::Relaxed), 1);
+        assert_eq!(st.counters.source_seen_ns.load(Ordering::Relaxed), S + 5_100_000_000);
+        // a source that sent pictures and stopped: nothing more goes in (its last picture lasts)
+        let n = lock(&seen).len();
+        st.tick(S + 30_000_000_000);
+        assert_eq!(lock(&seen).len(), n);
+        // a cursor that moved over a still screen (an empty buffer): the source is there
+        st.skipped();
+        assert!(st.counters.source_seen_ns.load(Ordering::Relaxed) > S + 5_100_000_000);
+    }
+
     /// A screen recorded alone, covered: the cover goes in every frame's place (nothing of the screen, none of its crop),
     /// and at once on a screen that sends no frame; a camera is never covered; uncovered, the screen is back.
     #[test]
