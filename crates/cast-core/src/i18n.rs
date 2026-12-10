@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(words("Esta gravação não tem buffer de replay"), ["replay", "buffer"]);
         assert!(words("Um Stream Deck, {encoder}, --encoder nvenc, live.status… e a transmissão ao vivo").is_empty());
         let pt = catalog(Some("pt_BR"));
-        let bad: Vec<String> = pt.iter().filter_map(|(k, v)| (!words(v).is_empty()).then(|| format!("{:?} in {k:?} → {v:?}", words(v)))).collect();
+        let bad: Vec<String> = pt.iter().filter(|(_, v)| !words(v).is_empty()).map(|(k, v)| format!("{:?} in {k:?} → {v:?}", words(v))).collect();
         assert!(bad.is_empty(), "say it in Portuguese, by its one name:\n{}", bad.join("\n"));
     }
 

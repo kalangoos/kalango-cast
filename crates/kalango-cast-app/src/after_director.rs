@@ -115,13 +115,16 @@ fn run<S: Send + 'static, T: Send + 'static>(
     });
 }
 
+/// What is told of a recording renamed here (from, to).
+type OnRenamed = Box<dyn Fn(&Path, &Path)>;
+
 thread_local! {
     /// The summaries made while the app is open, by recording.
     static SUMMARIES: RefCell<HashMap<PathBuf, String>> = RefCell::new(HashMap::new());
     /// The recording whose summary was asked for from another page (the recovery's card).
     static WANTED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     /// Who is told when a recording gets another name here (the window: its "Saved" banner names it as it is now).
-    static ON_RENAMED: RefCell<Option<Box<dyn Fn(&Path, &Path)>>> = const { RefCell::new(None) };
+    static ON_RENAMED: RefCell<Option<OnRenamed>> = const { RefCell::new(None) };
 }
 
 /// `f(from, to)` each time a recording is renamed here (or its rename undone), on the GTK thread.
