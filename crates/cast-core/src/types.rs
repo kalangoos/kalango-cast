@@ -1,6 +1,7 @@
 //! Types shared by the capture, encode, mux and engine crates.
 
 use std::os::fd::RawFd;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,16 +16,64 @@ pub enum Source {
     /// A rectangle of a monitor (in the monitor's physical pixels); recorded as the monitor's stream, cropped on the
     /// GPU before encoding.
     Area { connector: String, x: u32, y: u32, width: u32, height: u32 },
+    /// A camera, or any video source PipeWire offers (a virtual camera), by its PipeWire `node.name`: found by that
+    /// name when its capture starts (gone: an error, never another camera). It always needs the person's approval.
+    Camera { node: String },
+    /// A still picture the app made (a background, a name tag): a [`crate::picture`] file at an absolute path, read
+    /// once when the scene starts (a changed picture is a new file). Only a scene's layer: it is the person's own
+    /// file, so it needs no approval of its own, and the approval of the scene names it.
+    Image { path: PathBuf },
+    /// A video or sound file of the person's (an absolute path), decoded while the scene runs, from its start again at
+    /// its end when `looped`; its sound goes on a track of its own. Only a scene's layer, like a picture: it needs no
+    /// approval of its own, the scene's names it.
+    Media {
+        path: PathBuf,
+        #[serde(default)]
+        looped: bool,
+    },
 }
 
 impl Source {
+    /// Whether showing it needs the person's approval: everything but a picture of their own (the screen, a window).
+    pub fn needs_consent(&self) -> bool {
+        !matches!(self, Source::Image { .. } | Source::Media { .. })
+    }
+
+    /// Whether it is the person's own file (a picture, a media file): shown only as a layer of a scene.
+    pub fn is_file(&self) -> bool {
+        matches!(self, Source::Image { .. } | Source::Media { .. })
+    }
+
     pub fn crop(&self) -> Option<Rect> {
         match self {
             Source::Area { x, y, width, height, .. } => Some(Rect { x: *x, y: *y, width: *width, height: *height }),
             _ => None,
         }
     }
+
+    /// Whether an area is one that can be shown as asked: at least [`MIN_AREA_SIDE`] pixels each way and with its far
+    /// corner a pixel position (no overflow). Whether it is on its monitor is known only with the monitor's size
+    /// ([`Rect::inside`]). Every other source passes. An area that does not pass is refused, never shown as the whole
+    /// monitor.
+    pub fn check_area(&self) -> Result<(), String> {
+        let Some(r) = self.crop() else { return Ok(()) };
+        if r.width < MIN_AREA_SIDE || r.height < MIN_AREA_SIDE {
+            return Err(crate::i18n::trf(
+                "An area of the screen is at least {n}×{n} pixels (this one is {w}×{h})",
+                &[("n", MIN_AREA_SIDE.to_string()), ("w", r.width.to_string()), ("h", r.height.to_string())],
+            ));
+        }
+        if r.x.checked_add(r.width).is_none_or(|e| e > MAX_AREA_EDGE) || r.y.checked_add(r.height).is_none_or(|e| e > MAX_AREA_EDGE) {
+            return Err(crate::i18n::tr("The area is not on the screen").into());
+        }
+        Ok(())
+    }
 }
+
+/// The smallest side of an area of the screen, pixels (a smaller one is refused: a pixel blown up shows nothing).
+pub const MIN_AREA_SIDE: u32 = 16;
+/// The farthest an area's edge may be, pixels (no screen is wider).
+pub const MAX_AREA_EDGE: u32 = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
@@ -43,6 +92,40 @@ impl Rect {
         let w = self.width.min(width - x) & !1;
         let h = self.height.min(height - y) & !1;
         (w > 0 && h > 0).then_some(Rect { x, y, width: w, height: h })
+    }
+
+    /// Whether the rectangle lies wholly on a `width` × `height` frame.
+    pub fn inside(&self, width: u32, height: u32) -> bool {
+        u64::from(self.x) + u64::from(self.width) <= u64::from(width) && u64::from(self.y) + u64::from(self.height) <= u64::from(height)
+    }
+}
+
+/// Where a layer goes on a canvas, in its pixels: its corner may be off the canvas on any side (left and top as right
+/// and bottom: the canvas cuts what sticks out). Its JSON is a [`Rect`]'s, so every place written before reads the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Place {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Place {
+    /// Its right edge (one past its last column).
+    pub fn right(&self) -> i64 {
+        i64::from(self.x) + i64::from(self.width)
+    }
+
+    /// Its bottom edge (one past its last row).
+    pub fn bottom(&self) -> i64 {
+        i64::from(self.y) + i64::from(self.height)
+    }
+}
+
+impl From<Rect> for Place {
+    fn from(r: Rect) -> Place {
+        let i = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        Place { x: i(r.x), y: i(r.y), width: r.width, height: r.height }
     }
 }
 
@@ -96,6 +179,8 @@ pub mod fourcc {
     /// Bytes R, G, B, x (PipeWire's RGBx).
     pub const XBGR8888: u32 = code(b'X', b'B', b'2', b'4');
     pub const ABGR8888: u32 = code(b'A', b'B', b'2', b'4');
+    /// Packed 4:2:2, bytes Y0, U, Y1, V (PipeWire's YUY2): what cameras send; turned into XRGB8888 when captured.
+    pub const YUYV: u32 = code(b'Y', b'U', b'Y', b'V');
 }
 
 /// DRM format modifiers (linux/drm_fourcc.h).
@@ -133,10 +218,20 @@ pub struct ShmFrame<'a> {
     pub data: &'a [u8],
 }
 
+/// A frame that already is a GL texture (a scene's canvas): it means something only in the GL context, or share
+/// group, that drew it.
+#[derive(Clone, Copy, Debug)]
+pub struct TextureFrame {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum VideoFrame<'a> {
     DmaBuf(DmaBufFrame<'a>),
     Shm(ShmFrame<'a>),
+    Texture(TextureFrame),
 }
 
 impl VideoFrame<'_> {
@@ -144,6 +239,7 @@ impl VideoFrame<'_> {
         match self {
             VideoFrame::DmaBuf(f) => (f.width, f.height),
             VideoFrame::Shm(f) => (f.width, f.height),
+            VideoFrame::Texture(f) => (f.width, f.height),
         }
     }
 
@@ -151,6 +247,8 @@ impl VideoFrame<'_> {
         match self {
             VideoFrame::DmaBuf(f) => f.fourcc,
             VideoFrame::Shm(f) => f.fourcc,
+            // the canvas is RGBA8, read as the encoders read BGRx (the GL path samples it, never its bytes)
+            VideoFrame::Texture(_) => crate::fourcc::XRGB8888,
         }
     }
 
@@ -180,6 +278,27 @@ mod tests {
         let out = Rect { x: 1900, y: 1000, width: 400, height: 400 };
         assert_eq!(out.clipped(1920, 1080), Some(Rect { x: 1900, y: 1000, width: 20, height: 80 }));
         assert_eq!(Rect { x: 1920, y: 0, width: 10, height: 10 }.clipped(1920, 1080), None);
+        assert!(r.inside(1920, 1080) && !out.inside(1920, 1080));
+        assert!(Rect { x: 0, y: 0, width: 1920, height: 1080 }.inside(1920, 1080));
+        assert!(!Rect { x: u32::MAX, y: 0, width: u32::MAX, height: 1 }.inside(1920, 1080), "no overflow");
+    }
+
+    /// An area too small to show anything, or past any screen, is refused with a reason (it is never shown as the
+    /// whole monitor); other sources always pass.
+    #[test]
+    fn an_area_is_refused_when_empty_tiny_or_past_any_screen() {
+        let area = |x, y, width, height| Source::Area { connector: "DP-1".into(), x, y, width, height };
+        assert_eq!(area(0, 0, 16, 16).check_area(), Ok(()));
+        assert_eq!(area(100, 50, 800, 600).check_area(), Ok(()));
+        for bad in [area(0, 0, 0, 0), area(0, 0, 1, 1), area(0, 0, 15, 900), area(0, 0, 900, 15)] {
+            let e = bad.check_area().unwrap_err();
+            assert!(e.contains("16×16"), "{e}");
+        }
+        for bad in [area(u32::MAX, 0, 16, 16), area(0, u32::MAX - 4, 16, 16), area(70_000, 0, 16, 16)] {
+            assert!(bad.check_area().is_err(), "{bad:?}");
+        }
+        assert_eq!(Source::Monitor { connector: "DP-1".into() }.check_area(), Ok(()));
+        assert_eq!(Source::Window { id: 1 }.check_area(), Ok(()));
     }
 
     #[test]
@@ -189,11 +308,28 @@ mod tests {
         assert_eq!(j, r#"{"kind":"area","connector":"DP-1","x":1,"y":2,"width":3,"height":4}"#);
         assert_eq!(serde_json::from_str::<Source>(&j).unwrap(), s);
         assert_eq!(serde_json::from_str::<Source>(r#"{"kind":"window","id":7}"#).unwrap(), Source::Window { id: 7 });
+        // a picture: its path as it came
+        let image = Source::Image { path: "/home/me/.cache/kalango-cast/tag.kci".into() };
+        let j = serde_json::to_string(&image).unwrap();
+        assert_eq!(j, r#"{"kind":"image","path":"/home/me/.cache/kalango-cast/tag.kci"}"#);
+        assert_eq!(serde_json::from_str::<Source>(&j).unwrap(), image);
+        assert!(serde_json::from_str::<Source>(r#"{"kind":"image"}"#).is_err(), "a picture needs its path");
+        assert!(!image.needs_consent() && Source::Window { id: 7 }.needs_consent() && s.needs_consent());
+        assert_eq!(image.crop(), None);
+        // a camera: by its PipeWire node's name, always approved by the person
+        let camera = Source::Camera { node: "v4l2_input.pci-0000_30_00.4-usb-0_2.3.1_1.0".into() };
+        let j = serde_json::to_string(&camera).unwrap();
+        assert_eq!(j, r#"{"kind":"camera","node":"v4l2_input.pci-0000_30_00.4-usb-0_2.3.1_1.0"}"#);
+        assert_eq!(serde_json::from_str::<Source>(&j).unwrap(), camera);
+        assert!(serde_json::from_str::<Source>(r#"{"kind":"camera","id":3}"#).is_err(), "a camera is named by its node");
+        assert!(camera.needs_consent());
+        assert_eq!(camera.crop(), None);
     }
 
     #[test]
     fn fourcc_codes_match_drm() {
         assert_eq!(fourcc::XRGB8888, 0x3432_5258);
         assert_eq!(fourcc::ARGB8888, 0x3432_5241);
+        assert_eq!(fourcc::YUYV, 0x5659_5559);
     }
 }

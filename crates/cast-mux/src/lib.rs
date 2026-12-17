@@ -15,7 +15,15 @@
 
 pub mod avc;
 mod boxes;
+pub mod cea608;
+pub mod extract;
+pub mod flv;
 pub mod inspect;
+pub mod recover;
 mod writer;
 
-pub use writer::{open_output, AudioTrack, Config, Summary, VideoTrack, Writer, AUDIO_TIMESCALE, VIDEO_TIMESCALE};
+pub use writer::{
+    being_recorded, commit_replacement, lock_recording, open_output, open_recording_folder, open_replacement, publishers_waiting_on, remove_if_ours,
+    remove_if_ours_and_empty, remove_if_ours_and_unrecorded, AudioTrack, Config, PublisherWatch, Summary, VideoTrack, Writer, AUDIO_TIMESCALE,
+    SYNC_DELAY_MS, SYNC_HELD, TOOL, VIDEO_TIMESCALE,
+};

@@ -4,6 +4,10 @@
 //!
 //! `kalango-cast-bench --cast BIN --clap BIN [--size WxH] [--seconds N] [--dir DIR]` (niri from KALANGO_CAST_NIRI)
 //!
+//! Kalango Cast records in its service (kalango-castd, beside `--cast`): the bench starts one on the nested session with a
+//! configuration of its own that allows recording without asking (the bench's only: `consent = "allow"` in a private
+//! XDG_CONFIG_HOME), and `kalango-cast record` asks it. Its CPU and RSS are the service's (where the recording runs).
+//!
 //! Per recorder: CPU (% of one core, the recorder process only), peak RSS, GPU and NVENC use (nvidia-smi, minus the
 //! same scene without recording), frames in the file vs the frames the screen showed, file size, and (Kalango Cast)
 //! the frame-arrival → on-disk latency.
@@ -89,9 +93,9 @@ impl GpuSampler {
     }
 }
 
-/// Watches a process: CPU time used and peak RSS, until it exits.
-fn watch(child: &mut Child) -> (f64, f64, f64) {
-    let pid = child.id();
+/// Watches process `pid` (the recorder: `child` itself, or the service it asks): CPU time used and peak RSS, until
+/// `child` exits.
+fn watch(child: &mut Child, pid: u32) -> (f64, f64, f64) {
     let t0 = Instant::now();
     let cpu0 = proc_cpu_ns(pid).unwrap_or(0);
     let mut cpu_last = cpu0;
@@ -173,6 +177,24 @@ fn main() {
     let expected = (seconds * 60.0).round() as u64;
     let mut rows = Vec::new();
 
+    // the recording service, on the nested session, allowed to record without asking by a configuration of the bench's own
+    let config = dir.join("config");
+    std::fs::create_dir_all(config.join("kalango")).expect("config");
+    std::fs::write(config.join("kalango").join("cast.toml"), "consent = \"allow\"\n").expect("cast.toml");
+    let socket = dir.join("castd.sock");
+    let mut castd = Command::new(cast.with_file_name("kalango-castd"))
+        .args(["--bus", &session.dbus_address, "--socket"])
+        .arg(&socket)
+        .env("XDG_CONFIG_HOME", &config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("kalango-castd");
+    let until = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     // Kalango Cast (video only: the old recorder takes no desktop sound; a second run adds sound)
     for (label, audio) in [("Kalango Cast (NVENC H.264, fMP4)", false), ("Kalango Cast + som (desktop+mic, Opus)", true)] {
         let out = dir.join(if audio { "cast-audio.mp4" } else { "cast.mp4" });
@@ -186,8 +208,8 @@ fn main() {
             "--seconds",
             &seconds.to_string(),
             "--json",
-            "--bus",
-            &session.dbus_address,
+            "--socket",
+            &socket.to_string_lossy(),
             "--overwrite",
             "--out",
         ])
@@ -203,7 +225,7 @@ fn main() {
         let g = GpuSampler::start();
         let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("kalango-cast");
         let stdout = child.stdout.take();
-        let (cpu, rss, wall) = watch(&mut child);
+        let (cpu, rss, wall) = watch(&mut child, castd.id());
         let (gpu, enc) = g.finish();
         let mut text = String::new();
         if let Some(mut s) = stdout {
@@ -243,7 +265,7 @@ fn main() {
         // SAFETY: SIGINT to our own child (gst-launch -e finishes the file on it)
         unsafe { libc::kill(pid as i32, libc::SIGINT) };
     });
-    let (cpu, rss, wall) = watch(&mut gst);
+    let (cpu, rss, wall) = watch(&mut gst, pid);
     let _ = stopper.join();
     let (gpu, enc) = g.finish();
     drop(stream);
@@ -256,6 +278,14 @@ fn main() {
     }));
     let _ = emitter.kill();
     let _ = emitter.wait();
+    // SAFETY: SIGTERM to our own child (the service finishes and exits on it)
+    unsafe { libc::kill(castd.id() as i32, libc::SIGTERM) };
+    let until = Instant::now() + Duration::from_secs(30);
+    while !matches!(castd.try_wait(), Ok(Some(_))) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = castd.kill();
+    let _ = castd.wait();
 
     println!(
         "{}",

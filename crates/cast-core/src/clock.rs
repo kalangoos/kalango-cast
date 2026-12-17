@@ -20,12 +20,16 @@ pub fn monotonic_ns() -> u64 {
 
 /// Nanoseconds to ticks of a timescale (ticks per second), rounded to the nearest tick.
 pub fn ns_to_ticks(ns: u64, timescale: u32) -> u64 {
-    ((ns as u128 * timescale as u128 + 500_000_000) / 1_000_000_000) as u64
+    u64::try_from((ns as u128 * timescale as u128 + 500_000_000) / 1_000_000_000).unwrap_or(u64::MAX)
 }
 
 /// Ticks of a timescale to nanoseconds, rounded to the nearest nanosecond.
 pub fn ticks_to_ns(ticks: u64, timescale: u32) -> u64 {
-    ((ticks as u128 * 1_000_000_000 + timescale as u128 / 2) / timescale as u128) as u64
+    // a timescale of 0 (a broken file) means no time at all, never a division by zero
+    if timescale == 0 {
+        return 0;
+    }
+    u64::try_from((ticks as u128 * 1_000_000_000 + timescale as u128 / 2) / timescale as u128).unwrap_or(u64::MAX)
 }
 
 /// The recording's clock: media time is nanoseconds since `origin` (a monotonic instant).
@@ -147,9 +151,245 @@ impl AudioTimeline {
     }
 }
 
+/// When something was said: from its first sound to its last (CLOCK_MONOTONIC ns, as the captures stamp them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Spoken {
+    pub from_ns: u64,
+    pub to_ns: u64,
+}
+
+/// The pauses of a recording. Media taken during a pause is left out, and the media time after a pause has the paused
+/// time taken off, so the file plays on with no gap. Shared by the capture threads (a short lock per frame or packet).
+#[derive(Debug, Default)]
+pub struct Pauses {
+    inner: std::sync::Mutex<PauseState>,
+}
+
+#[derive(Debug, Default)]
+struct PauseState {
+    /// Closed pauses: (start, end) in monotonic ns.
+    done: Vec<(u64, u64)>,
+    /// The pause under way, since this monotonic instant.
+    open: Option<u64>,
+    /// When the recording's process was last seen running (see [`Pauses::running_at`]).
+    seen: Option<u64>,
+}
+
+/// Adds the span (`from`, `to`) to `done` as their union: sorted, and no time in two spans (a time is never taken off
+/// twice, whatever came first: a pause, a freeze, a resume told late).
+fn add_span(done: &mut Vec<(u64, u64)>, from: u64, to: u64) {
+    done.push((from, to));
+    done.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(done.len());
+    for &(a, b) in done.iter() {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    *done = merged;
+}
+
+/// A gap this long (ns) between two [`Pauses::running_at`] means the process did not run.
+pub const NOT_RUNNING_AFTER_NS: u64 = 1_500_000_000;
+
+impl Pauses {
+    /// Pauses at `now` (monotonic ns); false if already paused.
+    pub fn pause(&self, now: u64) -> bool {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if s.open.is_some() {
+            return false;
+        }
+        s.open = Some(now);
+        true
+    }
+
+    /// Resumes at `now`; false if not paused.
+    pub fn resume(&self, now: u64) -> bool {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(start) = s.open.take() else { return false };
+        add_span(&mut s.done, start, now.max(start));
+        true
+    }
+
+    /// The recording's process was not running from `from` to `to` (monotonic ns: frozen, stopped, the machine
+    /// asleep): nothing was captured then, so that time is taken off like a pause (the file does not claim it). Nothing
+    /// when a pause is under way (that time is already off) or the interval is empty.
+    pub fn not_running(&self, from: u64, to: u64) {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // what a pause under way covers is off already (a time after its start)
+        let to = s.open.map_or(to, |o| to.min(o));
+        if to <= from {
+            return;
+        }
+        add_span(&mut s.done, from, to);
+    }
+
+    /// The recording's process runs at `now` (monotonic ns): said every moment by a watch, and once more at the stop. A
+    /// gap since the last time far longer than the watch's tick (`tick` ns) is time it did not run, taken off
+    /// ([`Pauses::not_running`]) from a tick after the last time seen.
+    pub fn running_at(&self, now: u64, tick: u64) {
+        let last = {
+            let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let last = s.seen;
+            s.seen = Some(now.max(last.unwrap_or(0)));
+            last
+        };
+        if let Some(last) = last.filter(|l| now.saturating_sub(*l) > NOT_RUNNING_AFTER_NS) {
+            self.not_running(last + tick, now);
+        }
+    }
+
+    /// When the process was last seen running ([`Pauses::running_at`]), if ever.
+    pub fn last_seen(&self) -> Option<u64> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).seen
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).open.is_some()
+    }
+
+    /// Since when (monotonic ns) a recording that started at `origin` has run without a pause: its start or its last
+    /// resume. None while paused.
+    pub fn running_since(&self, origin: u64) -> Option<u64> {
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if s.open.is_some() {
+            return None;
+        }
+        Some(s.done.iter().map(|&(_, end)| end).max().unwrap_or(0).max(origin))
+    }
+
+    /// The stretch of a recording that started at `origin` without a pause: since (its start or its last resume) and
+    /// until (the start of the pause under way; None while it records).
+    pub fn stretch(&self, origin: u64) -> (u64, Option<u64>) {
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (s.done.iter().map(|&(_, end)| end).max().unwrap_or(0).max(origin), s.open)
+    }
+
+    /// The media time of `monotonic_ns` with the pauses before it taken off; `None` inside a pause (left out).
+    pub fn media_ns(&self, clock: &MediaClock, monotonic_ns: u64) -> Option<i64> {
+        // a poisoned lock still has the pauses: media is never dropped silently because a thread panicked
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if s.open.is_some_and(|start| monotonic_ns >= start) {
+            return None;
+        }
+        let mut paused = 0u64;
+        for &(a, b) in &s.done {
+            if monotonic_ns >= b {
+                paused += b - a;
+            } else if monotonic_ns >= a {
+                return None;
+            }
+        }
+        Some(clock.media_ns(monotonic_ns) - paused as i64)
+    }
+
+    /// The media time now, or at the pause's start while paused (the recording's length so far).
+    pub fn media_now(&self, clock: &MediaClock) -> i64 {
+        let now = monotonic_ns();
+        let at = self.inner.lock().unwrap_or_else(|e| e.into_inner()).open.unwrap_or(now);
+        // the instant just before the pause's start is still recorded
+        self.media_ns(clock, at.saturating_sub(1)).unwrap_or(0).max(0)
+    }
+}
+
+#[cfg(test)]
+mod running_since_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_resume_is_when_it_runs_since() {
+        let p = Pauses::default();
+        assert_eq!(p.running_since(100), Some(100), "since the start");
+        p.pause(200);
+        assert_eq!(p.running_since(100), None, "paused");
+        p.resume(300);
+        assert_eq!(p.running_since(100), Some(300));
+        p.pause(400);
+        p.resume(450);
+        assert_eq!(p.running_since(100), Some(450), "the last resume");
+    }
+
+    /// The stretch without a pause: since the start or the last resume, until the pause under way.
+    #[test]
+    fn the_stretch_runs_from_the_last_resume_to_the_pause() {
+        let p = Pauses::default();
+        assert_eq!(p.stretch(100), (100, None));
+        p.pause(200);
+        assert_eq!(p.stretch(100), (100, Some(200)), "paused: the stretch before it, until it");
+        p.resume(300);
+        assert_eq!(p.stretch(100), (300, None));
+        p.pause(400);
+        assert_eq!(p.stretch(100), (300, Some(400)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A timescale of 0 (a broken file) is no time at all, never a division by zero; and nothing overflows.
+    #[test]
+    fn ticks_of_no_timescale_are_no_time() {
+        assert_eq!(ticks_to_ns(90_000, 0), 0);
+        assert_eq!(ticks_to_ns(90_000, 90_000), 1_000_000_000);
+        assert_eq!(ticks_to_ns(u64::MAX, 1), u64::MAX);
+        assert_eq!(ns_to_ticks(u64::MAX, u32::MAX), u64::MAX);
+    }
+
+    /// Time the process did not run is off the media time, as a pause is: what came before keeps its time, what came
+    /// after plays on with no gap, and the end (the media time now) does not count it.
+    #[test]
+    fn time_not_running_is_taken_off() {
+        let c = MediaClock::with_origin(0);
+        let p = Pauses::default();
+        p.not_running(10_000_000_000, 50_000_000_000);
+        assert_eq!(p.media_ns(&c, 9_000_000_000), Some(9_000_000_000));
+        assert_eq!(p.media_ns(&c, 30_000_000_000), None, "nothing in it");
+        assert_eq!(p.media_ns(&c, 51_000_000_000), Some(11_000_000_000));
+        // while the person has it paused, that time is already off: not taken twice
+        let p = Pauses::default();
+        p.pause(5);
+        p.not_running(10, 20);
+        p.resume(30);
+        assert_eq!(p.media_ns(&c, 40), Some(15));
+        p.not_running(50, 50);
+        assert_eq!(p.media_ns(&c, 60), Some(35));
+        // round 23: pause, freeze, the resume taken before the watch saw the freeze: the spans are one, never counted
+        // twice (the media time was -30 s where it is 10 s)
+        let s = 1_000_000_000u64;
+        let p = Pauses::default();
+        for k in 0..=50 {
+            p.running_at(k * s / 5, s / 5);
+        }
+        p.pause(10 * s);
+        // frozen from 10 s to 50.2 s; the resume (queued while frozen) taken at 50 s, before the watch's look at 50.2 s
+        p.resume(50 * s);
+        p.running_at(50 * s + s / 5, s / 5);
+        // 10 s before, and 55 − 50.2 = 4.8 s after: the pause and the freeze overlap, taken off once
+        assert_eq!(p.media_ns(&c, 55 * s), Some(14_800_000_000));
+        // a freeze that runs on into a pause, then out of it: one span
+        let p = Pauses::default();
+        p.not_running(10 * s, 30 * s);
+        p.pause(20 * s);
+        p.resume(40 * s);
+        assert_eq!(p.media_ns(&c, 50 * s), Some(20 * s as i64));
+        // a freeze starting during an open pause: what the pause covers is off once
+        let p = Pauses::default();
+        p.pause(10 * s);
+        p.not_running(5 * s, 20 * s);
+        p.resume(30 * s);
+        assert_eq!(p.media_ns(&c, 40 * s), Some(15 * s as i64));
+        // seen running every tick: nothing taken off; a long gap: taken off from a tick after the last time seen
+        let p = Pauses::default();
+        let s = 1_000_000_000;
+        for k in 0..10 {
+            p.running_at(k * s / 5, s / 5);
+        }
+        assert_eq!(p.media_ns(&c, 2 * s), Some(2 * s as i64));
+        p.running_at(42 * s, s / 5);
+        assert_eq!(p.media_ns(&c, 43 * s), Some((43 * s - (42 * s - (9 * s / 5 + s / 5))) as i64));
+    }
 
     #[test]
     fn a_bogus_timestamp_does_not_become_hours_of_silence() {
@@ -251,5 +491,56 @@ mod tests {
         let end_true: i64 = 2000 * 10_000_000 - 2000 * 10_000;
         let end_track = t.next_ns().unwrap();
         assert!((end_track - end_true).abs() <= 10_000_000, "{end_track} vs {end_true}");
+    }
+
+    #[test]
+    fn pauses_are_left_out_of_the_media_time() {
+        let clock = MediaClock::with_origin(1_000);
+        let p = Pauses::default();
+        assert_eq!(p.media_ns(&clock, 3_000), Some(2_000));
+        assert!(p.pause(5_000));
+        assert!(!p.pause(6_000), "already paused");
+        assert!(p.is_paused());
+        assert_eq!(p.media_ns(&clock, 5_500), None, "inside the pause");
+        assert!(p.resume(9_000));
+        assert!(!p.resume(9_500), "not paused");
+        assert_eq!(p.media_ns(&clock, 4_999), Some(3_999), "before the pause, untouched");
+        assert_eq!(p.media_ns(&clock, 7_000), None, "a late frame from the pause is still left out");
+        assert_eq!(p.media_ns(&clock, 9_000), Some(4_000), "right after: continues where the pause began");
+        assert_eq!(p.media_ns(&clock, 10_000), Some(5_000));
+    }
+
+    #[test]
+    fn a_poisoned_pause_lock_still_gives_the_pauses() {
+        let clock = MediaClock::with_origin(0);
+        let p = std::sync::Arc::new(Pauses::default());
+        assert!(p.pause(1_000));
+        let p2 = p.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = p2.inner.lock().unwrap();
+            panic!("a capture thread panicked holding the lock");
+        })
+        .join();
+        assert!(p.inner.is_poisoned());
+        assert!(p.is_paused(), "still paused");
+        assert_eq!(p.media_ns(&clock, 500), Some(500), "media before the pause is still placed (not dropped)");
+        assert!(p.resume(2_000));
+        assert_eq!(p.media_ns(&clock, 3_000), Some(2_000));
+    }
+}
+
+#[cfg(test)]
+mod media_now_tests {
+    use super::*;
+
+    /// While paused, the media time now is where the pause started, however long it lasts.
+    #[test]
+    fn a_pause_holds_the_media_time() {
+        const S: u64 = 1_000_000_000;
+        let clock = MediaClock::with_origin(monotonic_ns().saturating_sub(10 * S));
+        let p = Pauses::default();
+        p.pause(clock.origin_ns() + 3 * S);
+        let t = p.media_now(&clock);
+        assert!((3 * S as i64 - (S / 100) as i64..=3 * S as i64).contains(&t), "{t}");
     }
 }

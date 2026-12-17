@@ -7,6 +7,9 @@ members = [
     "crates/cast-mux",
     "crates/cast-engine",
     "crates/cast-testkit",
+    "crates/cast-segment",
+    "crates/kalango-cast-app",
+    "crates/cast-vad",
 ]
 
 [workspace.package]
@@ -18,12 +21,37 @@ rust-version = "1.85"
 publish = false
 
 [workspace.dependencies]
+# the live output's AAC (RTMP carries AAC): GStreamer's avenc_aac through the bindings (MIT/Apache; GStreamer is a
+# system library)
+gstreamer = "0.23"
+# rtmps:// (TLS) for the live: rustls with ring, trusting the system's certificates (Apache-2.0/ISC/MIT)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+gstreamer-app = "0.23"
+# obs-websocket 5 compatibility (the app's server): WebSocket, the SHA-256 challenge, base64 (MIT/Apache)
+tungstenite = "0.29"
+sha2 = "0.10"
+base64 = "0.23"
+# the Unicode General Category table (Apache-2.0): which characters are combining marks
+unicode-general-category = "1.1"
 cast-core = { path = "crates/cast-core" }
 cast-capture = { path = "crates/cast-capture" }
 cast-encode = { path = "crates/cast-encode" }
 cast-mux = { path = "crates/cast-mux" }
 cast-engine = { path = "crates/cast-engine" }
+cast-vad = { path = "crates/cast-vad" }
+# the captions' speech detection (Silero VAD) and the background blur's person segmentation (cast-segment): pure-Rust
+# ONNX inference on the CPU (MIT OR Apache-2.0); the `transformers` default feature (LLM ops) is not needed
+tract-onnx = { version = "0.23.11", default-features = false }
 cast-testkit = { path = "crates/cast-testkit" }
+cast-segment = { path = "crates/cast-segment" }
+# tract's kernels (its thread pool executor; cast-segment's `threads` feature turns on `multithread-mm` with rayon,
+# MIT OR Apache-2.0)
+tract-linalg = "0.23.11"
+rayon = "1.11"
+# tests: counts the allocations of one segmentation (its global allocator; MIT/Apache-2.0)
+allocation-counter = "0.8.1"
 libc = "0.2.191"
 libloading = "0.9.1"
 pipewire = { version = "0.9.2", features = ["v0_3_33"] }

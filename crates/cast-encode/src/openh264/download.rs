@@ -89,12 +89,42 @@ fn read_limited(r: impl Read, max: u64) -> Result<Vec<u8>, DownloadError> {
     Ok(v)
 }
 
-/// Opens `path` once, reads it, and returns its bytes only if their SHA-256 is `pin`: what was hashed is what the
-/// caller gets, so nothing can be swapped between the check and the use (load these bytes, not the path:
-/// [`memfd_copy`]).
+/// What a library path holds, for [`inspect`].
+#[derive(Debug)]
+pub enum Found {
+    /// No file there (never downloaded).
+    Missing,
+    /// A file that is not the pinned library (its SHA-256 differs, or it is bigger than any library): another version,
+    /// a damaged download, some other file.
+    Mismatch,
+    /// It could not be read (permissions, a folder in its place…): the error.
+    Unreadable(String),
+    /// The pinned library's bytes.
+    Verified(Vec<u8>),
+}
+
+/// Opens `path` once, reads it, and says what it is: its bytes only if their SHA-256 is `pin`, so what was hashed is
+/// what the caller gets and nothing can be swapped between the check and the use (load these bytes, not the path:
+/// [`memfd_copy`]); otherwise why not, so "not downloaded" is never said of a file that is there but wrong (F5).
+pub fn inspect(path: &Path, pin: &str) -> Found {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Found::Missing,
+        Err(e) => return Found::Unreadable(e.to_string()),
+    };
+    match read_limited(file, MAX_LIBRARY) {
+        Ok(data) if sha256_hex(&data) == pin => Found::Verified(data),
+        Ok(_) | Err(DownloadError::TooBig) => Found::Mismatch,
+        Err(e) => Found::Unreadable(e.to_string()),
+    }
+}
+
+/// [`inspect`]'s bytes when they are the pinned library.
 pub fn read_checked(path: &Path, pin: &str) -> Option<Vec<u8>> {
-    let data = read_limited(File::open(path).ok()?, MAX_LIBRARY).ok()?;
-    (sha256_hex(&data) == pin).then_some(data)
+    match inspect(path, pin) {
+        Found::Verified(data) => Some(data),
+        _ => None,
+    }
 }
 
 /// An anonymous in-memory file holding `bytes` (for `dlopen("/proc/self/fd/N")`): the library that is loaded is
@@ -171,6 +201,26 @@ mod tests {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
+    /// A file that is there but is not the pinned library is told apart from one that is not there at all (F5: a wrong
+    /// file was said to be "not downloaded yet").
+    #[test]
+    fn a_wrong_file_is_not_a_missing_one() {
+        let dir = std::env::temp_dir().join(format!("cast-openh264-inspect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (missing, wrong, folder) = (dir.join("none.so"), dir.join("wrong.so"), dir.join("folder.so"));
+        std::fs::write(&wrong, b"not cisco's library").unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(matches!(inspect(&missing, RELEASE.sha256_so), Found::Missing));
+        assert!(matches!(inspect(&wrong, RELEASE.sha256_so), Found::Mismatch));
+        assert!(matches!(inspect(&folder, RELEASE.sha256_so), Found::Unreadable(_)));
+        let pin = sha256_hex(b"not cisco's library");
+        assert!(matches!(inspect(&wrong, &pin), Found::Verified(d) if d == b"not cisco's library"));
+        assert_eq!(read_checked(&wrong, &pin).as_deref(), Some(&b"not cisco's library"[..]));
+        assert_eq!(read_checked(&wrong, RELEASE.sha256_so), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_tampered_download_is_refused_before_unpacking() {
         let err = verify_and_unpack(b"BZh91AY&SY not cisco").unwrap_err();
@@ -208,7 +258,7 @@ mod tests {
 
     #[test]
     fn the_checked_bytes_are_the_bytes_that_get_loaded() {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-openh264-fd-{}", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-openh264-fd");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("lib.so");
         std::fs::write(&p, b"library bytes").unwrap();
@@ -226,7 +276,7 @@ mod tests {
 
     #[test]
     fn a_library_that_does_not_match_the_pin_is_not_used() {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-openh264-pin-{}", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-openh264-pin");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(RELEASE.file_name), b"not the library").unwrap();
         assert!(verified_library(&dir).is_none());
@@ -237,7 +287,7 @@ mod tests {
     #[ignore = "needs the network: set KALANGO_CAST_OPENH264_NET=1 and pass --ignored"]
     fn downloads_and_verifies_ciscos_binary() {
         assert!(std::env::var_os("KALANGO_CAST_OPENH264_NET").is_some(), "set KALANGO_CAST_OPENH264_NET=1");
-        let dir = std::env::temp_dir().join(format!("kalango-cast-openh264-net-{}", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-openh264-net");
         let _ = std::fs::remove_dir_all(&dir);
         let p = fetch(&dir).unwrap();
         assert_eq!(verified_library(&dir), Some(p));

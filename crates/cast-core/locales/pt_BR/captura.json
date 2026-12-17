@@ -1,3 +1,14 @@
 {
-  "The compositor did not give the stream.": "O compositor não entregou o fluxo."
+  "A program's sound could not be linked": "O som de um programa não pôde ser ligado à gravação",
+  "Several cameras are called {name}: none is taken (which one would be recorded could not be told)": "Há várias câmeras chamadas {name}: nenhuma é usada (não daria para saber qual seria gravada)",
+  "The compositor did not answer in time": "O compositor não respondeu a tempo",
+  "The compositor did not give the stream.": "O compositor não entregou o fluxo.",
+  "The media file could not be played: {why}": "Não deu para tocar o arquivo de mídia: {why}",
+  "it is not a file": "não é um arquivo",
+  "it has no picture or sound": "ele não tem imagem nem som",
+  "it showed nothing in time": "não mostrou nada a tempo",
+  "The recording could not be read: {why}": "Não deu para ler a gravação: {why}",
+  "The microphone that came back could not be linked": "Não deu para ligar o microfone que voltou",
+  "The microphone is back, it goes on being recorded:": "O microfone voltou e segue sendo gravado:",
+  "A microphone in its name came, but nothing says it is the same card's (a program could make one): not recorded, the warning stays:": "Chegou um microfone com o nome dele, mas nada diz que é da mesma placa (um programa poderia criar um): não é gravado, o aviso continua:"
 }

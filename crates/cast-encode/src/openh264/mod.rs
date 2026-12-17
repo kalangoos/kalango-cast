@@ -7,7 +7,7 @@ pub mod download;
 use std::ffi::{c_int, c_void};
 use std::path::PathBuf;
 
-use cast_core::{tr, EncoderKind, Rect, VideoCodec, VideoFrame};
+use cast_core::{tr, trf, EncoderKind, Rect, VideoCodec, VideoFrame};
 use libloading::Library;
 
 use crate::convert::{bgrx_to_i420, I420};
@@ -20,6 +20,12 @@ const RC_BITRATE_MODE: c_int = 1;
 const VIDEO_FORMAT_I420: c_int = 23;
 const ENCODER_OPTION_DATAFORMAT: c_int = 0;
 const ENCODER_OPTION_IDR_INTERVAL: c_int = 1;
+const ENCODER_OPTION_SPS_PPS_ID_STRATEGY: c_int = 22;
+/// `EParameterSetStrategy::CONSTANT_ID`: every IDR's SPS and PPS keep id 0, the ids of the parameter sets the sample
+/// description holds. The default (`INCREASING_ID`) gives each IDR new ids (1, 2, …) while `EncodeParameterSets` gave
+/// id 0: the MP4 keeps the sets of the description (id 0) and leaves the stream's own out, so every slice named a PPS
+/// that was nowhere and no frame decoded (F27).
+const SPS_PPS_CONSTANT_ID: c_int = 0;
 const VIDEO_FRAME_TYPE_IDR: c_int = 1;
 const VIDEO_FRAME_TYPE_SKIP: c_int = 4;
 const MAX_LAYER_NUM_OF_FRAME: usize = 128;
@@ -96,18 +102,44 @@ fn candidate_path() -> Option<PathBuf> {
     }
 }
 
+/// The library's path and its bytes, when they are the pinned release; else why not, in the person's words: not
+/// downloaded yet, or a file there that is not Cisco's release (and what to do: download it again), never the one for
+/// the other (F5).
+fn verified() -> Result<(PathBuf, Vec<u8>), String> {
+    let named = std::env::var_os("KALANGO_CAST_OPENH264").is_some();
+    let not_yet = || tr("Not downloaded yet: Cisco's binary is fetched on demand").to_string();
+    let path = candidate_path().ok_or_else(not_yet)?;
+    let shown = || ("path", path.display().to_string());
+    let version = || ("version", download::RELEASE.version.to_string());
+    match download::inspect(&path, download::RELEASE.sha256_so) {
+        download::Found::Verified(bytes) => Ok((path, bytes)),
+        download::Found::Missing if !named => Err(not_yet()),
+        download::Found::Missing => Err(trf(
+            "KALANGO_CAST_OPENH264 names {path}, where there is no file: unset it to use the downloaded one (kalango-cast openh264 download)",
+            &[shown()],
+        )),
+        download::Found::Mismatch if named => Err(trf(
+            "KALANGO_CAST_OPENH264 names {path}, which is not Cisco's OpenH264 {version} (its SHA-256 does not match): point it at that release, or unset it and download it with kalango-cast openh264 download",
+            &[shown(), version()],
+        )),
+        download::Found::Mismatch => Err(trf(
+            "The OpenH264 file {path} is not Cisco's {version} (its SHA-256 does not match: damaged or another file): download it again with kalango-cast openh264 download",
+            &[shown(), version()],
+        )),
+        download::Found::Unreadable(e) => Err(trf("The OpenH264 file {path} cannot be read: {error}", &[shown(), ("error", e)])),
+    }
+}
+
 /// The library path, if what is there matches the pinned checksum (for probing; loading uses [`load_library`], which
 /// does not trust the path again).
 pub fn library_path() -> Option<PathBuf> {
-    let p = candidate_path()?;
-    download::read_checked(&p, download::RELEASE.sha256_so).map(|_| p)
+    verified().ok().map(|(p, _)| p)
 }
 
 /// Loads the library from the very bytes that were checked: the file is opened and hashed once, the bytes go to an
 /// in-memory file, and that is what `dlopen` gets (no window between verifying and loading).
 fn load_library() -> Result<Library, EncodeError> {
-    let path = candidate_path().ok_or_else(|| EncodeError(tr("OpenH264 is not downloaded").into()))?;
-    let bytes = download::read_checked(&path, download::RELEASE.sha256_so).ok_or_else(|| EncodeError(tr("OpenH264 is not downloaded").into()))?;
+    let (_, bytes) = verified().map_err(EncodeError)?;
     let mem = download::memfd_copy(&bytes).map_err(|e| EncodeError(e.to_string()))?;
     let via = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&mem));
     // SAFETY: the bytes match the pinned SHA-256 of Cisco's release (read_checked), and they are the bytes loaded.
@@ -115,9 +147,9 @@ fn load_library() -> Result<Library, EncodeError> {
 }
 
 pub fn probe() -> Capability {
-    let (available, reason) = match library_path() {
-        Some(_) => (true, None),
-        None => (false, Some(tr("Not downloaded yet: Cisco's binary is fetched on demand").to_string())),
+    let (available, reason) = match verified() {
+        Ok(_) => (true, None),
+        Err(why) => (false, Some(why)),
     };
     Capability {
         kind: EncoderKind::Openh264,
@@ -142,6 +174,8 @@ pub struct OpenH264Encoder {
     i420: I420,
     bs: Box<SFrameBSInfo>,
     param_sets: Vec<u8>,
+    /// The last frame went through `target` (the GPU path), so it holds that frame.
+    on_gpu: bool,
 }
 
 impl OpenH264Encoder {
@@ -176,11 +210,14 @@ impl OpenH264Encoder {
         let mut fmt = VIDEO_FORMAT_I420;
         // 0: only the first frame is an IDR; the engine forces the others (every 2 s of media time)
         let mut idr: c_int = 0;
+        let mut ids = SPS_PPS_CONSTANT_ID;
         // SAFETY: as above; options take pointers to ints that live during the call.
         let ok = unsafe {
             (vt.initialize)(enc, &base) == 0
                 && (vt.set_option)(enc, ENCODER_OPTION_DATAFORMAT, (&mut fmt as *mut c_int).cast()) == 0
                 && (vt.set_option)(enc, ENCODER_OPTION_IDR_INTERVAL, (&mut idr as *mut c_int).cast()) == 0
+                // before the parameter sets are asked for below: they and every IDR's then carry the same ids
+                && (vt.set_option)(enc, ENCODER_OPTION_SPS_PPS_ID_STRATEGY, (&mut ids as *mut c_int).cast()) == 0
         };
         if !ok {
             // SAFETY: the encoder was created above and is not used after this.
@@ -211,6 +248,7 @@ impl OpenH264Encoder {
             i420,
             bs,
             param_sets: Vec::new(),
+            on_gpu: false,
         };
         // SAFETY: the encoder is initialised; bs is a valid output struct.
         if unsafe { (vt.encode_parameter_sets)(e.enc, &mut *e.bs) } == 0 {
@@ -243,8 +281,18 @@ impl VideoEncoder for OpenH264Encoder {
         &self.info
     }
 
+    /// The GL context it reads frames back in (a scene's compositor draws in it, the other formats' encoders take an
+    /// alias of it).
+    fn gl(&mut self) -> Option<&mut GlContext> {
+        self.gl.as_mut()
+    }
+
     fn parameter_sets(&self) -> &[u8] {
         &self.param_sets
+    }
+
+    fn input_texture(&self) -> Option<(u32, u32, u32)> {
+        self.target.filter(|_| self.on_gpu).map(|t| (t, self.width, self.height))
     }
 
     fn force_keyframe(&mut self) {
@@ -256,11 +304,13 @@ impl VideoEncoder for OpenH264Encoder {
         match (frame, &mut self.gl, self.target) {
             // shared memory of the session's size, uncropped: convert straight from it
             (VideoFrame::Shm(f), _, _) if crop.is_none() && f.width & !1 == self.width && f.height & !1 == self.height => {
+                self.on_gpu = false;
                 bgrx_to_i420(f.data, f.stride as usize, &mut self.i420);
             }
             (_, Some(gl), Some(target)) => {
                 let (src, w, h) = gl.frame_texture(frame)?;
                 gl.blit(src, w, h, crop, target, self.width, self.height)?;
+                self.on_gpu = true;
                 gl.read_bgra(target, self.width, self.height, &mut self.readback);
                 bgrx_to_i420(&self.readback, self.width as usize * 4, &mut self.i420);
             }

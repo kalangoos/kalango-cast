@@ -1,0 +1,46 @@
+[package]
+name = "kalango-cast-app"
+description = "Kalango Cast: o aplicativo (GTK4) do estúdio, que fala com o serviço kalango-castd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# the captions' speech detection (cast-vad: tract 0.23) needs Rust 1.91
+rust-version = "1.91"
+publish.workspace = true
+
+[[bin]]
+name = "kalango-cast-app"
+path = "src/main.rs"
+
+[dependencies]
+async-channel = "2.5.0"
+cast-core.workspace = true
+# the Audio page's meters: Kalango Cast's own PipeWire capture (no subprocess)
+cast-capture.workspace = true
+# only the capability probe for the first use's test of the machine (opens the encoders' libraries, no file, no network)
+cast-encode.workspace = true
+cast-mux.workspace = true
+# the captions' speech detection (Silero VAD, embedded; inference on the CPU)
+cast-vad.workspace = true
+gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+sha2.workspace = true
+tungstenite.workspace = true
+# the phone's control page (HTTPS on the local network): rustls with ring (as the live's rtmps://), a certificate made
+# here (rcgen, MIT/Apache-2.0) and the pairing's QR code (qrcodegen, MIT)
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+qrcodegen = "1.8"
+
+[dev-dependencies]
+cast-engine.workspace = true
+# the project files' tests read the XML back (no DTD validation: the editors publish none to check against offline)
+roxmltree = "0.21"
+
+[lints]
+workspace = true
