@@ -244,9 +244,9 @@ fn an_ungoverned_live_on_a_slow_uplink_says_what_went_out() {
     let e = &ended[0];
     eprintln!(
         "fed {fed} (refused at the tap {refused}) · written {} · left out {} · server got {got_frames} frames, {got_bytes} bytes · \
-         status said {} bytes · rate median {median} kbit/s (uplink 600) · delay at most {max_delay} ms · warning {warning:?} · \
+         tries {} (last error {:?}) · status said {} bytes · rate median {median} kbit/s (uplink 600) · delay at most {max_delay} ms · warning {warning:?} · \
          before the end {before_end:?}",
-        e.frames, e.dropped, e.sent_bytes
+        e.frames, e.dropped, e.tries, e.error, e.sent_bytes
     );
     assert!(slow_seen, "the network slower than the live is said");
     assert!(warning.as_deref().is_some_and(|w| w.contains("10 s") || w.contains(" s ")), "in words: {warning:?}");
@@ -257,7 +257,8 @@ fn an_ungoverned_live_on_a_slow_uplink_says_what_went_out() {
     assert_eq!(e.frames + e.dropped, fed, "written + left out is every frame fed");
     let ratio = e.sent_bytes as f64 / got_bytes as f64;
     assert!((0.95..=1.08).contains(&ratio), "the bytes said went out are what the server got: {} vs {got_bytes}", e.sent_bytes);
-    assert_eq!(e.reconnects, 0, "never off the air: {e:?}");
+    // (a first connect that failed on a loaded runner is a try, not a reconnection: only one after going live counts)
+    assert_eq!(e.reconnects, 0, "never off the air once live: {e:?}");
 }
 
 /// A 256 × 256 picture of noise in `d`: what an encoder cannot make small.
@@ -375,7 +376,7 @@ fn a_governed_scene_live_changes_size_and_the_server_decodes_it() {
     o.mic = None;
     let rec = match Recorder::start(o) {
         Ok(r) => r,
-        Err(e) => return gpu::could_not_start("governor", &e.to_string()),
+        Err(e) => return gpu::could_not_run("governor", &e.to_string()),
     };
     let port = quiet_port();
     let out = d.join("got.flv");
@@ -388,15 +389,15 @@ fn a_governed_scene_live_changes_size_and_the_server_decodes_it() {
     std::thread::sleep(Duration::from_secs(4));
     let g = view.live_governor().unwrap();
     eprintln!("governor at the start: {g}");
-    // (the recording's session opened and the live's own one did not, with the GPU full: another program's doing)
-    if let Some(why) = g["error"].as_str().and_then(|e| gpu::gpu_taken(e, gpu::free_mib())) {
+    // (the recording's session opened and the live's own one did not: skipped only with the GPU full by others)
+    if let Some(e) = g["error"].as_str() {
         let _ = view.live_stop();
         let _ = rec.stop();
         let mut server = server;
         let _ = server.kill();
         let _ = server.wait();
         let _ = std::fs::remove_dir_all(&d);
-        return gpu::skip("governor", &why);
+        return gpu::could_not_run("governor", e);
     }
     assert!(g["error"].is_null(), "the live's own encoder runs: {g}");
     assert!(g["frames"].as_u64().unwrap() > 60, "frames came from the live's own encoder: {g}");

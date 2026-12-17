@@ -106,18 +106,17 @@ fn a_scene_is_recorded_in_three_formats_from_the_same_frames() {
         Ok(r) => r,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&dir);
-            gpu::could_not_start("formats", &e.to_string());
+            gpu::could_not_run("formats", &e.to_string());
             return;
         }
     };
     std::thread::sleep(Duration::from_millis(2500));
     let live = rec.status();
-    // (the first format's session opened and a later one's did not, with the GPU full: another program's doing)
-    let free = gpu::free_mib();
-    if let Some(why) = live.outputs.iter().filter_map(|o| o.error.as_deref()).find_map(|e| gpu::gpu_taken(e, free)) {
+    // (the first format's session opened and a later one's did not: skipped only with the GPU full by others)
+    if let Some(e) = live.outputs.iter().find_map(|o| o.error.clone()) {
         let _ = rec.stop();
         let _ = std::fs::remove_dir_all(&dir);
-        return gpu::skip("formats", &why);
+        return gpu::could_not_run("formats", &e);
     }
     assert_eq!(live.outputs.iter().map(|o| o.format).collect::<Vec<_>>(), [Format::Landscape, Format::Vertical, Format::Square]);
     for out in &live.outputs {
