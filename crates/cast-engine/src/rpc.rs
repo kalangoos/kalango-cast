@@ -9900,8 +9900,14 @@ mod tests {
             &[("s", TEST_UNSEEN.as_secs().to_string())],
         );
         assert_eq!(call(&d, "live.status", json!({}))["result"]["ended"], why, "its status says why");
-        let told = log.lock().unwrap().iter().any(|e| matches!(e, Event::LiveEnded { why: w } if *w == why));
-        assert!(told, "and the terminal and the app are told");
+        // the watcher stops the live before it tells (the event goes out after its turn is let go): waited for, on a slow
+        // machine it comes a moment later
+        let told = || log.lock().unwrap().iter().any(|e| matches!(e, Event::LiveEnded { why: w } if *w == why));
+        let end = Instant::now() + Duration::from_secs(5);
+        while !told() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(told(), "and the terminal and the app are told");
         // a new live is not explained by the last one's end
         assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
         assert!(call(&d, "live.status", json!({}))["result"]["ended"].is_null());

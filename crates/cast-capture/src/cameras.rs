@@ -633,8 +633,9 @@ mod tests {
         assert!(!Exe { path: "/usr/bin/wireplumber2".into(), root_only: true, uid: 1000 }.claims());
         // the copy beside the real one: two processes claim it, nobody is trusted (every camera a program's)
         let client = |id, pid: &'static str| client_info(id, props(&[("pipewire.sec.pid", pid), ("pipewire.access", "unrestricted")]));
+        // the system's one run by the same person as the copy (the test's own user: 1000 on a desktop, not on a CI runner)
         let real_and_copy = |p: u32| match p {
-            5887 => Some(sys("wireplumber")),
+            5887 => Some(Exe { uid: fake.uid, ..sys("wireplumber") }),
             7777 => Some(fake.clone()),
             _ => None,
         };
