@@ -8,6 +8,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "gpu/mod.rs"]
+mod gpu;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -373,10 +375,7 @@ fn a_governed_scene_live_changes_size_and_the_server_decodes_it() {
     o.mic = None;
     let rec = match Recorder::start(o) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("no GPU or no encoder here ({e}): skipped");
-            return;
-        }
+        Err(e) => return gpu::could_not_start("governor", &e.to_string()),
     };
     let port = quiet_port();
     let out = d.join("got.flv");
@@ -389,6 +388,16 @@ fn a_governed_scene_live_changes_size_and_the_server_decodes_it() {
     std::thread::sleep(Duration::from_secs(4));
     let g = view.live_governor().unwrap();
     eprintln!("governor at the start: {g}");
+    // (the recording's session opened and the live's own one did not, with the GPU full: another program's doing)
+    if let Some(why) = g["error"].as_str().and_then(|e| gpu::gpu_taken(e, gpu::free_mib())) {
+        let _ = view.live_stop();
+        let _ = rec.stop();
+        let mut server = server;
+        let _ = server.kill();
+        let _ = server.wait();
+        let _ = std::fs::remove_dir_all(&d);
+        return gpu::skip("governor", &why);
+    }
     assert!(g["error"].is_null(), "the live's own encoder runs: {g}");
     assert!(g["frames"].as_u64().unwrap() > 60, "frames came from the live's own encoder: {g}");
     // the uplink falls to a trickle: the live steps down to a smaller picture
