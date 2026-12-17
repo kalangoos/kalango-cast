@@ -90,7 +90,11 @@ pub struct DestStatus {
     pub delay_ms: u32,
     /// The network is slower than the live (it goes out late, or frames are being left out): said in `warning`.
     pub slow: bool,
+    /// Times it lost the air and tried again: counted only once it was on the air (a first connect that fails is a
+    /// try, not a reconnection: "never off the air" stays true for a live that started a second late).
     pub reconnects: u32,
+    /// Connects that failed, before the first time on the air and after (each one waits longer: 1, 2, 4… s).
+    pub tries: u32,
     /// Seconds on the air (since the last connection).
     pub live_s: f64,
     /// Something wrong that does not stop the live (no sound: the AAC encoder is missing; a network slower than the
@@ -129,6 +133,7 @@ struct DestShared {
     dropped_audio: AtomicU64,
     frames: AtomicU64,
     reconnects: AtomicU32,
+    tries: AtomicU32,
     /// The media time (ms) of the last frame sent on the connection ([`NOTHING_SENT`] before any): what waits is the
     /// media between it and the last frame offered.
     sent_ms: AtomicU32,
@@ -176,6 +181,7 @@ impl Default for DestShared {
             dropped_audio: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             reconnects: AtomicU32::new(0),
+            tries: AtomicU32::new(0),
             sent_ms: AtomicU32::new(NOTHING_SENT),
             flush_before_ms: AtomicU32::new(0),
         }
@@ -523,6 +529,7 @@ impl Live {
                     delay_ms: if on { s.delay_ms.load(Ordering::Relaxed) } else { 0 },
                     slow: slow.is_some(),
                     reconnects: s.reconnects.load(Ordering::Relaxed),
+                    tries: s.tries.load(Ordering::Relaxed),
                     live_s: since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
                     warning,
                 }
@@ -1207,6 +1214,8 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
     let mut backoff = Duration::from_millis(500);
     // the server closed the connection before taking the stream, this many times in a row
     let mut refusals = 0u32;
+    // on the air once already: a failed connect from then on is a reconnection
+    let mut been_live = false;
     let set = |state: &'static str, error: Option<String>, since: Option<Instant>| *lock(&s.state) = (state, error, since);
     loop {
         if stop.load(Ordering::Acquire) {
@@ -1240,8 +1249,13 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                     set("stopped", Some(redact(&why, &key)), None);
                     break;
                 }
-                s.reconnects.fetch_add(1, Ordering::Relaxed);
-                set("reconnecting", Some(redact(&crate::rtmp::said(&e), &key)), None);
+                s.tries.fetch_add(1, Ordering::Relaxed);
+                let why = redact(&crate::rtmp::said(&e), &key);
+                if been_live {
+                    s.reconnects.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("live: reconnecting to {}: {why}", target.host);
+                }
+                set("reconnecting", Some(why), None);
                 backoff = next_backoff(backoff, Duration::ZERO);
                 if !wait_draining(&rx, &mut header, backoff, &stop) {
                     break;
@@ -1256,6 +1270,7 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
         s.on_the_air();
         s.sent_ms.store(NOTHING_SENT, Ordering::Relaxed);
         set("live", None, Some(up));
+        been_live = true;
         let mut sent_headers = false;
         let mut base_ms: Option<u32> = None;
         // the time (on this connection) of the last frame or sound sent
@@ -1358,7 +1373,9 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 break;
             }
             Err(e) => {
-                set("reconnecting", Some(redact(&crate::rtmp::said(&e), &key)), None);
+                let why = redact(&crate::rtmp::said(&e), &key);
+                eprintln!("live: lost the air at {}, reconnecting: {why}", target.host);
+                set("reconnecting", Some(why), None);
                 s.reconnects.fetch_add(1, Ordering::Relaxed);
                 backoff = next_backoff(backoff, up.elapsed());
                 if !wait_draining(&rx, &mut header, backoff, &stop) {

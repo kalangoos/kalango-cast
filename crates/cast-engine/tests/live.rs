@@ -101,7 +101,9 @@ fn the_live_reaches_its_destination_and_reconnects_when_the_server_comes_late() 
     std::thread::sleep(Duration::from_millis(300));
     let st = live.status();
     assert!(st[0].sent_bytes > 30 * 400, "{st:?}");
-    assert!(st[0].reconnects >= 1);
+    // the connects that failed before the server came are tries, not reconnections: it was never off the air
+    assert!(st[0].tries >= 1, "{st:?}");
+    assert_eq!(st[0].reconnects, 0, "a failed first connect is not a reconnect: {st:?}");
     let end = live.stop();
     assert_eq!(end[0].state, "stopped");
     wait_exit(srv);
@@ -169,6 +171,41 @@ fn wait_for(live: &Live, state: &str, secs: u64) {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(live.status()[0].state, state, "{:?}", live.status());
+}
+
+/// A connection lost on the air is a reconnection (and the connects after it, while nobody answers); the failed
+/// first connects before the air were not (see the late server above).
+#[test]
+fn a_connection_lost_on_the_air_is_a_reconnect() {
+    use std::io::{Read, Write};
+    // on the air, then the server goes: the connection closes and nobody listens any more
+    let port = fake_server(|mut c| {
+        let _ = c.write_all(&on_the_air());
+        // what the live sends, for a second and a half (the publication, then frames), then the end
+        c.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let t0 = Instant::now();
+        let mut b = [0u8; 65536];
+        while t0.elapsed() < Duration::from_millis(1500) {
+            if c.read(&mut b).is_ok_and(|n| n == 0) {
+                break;
+            }
+        }
+    });
+    let (rv, _keep_v) = mpsc::sync_channel(64);
+    let (rp, _keep_p) = mpsc::sync_channel(64);
+    let dest = Destination { name: "Cai".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() };
+    let live = Live::start(vec![dest], 0, rv, rp).unwrap();
+    wait_for(&live, "live", 10);
+    assert_eq!(live.status()[0].reconnects, 0);
+    let feeder = {
+        let tap = live.tap();
+        std::thread::spawn(move || feed(&tap, 3))
+    };
+    wait_for(&live, "reconnecting", 10);
+    let st = live.status()[0].clone();
+    live.stop();
+    let _ = feeder.join();
+    assert!(st.reconnects >= 1, "lost on the air: {st:?}");
 }
 
 /// A server that reads very slowly (but always a little): ending the live does not wait for it.
@@ -281,8 +318,9 @@ fn reconnections_wait_longer_each_time() {
         Live::start(vec![Destination { name: "Fechado".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
     std::thread::sleep(Duration::from_millis(4500));
     let st = live.status()[0].clone();
-    let tries = st.reconnects;
+    let tries = st.tries;
     live.stop();
+    assert_eq!(st.reconnects, 0, "never on the air, never a reconnection: {st:?}");
     assert!((2..=4).contains(&tries), "{tries} tries in 4.5 s (1 + 2 s waits)");
     // a network that does not answer is not a refused key: it goes on trying
     assert_eq!(st.state, "reconnecting", "{st:?}");
@@ -375,7 +413,8 @@ fn a_refused_key_stops_the_tries() {
     );
     assert_eq!(st.error.as_deref(), Some(refused.as_str()), "{st:?}");
     assert_eq!(connections.try_iter().count(), 3, "three tries, then no more");
-    assert_eq!(st.reconnects, 2, "two of them again: {st:?}");
+    assert_eq!(st.tries, 2, "two of them again: {st:?}");
+    assert_eq!(st.reconnects, 0, "never on the air: {st:?}");
     // an error answer to the publication: stopped at once, in the server's words
     let port = fake_server(|mut c| {
         let mut b = chunk(20, &encode(&[String("_result".into()), Number(1.0), Null, Null]));
