@@ -12,6 +12,9 @@ use cast_core::{Format, FormatPlaces, Rect, Source};
 use cast_engine::recorder::{RecordOptions, Recorder};
 use cast_engine::scene::{Layer, Scene};
 
+#[path = "gpu/mod.rs"]
+mod gpu;
+
 fn picture(dir: &Path, name: &str, rgba: [u8; 4]) -> PathBuf {
     let p = dir.join(name);
     std::fs::write(&p, cast_core::picture::encode(16, 16, &rgba.repeat(256))).unwrap();
@@ -102,13 +105,19 @@ fn a_scene_is_recorded_in_three_formats_from_the_same_frames() {
     let rec = match Recorder::start(o) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("no GPU or no encoder here ({e}): skipped");
             let _ = std::fs::remove_dir_all(&dir);
+            gpu::could_not_start("formats", &e.to_string());
             return;
         }
     };
     std::thread::sleep(Duration::from_millis(2500));
     let live = rec.status();
+    // (the first format's session opened and a later one's did not: skipped only with the GPU full by others)
+    if let Some(e) = live.outputs.iter().find_map(|o| o.error.clone()) {
+        let _ = rec.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+        return gpu::failed_running("formats", &e);
+    }
     assert_eq!(live.outputs.iter().map(|o| o.format).collect::<Vec<_>>(), [Format::Landscape, Format::Vertical, Format::Square]);
     for out in &live.outputs {
         assert!(out.recording && out.frames > 30 && out.error.is_none(), "{out:?}");

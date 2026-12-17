@@ -5,6 +5,9 @@
 # crates/cast-engine/tests/live.rs: chave de transmissão inventada ("live_123456789_SECRETKEY…") de um servidor RTMP falso,
 # para conferir que a chave nunca aparece no estado da transmissão
 498935cf05220dcf404b8a7dea3da1d9ed7b9dd7:crates/cast-engine/tests/live.rs:generic-api-key:288
+# (os mesmos dois, no commit único do main, 1236446)
+1236446e7fbe44f93cd014da809d81e0d265a248:crates/cast-engine/tests/live.rs:generic-api-key:296
+1236446e7fbe44f93cd014da809d81e0d265a248:crates/kalango-cast-app/src/obsws.rs:generic-api-key:1060
 # crates/kalango-cast-app/src/obsws.rs: o exemplo público da documentação do obs-websocket 5 (senha "supersecretpassword",
 # sal e desafio do protocolo), usado como vetor de teste da autenticação
 c1a6d33f8e79736289053ab3b7aa8c02f06edb82:crates/kalango-cast-app/src/obsws.rs:generic-api-key:377

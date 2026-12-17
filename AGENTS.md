@@ -28,3 +28,11 @@ cargo test --workspace --locked
 # a sessão de verdade (niri numa janela, GPU): veja tests/niri/README.md
 KALANGO_CAST_NIRI=/caminho/do/niri cargo test -p cast-testkit --test niri_session -- --nocapture
 ```
+
+Os testes de GPU do `cast-engine` (`formats`, `governor`) só são pulados em dois casos, e dizem
+`SKIPPED <teste>: <motivo>` direto no stderr (aparece sem `--nocapture`): sem GPU NVIDIA nenhuma (sem `/dev/nvidia0`,
+sem `nvidia-smi` e sem `NVENCSTATUS` no erro: o CI), ou com a GPU cheia por outros processos — o NVENC recusa a sessão
+(`NVENCSTATUS 2` no nosso GL, `10` no ffmpeg) com menos de 1 GiB livre e outros processos (não o do teste) segurando
+pelo menos 1 GiB, lidos do `nvidia-smi` (`--query-compute-apps=pid,used_memory`). Todo o resto com GPU NVIDIA falha:
+memória ilegível, memória livre (uma sessão nossa deixada aberta), outro erro. `KALANGO_CAST_NEED_GPU=1` faz todo pulo
+virar falha. A decisão é a função pura `decide` de `crates/cast-engine/tests/gpu/mod.rs`, com testes nas fronteiras.

@@ -48,6 +48,13 @@ sobe e o ScreenCast é encontrado. **Bloqueio**: o Xvfb não tem DRI3 nem nó de
 "error starting screencast: no GBM device available" e a gravação falha com "O compositor não entregou o fluxo.". Falta
 uma sessão com GPU de verdade (display real ou DRM headless), então o motor continua **prévia**.
 
+**Limite conhecido do Diretor (F20):** uma troca de assunto a menos de 45 s do capítulo anterior não vira capítulo (por
+45 s depois de um capítulo o modelo não é perguntado). Decisão do mantenedor (2026-12-17): fica em 45 s. Com o LFM3 1.7B
+real, no corpus `crates/kalango-cast-app/tests-data/assuntos-diretor.tsv` (8 trocas, 45 perguntas hoje), toda tentativa de
+encurtar errou mais ou perguntou mais: sem intervalo, 84 perguntas e 3 capítulos fora do lugar no laboratório; 15 s a
+cada frase, 77 perguntas e 2 fora do lugar no corpus; 15 s com uma pergunta só no meio, 43–50 perguntas, 2 fora do lugar
+no corpus e 1 no laboratório; perguntar frases alternadas perdeu trocas. As medidas estão no PR #2.
+
 A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, não o que foi verificado.
 
 ## O que o código foi escrito para fazer
