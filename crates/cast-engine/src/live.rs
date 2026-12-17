@@ -1225,6 +1225,10 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
             match crate::rtmp::system_tls() {
                 Ok(c) => Some(c),
                 Err(e) => {
+                    s.tries.fetch_add(1, Ordering::Relaxed);
+                    if been_live {
+                        s.reconnects.fetch_add(1, Ordering::Relaxed);
+                    }
                     set("reconnecting", Some(redact(&e, &key)), None);
                     backoff = next_backoff(backoff, Duration::ZERO);
                     if !wait_draining(&rx, &mut header, backoff, &stop) {
@@ -1375,8 +1379,9 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
             Err(e) => {
                 let why = redact(&crate::rtmp::said(&e), &key);
                 eprintln!("live: lost the air at {}, reconnecting: {why}", target.host);
-                set("reconnecting", Some(why), None);
+                // (counted before the state says it: whoever sees "reconnecting" sees the count too)
                 s.reconnects.fetch_add(1, Ordering::Relaxed);
+                set("reconnecting", Some(why), None);
                 backoff = next_backoff(backoff, up.elapsed());
                 if !wait_draining(&rx, &mut header, backoff, &stop) {
                     break;

@@ -48,24 +48,12 @@ sobe e o ScreenCast é encontrado. **Bloqueio**: o Xvfb não tem DRI3 nem nó de
 "error starting screencast: no GBM device available" e a gravação falha com "O compositor não entregou o fluxo.". Falta
 uma sessão com GPU de verdade (display real ou DRM headless), então o motor continua **prévia**.
 
-**Limite conhecido do Diretor (F20): uma troca de assunto a menos de 45 s do capítulo anterior não vira capítulo.**
-Depois de um capítulo o Diretor não pergunta ao modelo por 45 s (um assunto anunciado numa fala e começado na outra é
-um capítulo só). Decisão do mantenedor (2026-12-17): fica em 45 s. Duas tentativas de encurtar foram medidas com o
-LFM3 1.7B real, no corpus de 8 trocas (`tests-data/assuntos-diretor.tsv`) e nas legendas do laboratório do F20 (troca
-perdida aos 51,6 s, 20 s depois do primeiro capítulo), e ficaram de fora:
-
-| Variante (2026-12-17, LFM3 na CPU) | Corpus: trocas marcadas · capítulos fora do lugar · perguntas | Laboratório: pega a troca? · fora do lugar |
-|---|---|---|
-| 45 s (o que está aqui) | 6/8 · 1 · 45 (na GPU em 10/12: 7/8 · 0 · 48) | não · 0 |
-| sem intervalo, comparando só com o que veio desde o capítulo (e785a9b, 10/12, GPU) | 7/8 · 0 · 84 | sim · 3 |
-| 15 s, toda frase | 7/8 · 2 · 77 | sim · 0 |
-| 15 s, uma pergunta entre 15 e 45 s | 5/8 · 2 · 50 | sim · 0 |
-| o mesmo, comparando só com o que veio desde o capítulo | 7/8 · 2 · 43 | sim · 1 |
-| 15 s, pulando frases ou duas frases por pergunta | 1–6/8 · 1–3 · 36–54 | às vezes · 0–1 |
-
-Com 15 s o capítulo novo volta a ser "achado" logo depois (o contexto ainda é o assunto anterior); comparar só com o
-que veio desde o capítulo faz uma fala estranha (a injeção do laboratório) virar capítulo; e perguntar menos faz o
-modelo perder trocas.
+**Limite conhecido do Diretor (F20):** uma troca de assunto a menos de 45 s do capítulo anterior não vira capítulo (por
+45 s depois de um capítulo o modelo não é perguntado). Decisão do mantenedor (2026-12-17): fica em 45 s. Com o LFM3 1.7B
+real, no corpus `crates/kalango-cast-app/tests-data/assuntos-diretor.tsv` (8 trocas, 45 perguntas hoje), toda tentativa de
+encurtar errou mais ou perguntou mais: sem intervalo, 84 perguntas e 3 capítulos fora do lugar no laboratório (ramo
+`fix-final-motor`); 15 s a cada frase, 77 perguntas e 2 fora do lugar; 15 s com uma pergunta só no meio, 43–50 perguntas
+e 1–2 fora do lugar; perguntar frases alternadas perdeu trocas. As medidas estão no PR #2.
 
 A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, não o que foi verificado.
 

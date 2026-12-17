@@ -376,7 +376,7 @@ fn a_governed_scene_live_changes_size_and_the_server_decodes_it() {
     o.mic = None;
     let rec = match Recorder::start(o) {
         Ok(r) => r,
-        Err(e) => return gpu::could_not_run("governor", &e.to_string()),
+        Err(e) => return gpu::could_not_start("governor", &e.to_string()),
     };
     let port = quiet_port();
     let out = d.join("got.flv");
@@ -397,7 +397,7 @@ fn a_governed_scene_live_changes_size_and_the_server_decodes_it() {
         let _ = server.kill();
         let _ = server.wait();
         let _ = std::fs::remove_dir_all(&d);
-        return gpu::could_not_run("governor", e);
+        return gpu::failed_running("governor", e);
     }
     assert!(g["error"].is_null(), "the live's own encoder runs: {g}");
     assert!(g["frames"].as_u64().unwrap() > 60, "frames came from the live's own encoder: {g}");

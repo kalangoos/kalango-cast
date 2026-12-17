@@ -4,7 +4,8 @@
 //! An NVIDIA GPU whose memory another program holds (a model server taking 22.7 of the 24 GB, 2026-12-17) opens no
 //! NVENC session: the driver answers `NVENCSTATUS 2` (unsupported device) to our GL session and `10` (out of memory) to
 //! ffmpeg's, with no session of anyone's open (`nvidia-smi --query-gpu=encoder.stats.sessionCount`: 0). That is no
-//! fault of ours and the test is skipped. Only two cases skip ([`decide`]):
+//! fault of ours and the test is skipped. Only two cases skip ([`decide`]; after the start only the second,
+//! [`decide_running`]):
 //! - no NVIDIA GPU at all (no `/dev/nvidia0`, no `nvidia-smi`, and no NVENC status in the error): the CI;
 //! - NVENC refused a session (`NVENCSTATUS 2` or `10`) while the GPU has less than [`FULL_MIB`] free and other processes
 //!   (not this one) hold at least that much of it, both read from `nvidia-smi`.
@@ -67,9 +68,21 @@ pub fn decide(error: &str, free_mib: Option<u64>, others_mib: Option<u64>, gpu_p
     }
 }
 
-/// The largest number among `nvidia-smi`'s lines (one per GPU): the GPU that has the most free.
+/// The decision about `error` of an encoder that failed after the recording started: an encoder ran, so "no NVIDIA
+/// GPU" never applies (on Intel or AMD the recording starts with VA-API or OpenH264, and a fault of ours there is a
+/// failure); only NVENC refusing a session with the GPU full by others is skipped.
+pub fn decide_running(error: &str, free_mib: Option<u64>, others_mib: Option<u64>, need: bool) -> Decision {
+    decide(error, free_mib, others_mib, true, need)
+}
+
+/// The largest number among `nvidia-smi`'s lines (one per GPU): the GPU that has the most free. None when any line is
+/// not a number (`[N/A]`): a GPU whose memory cannot be read is never taken for a full one.
 pub fn largest(out: &str) -> Option<u64> {
-    out.lines().filter_map(|l| l.trim().parse().ok()).max()
+    let mut all = Vec::new();
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        all.push(line.trim().parse::<u64>().ok()?);
+    }
+    all.into_iter().max()
 }
 
 /// The MiB that processes other than `me` hold on the GPUs, from `--query-compute-apps=pid,used_memory` lines.
@@ -95,13 +108,28 @@ pub fn gpu_present() -> bool {
     std::path::Path::new("/dev/nvidia0").exists() || Command::new("nvidia-smi").arg("-L").output().is_ok()
 }
 
-/// The decision about `error` on this machine, now: a skip is said on the real stderr (eprintln! is captured by the
-/// test harness and shown only for a failure), a failure panics.
-pub fn could_not_run(test: &str, error: &str) {
+/// A recording that would not start (`error`): [`decide`] on this machine, now.
+pub fn could_not_start(test: &str, error: &str) {
+    let (free, others, need) = read_gpu();
+    act(test, decide(error, free, others, gpu_present(), need));
+}
+
+/// An encoder of a started recording that failed (`error`): [`decide_running`] on this machine, now.
+pub fn failed_running(test: &str, error: &str) {
+    let (free, others, need) = read_gpu();
+    act(test, decide_running(error, free, others, need));
+}
+
+fn read_gpu() -> (Option<u64>, Option<u64>, bool) {
     let free = smi("--query-gpu=memory.free").and_then(|o| largest(&o));
     let others = smi("--query-compute-apps=pid,used_memory").and_then(|o| held_by_others(&o, std::process::id()));
-    let need = need_gpu(std::env::var_os("KALANGO_CAST_NEED_GPU").as_deref());
-    match decide(error, free, others, gpu_present(), need) {
+    (free, others, need_gpu(std::env::var_os("KALANGO_CAST_NEED_GPU").as_deref()))
+}
+
+/// A skip is said on the real stderr (eprintln! is captured by the test harness and shown only for a failure), a
+/// failure panics.
+fn act(test: &str, decision: Decision) {
+    match decision {
         Decision::Skip(why) => {
             let _ = writeln!(std::io::stderr(), "\nSKIPPED {test}: {why}\n");
         }
@@ -139,11 +167,28 @@ fn the_gpu_decision_skips_only_without_a_gpu_or_with_it_full_by_others() {
 }
 
 #[test]
+fn after_the_start_only_a_gpu_full_by_others_is_skipped() {
+    let skip = |d: Decision| matches!(d, Decision::Skip(_));
+    // an encoder that ran and failed: never "no NVIDIA GPU", whatever the machine (VA-API, OpenH264)
+    assert!(!skip(decide_running("vaapi: vaEndPicture failed", None, None, false)));
+    assert!(!skip(decide_running("openh264: encode failed", None, None, false)));
+    // the same error at the start on a machine with no NVIDIA GPU is the CI's skip
+    assert!(skip(decide("vaapi: vaEndPicture failed", None, None, false, false)));
+    // NVENC refusing a session with the GPU full by others: skipped, also after the start
+    assert!(skip(decide_running("nvEncOpenEncodeSessionEx: NVENCSTATUS 2", Some(278), Some(23_287), false)));
+    assert!(!skip(decide_running("nvEncOpenEncodeSessionEx: NVENCSTATUS 2", Some(278), Some(23_287), true)));
+    assert!(!skip(decide_running("nvEncOpenEncodeSessionEx: NVENCSTATUS 2", Some(20_000), Some(0), false)));
+}
+
+#[test]
 fn what_nvidia_smi_says_is_read_for_every_gpu_and_without_this_process() {
     // two GPUs: the one with the most free counts
     assert_eq!(largest("100\n20000\n"), Some(20_000));
     assert_eq!(largest("  291\n"), Some(291));
     assert_eq!(largest("[N/A]\n"), None);
+    // one GPU unreadable: the memory is unreadable, never the other GPU's number alone
+    assert_eq!(largest("[N/A]\n270\n"), None);
+    assert_eq!(largest("270\n[N/A]\n"), None);
     // this process's own memory is not another's
     assert_eq!(held_by_others("6519, 22690\n144385, 207\n42, 5000\n", 42), Some(22_897));
     assert_eq!(held_by_others("", 42), Some(0));

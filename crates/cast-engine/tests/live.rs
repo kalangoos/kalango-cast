@@ -202,10 +202,17 @@ fn a_connection_lost_on_the_air_is_a_reconnect() {
         std::thread::spawn(move || feed(&tap, 3))
     };
     wait_for(&live, "reconnecting", 10);
-    let st = live.status()[0].clone();
-    live.stop();
+    assert!(live.status()[0].reconnects >= 1, "lost on the air, counted as it is said: {:?}", live.status());
+    // nobody listens any more: the connects after the air fail, each a try and a reconnection
+    let t0 = Instant::now();
+    while live.status()[0].tries < 2 && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let end = live.stop();
     let _ = feeder.join();
-    assert!(st.reconnects >= 1, "lost on the air: {st:?}");
+    let st = &end[0];
+    assert!(st.tries >= 2, "the connects after the air are tries: {st:?}");
+    assert_eq!(st.reconnects, st.tries + 1, "the loss on the air and every failed connect after it: {st:?}");
 }
 
 /// A server that reads very slowly (but always a little): ending the live does not wait for it.
